@@ -3,7 +3,7 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rand::Rng;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{FinTSError, Result};
 use crate::secret::{Pin, Tan};
@@ -145,6 +145,9 @@ pub fn wrap_pin_tan(
     }
 
     let hnsha_num = next_seg_num;
+    let hnhbs_num = hnsha_num
+        .checked_add(1)
+        .ok_or_else(|| FinTSError::InvalidConfig("segment count overflow".into()))?;
     let sig_elem = match tan {
         None => Element::text(pin.expose()),
         Some(t) => Element::group(vec![Element::text(pin.expose()), Element::text(t.expose())]),
@@ -161,11 +164,12 @@ pub fn wrap_pin_tan(
     );
     inner_segments.push(hnsha);
 
-    let hnhbs_num = hnsha_num
-        .checked_add(1)
-        .ok_or_else(|| FinTSError::InvalidConfig("segment count overflow".into()))?;
-
-    let inner_bytes = serialize_zeroizing(&inner_segments)?;
+    let inner_result = serialize_zeroizing(&inner_segments);
+    if let Some(hnsha_seg) = inner_segments.last_mut() {
+        zeroize_segment_elements(hnsha_seg);
+    }
+    drop(inner_segments);
+    let inner_bytes = inner_result?;
 
     // Build outer segments: HNHBK:1:3, HNVSK:998:3, HNVSD:999:1, HNHBS:<hnsha_num+1>:1
     let msg_num_str = config.message_number.to_string();
@@ -220,17 +224,39 @@ pub fn wrap_pin_tan(
         ],
     );
 
-    let hnvsd = RawSegment::new("HNVSD", 999, 1, vec![Element::binary(inner_bytes.to_vec())]);
     let hnhbs = RawSegment::new("HNHBS", hnhbs_num, 1, vec![Element::text(msg_num_str)]);
 
     let mut outer = Zeroizing::new(Vec::with_capacity(inner_bytes.len() + 256));
     serialize_segment_into(&hnhbk, &mut outer)?;
     serialize_segment_into(&hnvsk, &mut outer)?;
-    serialize_segment_into(&hnvsd, &mut outer)?;
+    outer.extend_from_slice(b"HNVSD:999:1+@");
+    outer.extend_from_slice(inner_bytes.len().to_string().as_bytes());
+    outer.push(b'@');
+    outer.extend_from_slice(&inner_bytes);
+    outer.push(b'\'');
     serialize_segment_into(&hnhbs, &mut outer)?;
 
     backpatch_hnhbk_length(&mut outer)?;
     Ok(outer)
+}
+
+fn zeroize_element(elem: &mut Element) {
+    match elem {
+        Element::Empty => {}
+        Element::Text(s) => s.zeroize(),
+        Element::Binary(b) => b.zeroize(),
+        Element::Group(items) => {
+            for item in items {
+                zeroize_element(item);
+            }
+        }
+    }
+}
+
+fn zeroize_segment_elements(seg: &mut RawSegment) {
+    for elem in &mut seg.elements {
+        zeroize_element(elem);
+    }
 }
 
 fn backpatch_hnhbk_length(outer: &mut [u8]) -> Result<()> {

@@ -485,9 +485,9 @@ fn serialize_element_into(elem: &Element, out: &mut Vec<u8>) -> Result<(), WireE
 }
 
 fn serialize_escaped_text(text: &str, out: &mut Vec<u8>) -> Result<(), WireError> {
-    let mut raw = Vec::with_capacity(text.len());
+    let mut raw = Zeroizing::new(Vec::with_capacity(text.len()));
     encode_iso8859_1_into(text, &mut raw)?;
-    for b in raw {
+    for &b in raw.iter() {
         if is_syntax_char(b) {
             out.push(b'?');
         }

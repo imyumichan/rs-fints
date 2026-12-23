@@ -252,6 +252,7 @@ pub fn mask_fints_message(raw: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8
                     *len_elem = Element::text("000000000000");
                 }
                 mask_text_element(seg.elements.get_mut(2), |v| masker.mask_dialog_id(v));
+                mask_deg_component(seg.elements.get_mut(4), 0, |v| masker.mask_dialog_id(v));
             }
             "HNVSK" => {
                 mask_deg_component(seg.elements.get_mut(3), 2, |v| masker.mask_system_id(v));
@@ -303,6 +304,9 @@ fn mask_inner_segment(seg: &mut RawSegment, masker: &mut TraceMasker) -> Result<
             mask_text_element(seg.elements.get_mut(1), |v| masker.mask_user_id(v));
             mask_text_element(seg.elements.get_mut(2), |v| masker.mask_system_id(v));
         }
+        "HKVVB" => {
+            mask_text_element(seg.elements.get_mut(3), |_| "PRODUCT_ID".to_owned());
+        }
         "HISYN" => {
             mask_text_element(seg.elements.get_mut(0), |v| masker.mask_system_id(v));
         }
@@ -319,6 +323,22 @@ fn mask_inner_segment(seg: &mut RawSegment, masker: &mut TraceMasker) -> Result<
             mask_text_element(seg.elements.get_mut(5), |v| masker.mask_name(v));
             mask_text_element(seg.elements.get_mut(6), |v| masker.mask_name(v));
             mask_text_element(seg.elements.get_mut(7), |_| "Account".to_owned());
+            // DE 9 (index 8): optional account limit (KLV) — strip sensitive monetary limits.
+            if let Some(limit_elem) = seg.elements.get_mut(8) {
+                *limit_elem = Element::Empty;
+            }
+            // DE 10.. (index 9..): preserve only standard allowed-order DEGs [order_code, num_sigs]
+            // and strip any per-order limits or trailing bank-specific extension elements.
+            for elem in seg.elements.iter_mut().skip(9) {
+                match elem {
+                    Element::Group(comps) if is_allowed_order_deg(comps) => {
+                        comps.truncate(2);
+                    }
+                    _ => {
+                        *elem = Element::Empty;
+                    }
+                }
+            }
         }
         "HISPA" => {
             for elem in &mut seg.elements {
@@ -394,12 +414,50 @@ fn mask_inner_segment(seg: &mut RawSegment, masker: &mut TraceMasker) -> Result<
             mask_text_element(seg.elements.get_mut(10), |v| masker.mask_tan_medium(v));
         }
         "HITAN" => {
+            if let Some(Element::Text(s)) = seg.elements.get_mut(3)
+                && !s.is_empty()
+                && !s.trim().eq_ignore_ascii_case("nochallenge")
+            {
+                *s = "REDACTED CHALLENGE".to_owned();
+            }
             mask_text_element(seg.elements.get_mut(6), |v| masker.mask_tan_medium(v));
         }
         "HITAB" => {
             for elem in seg.elements.iter_mut().skip(1) {
+                mask_deg_component(Some(elem), 3, |v| masker.mask_ref(v));
+                mask_deg_component(Some(elem), 8, |v| masker.mask_ref(v));
                 mask_deg_component(Some(elem), 9, |v| masker.mask_tan_medium(v));
                 mask_deg_component(Some(elem), 10, |_| "+49***0000".to_owned());
+                mask_deg_component(Some(elem), 11, |_| "+4900000000".to_owned());
+                if let Element::Group(comps) = elem {
+                    let sms_is_kti = seg.version >= 5
+                        || comps
+                            .get(12)
+                            .and_then(Element::as_text)
+                            .is_some_and(looks_like_iban);
+                    if let Some(sms_acct) = comps.get_mut(12) {
+                        match sms_acct {
+                            Element::Text(s) if !s.is_empty() => {
+                                *s = if looks_like_iban(s) {
+                                    masker.mask_iban(s)
+                                } else {
+                                    masker.mask_account_number(s)
+                                };
+                            }
+                            Element::Group(_) => {
+                                if sms_is_kti {
+                                    mask_kti_element(Some(sms_acct), masker);
+                                } else {
+                                    mask_ktv_element(Some(sms_acct), masker);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if sms_is_kti {
+                        mask_text_element(comps.get_mut(14), |v| masker.mask_account_number(v));
+                    }
+                }
             }
         }
         "HIRMG" | "HIRMS" => {
@@ -447,6 +505,34 @@ fn mask_deg_component(elem: Option<&mut Element>, index: usize, f: impl FnOnce(&
         }
         _ => {}
     }
+}
+
+fn is_allowed_order_deg(comps: &[Element]) -> bool {
+    let Some(code) = comps.first().and_then(Element::as_text) else {
+        return false;
+    };
+    if !(2..=6).contains(&code.len())
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    match comps.get(1) {
+        None | Some(Element::Empty) => true,
+        Some(Element::Text(n)) => !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+fn looks_like_iban(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    b.len() >= 15
+        && b[0].is_ascii_alphabetic()
+        && b[1].is_ascii_alphabetic()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
 }
 
 fn backpatch_hnhbk_length(outer: &mut [u8]) -> Result<()> {
@@ -558,11 +644,11 @@ fn mask_xml_text_for_tag(
         "IBAN" => Some(masker.mask_iban(trimmed)),
         "Nm" => Some(masker.mask_name(trimmed)),
         "Ustrd" => Some("REDACTED REMITTANCE".to_owned()),
-        "Amt" => Some("10.00".to_owned()),
-        "EndToEndId" | "AcctSvcrRef" | "MndtId" | "Id" | "MsgId" | "TxId" | "InstrId" => {
-            Some(masker.mask_ref(trimmed))
-        }
-        "StrtNm" | "PstCd" | "TwnNm" | "AdrLine" => Some("REDACTED".to_owned()),
+        "Amt" | "TtlChrgsAndTaxAmt" => Some("10.00".to_owned()),
+        "EndToEndId" | "AcctSvcrRef" | "MndtId" | "Id" | "MsgId" | "TxId" | "InstrId"
+        | "NtryRef" | "Ref" => Some(masker.mask_ref(trimmed)),
+        "AddtlNtryInf" | "AddtlTxInf" | "AddtlRmtInf" | "BldgNb" | "Dept" | "SubDept"
+        | "StrtNm" | "PstCd" | "TwnNm" | "AdrLine" => Some("REDACTED".to_owned()),
         _ => None,
     }
 }
@@ -663,12 +749,7 @@ fn mask_mt940_account(body: &str, masker: &mut TraceMasker) -> String {
         } else {
             format!("{blz}/{masked_acct}")
         }
-    } else if trimmed.len() >= 15
-        && trimmed.as_bytes()[0].is_ascii_alphabetic()
-        && trimmed.as_bytes()[1].is_ascii_alphabetic()
-        && trimmed.as_bytes()[2].is_ascii_digit()
-        && trimmed.as_bytes()[3].is_ascii_digit()
-    {
+    } else if looks_like_iban(trimmed) {
         masker.mask_iban(trimmed)
     } else {
         masker.mask_account_number(trimmed)
