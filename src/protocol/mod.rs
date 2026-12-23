@@ -1,0 +1,343 @@
+//! Sans-I/O FinTS 3.0 protocol core, [`BankClient`], and [`DialogCore`].
+
+pub mod params;
+pub mod session;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use zeroize::Zeroizing;
+
+use crate::banks::quirks::QuirkPipeline;
+use crate::banks::{BankConfig, BankProfile};
+use crate::error::{FinTSError, Result};
+use crate::return_code::ResponseCodes;
+use crate::secret::Tan;
+use crate::segments::dialog::encode_hkend;
+use crate::transport::Transport;
+use crate::types::{
+    Blz, Clock, Credentials, ProductId, ProductVersion, SecurityFunction, SystemClock, SystemId,
+};
+use crate::wire::RawSegment;
+use crate::wire::envelope::{
+    EnvelopeConfig, generate_control_ref, unwrap_pin_tan_with_inner_transform, wrap_pin_tan,
+};
+
+/// Configured FinTS 3.0 client bound to a registered product, bank endpoint, profile, and transport.
+#[derive(Clone)]
+pub struct BankClient {
+    product_id: ProductId,
+    product_version: ProductVersion,
+    bank: BankConfig,
+    profile: BankProfile,
+    quirks: QuirkPipeline,
+    transport: Arc<dyn Transport>,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for BankClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BankClient")
+            .field("product_id", &self.product_id)
+            .field("product_version", &self.product_version)
+            .field("bank", &self.bank)
+            .field("profile", &self.profile)
+            .field("quirks", &self.quirks)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BankClient {
+    /// Start building a [`BankClient`] with validated product metadata and bank configuration.
+    #[must_use]
+    pub fn builder(
+        product_id: ProductId,
+        product_version: ProductVersion,
+        bank: BankConfig,
+    ) -> BankClientBuilder {
+        BankClientBuilder {
+            product_id,
+            product_version,
+            profile: bank.effective_profile(),
+            bank,
+            quirks: QuirkPipeline::default_tolerant(),
+            transport: None,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Configured FinTS Product ID.
+    #[must_use]
+    pub fn product_id(&self) -> &ProductId {
+        &self.product_id
+    }
+
+    /// Configured application product version.
+    #[must_use]
+    pub fn product_version(&self) -> &ProductVersion {
+        &self.product_version
+    }
+
+    /// Bank endpoint configuration.
+    #[must_use]
+    pub fn bank(&self) -> &BankConfig {
+        &self.bank
+    }
+
+    /// Target bank's 8-digit Bankleitzahl.
+    #[must_use]
+    pub fn blz(&self) -> &Blz {
+        &self.bank.blz
+    }
+
+    /// Target bank's FinTS endpoint URL.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.bank.url
+    }
+
+    /// Effective declarative [`BankProfile`].
+    #[must_use]
+    pub fn profile(&self) -> &BankProfile {
+        &self.profile
+    }
+
+    /// Configured 3-stage [`QuirkPipeline`].
+    #[must_use]
+    pub fn quirks(&self) -> &QuirkPipeline {
+        &self.quirks
+    }
+
+    /// Configured async [`Transport`].
+    #[must_use]
+    pub fn transport(&self) -> &dyn Transport {
+        self.transport.as_ref()
+    }
+
+    /// Configured wall-clock source.
+    #[must_use]
+    pub fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
+    }
+}
+
+/// Builder for [`BankClient`].
+pub struct BankClientBuilder {
+    product_id: ProductId,
+    product_version: ProductVersion,
+    bank: BankConfig,
+    profile: BankProfile,
+    quirks: QuirkPipeline,
+    transport: Option<Arc<dyn Transport>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl BankClientBuilder {
+    /// Supply the async [`Transport`] implementation used for FinTS message exchanges.
+    #[must_use]
+    pub fn with_transport(mut self, transport: Arc<dyn Transport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// Override the resolved [`BankProfile`].
+    #[must_use]
+    pub fn with_profile(mut self, profile: BankProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Override the default tolerant [`QuirkPipeline`].
+    #[must_use]
+    pub fn with_quirks(mut self, quirks: QuirkPipeline) -> Self {
+        self.quirks = quirks;
+        self
+    }
+
+    /// Supply a deterministic [`Clock`] implementation (useful for tests).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Build the [`BankClient`], returning [`FinTSError::InvalidConfig`] if no transport was set.
+    pub fn build(self) -> Result<BankClient> {
+        let transport = self.transport.ok_or_else(|| {
+            FinTSError::InvalidConfig(
+                "BankClient requires a Transport (call with_transport)".into(),
+            )
+        })?;
+
+        Ok(BankClient {
+            product_id: self.product_id,
+            product_version: self.product_version,
+            bank: self.bank,
+            profile: self.profile,
+            quirks: self.quirks,
+            transport,
+            clock: self.clock,
+        })
+    }
+}
+
+/// Decoded FinTS response produced by [`DialogCore::exchange_with_quirks`].
+#[derive(Debug, Clone)]
+pub struct ExchangeResponse {
+    /// Dialog ID echoed or assigned by the bank.
+    pub dialog_id: String,
+    /// Message sequence number echoed by the bank.
+    pub message_number: u32,
+    /// Unwrapped inner segments from `HNVSD`.
+    pub segments: Vec<RawSegment>,
+    /// Parsed `HIRMG`/`HIRMS` return codes.
+    pub codes: ResponseCodes,
+}
+
+/// Low-level FinTS dialog wire state shared across sync and normal dialogs.
+#[derive(Debug, Clone)]
+pub struct DialogCore {
+    dialog_id: String,
+    next_message_number: u32,
+    security_function: SecurityFunction,
+    system_id: SystemId,
+    ended: bool,
+}
+
+impl DialogCore {
+    /// Initialize a fresh [`DialogCore`] (`dialog_id = "0"`, `next_message_number = 1`).
+    #[must_use]
+    pub fn new(system_id: SystemId, security_function: SecurityFunction) -> Self {
+        Self {
+            dialog_id: "0".to_owned(),
+            next_message_number: 1,
+            security_function,
+            system_id,
+            ended: false,
+        }
+    }
+
+    /// Active FinTS dialog ID (`"0"` before bank assignment).
+    #[must_use]
+    pub fn dialog_id(&self) -> &str {
+        &self.dialog_id
+    }
+
+    /// Next 1-based message sequence number that will be sent.
+    #[must_use]
+    pub fn next_message_number(&self) -> u32 {
+        self.next_message_number
+    }
+
+    /// Returns `true` if the dialog has already ended or been aborted by the bank (`9800`).
+    #[must_use]
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Execute one FinTS request/response round-trip through the 3-stage quirk pipeline:
+    /// Stage 3 (outgoing) -> [`Transport::exchange`] -> Stage 1 (raw) -> `unwrap_pin_tan`
+    /// -> Stage 2 (unwrapped `HNVSD`) -> `ResponseCodes::parse`.
+    pub async fn exchange_with_quirks(
+        &mut self,
+        client: &BankClient,
+        creds: &Credentials,
+        business_segments: &[RawSegment],
+        tan: Option<&Tan>,
+    ) -> Result<ExchangeResponse> {
+        if self.ended {
+            return Err(FinTSError::InvalidState(
+                "cannot exchange messages on an ended FinTS dialog".into(),
+            ));
+        }
+
+        let wire_user_id = client.profile().user_id_rule.apply(&creds.user_id);
+        let msg_num = self.next_message_number;
+        self.next_message_number = self
+            .next_message_number
+            .checked_add(1)
+            .ok_or_else(|| FinTSError::InvalidState("message number overflow".into()))?;
+
+        let mut request_orders = HashMap::with_capacity(business_segments.len());
+        for (idx, seg) in business_segments.iter().enumerate() {
+            if let Ok(seg_num) = u16::try_from(idx + 3) {
+                request_orders.insert(seg_num, seg.code.clone());
+            }
+        }
+
+        let envelope_cfg = EnvelopeConfig {
+            blz: client.blz().clone(),
+            user_id: wire_user_id,
+            system_id: self.system_id.clone(),
+            dialog_id: self.dialog_id.clone(),
+            message_number: msg_num,
+            security_function: self.security_function.clone(),
+            control_ref: generate_control_ref(),
+            timestamp: client.clock().now(),
+        };
+
+        let wrapped = wrap_pin_tan(&envelope_cfg, business_segments, &creds.pin, tan)?;
+        let outgoing = Zeroizing::new(client.quirks().apply_outgoing_request(wrapped.to_vec()));
+
+        let outgoing_codes: Vec<&str> = business_segments.iter().map(|s| s.code.as_str()).collect();
+        tracing::debug!(
+            msg_num,
+            outgoing_bytes = outgoing.len(),
+            segments = ?outgoing_codes,
+            "sending FinTS message"
+        );
+
+        let raw_response = client.transport().exchange(client.url(), &outgoing).await?;
+        let repaired_raw = client.quirks().apply_raw_response(raw_response);
+        let unwrapped = unwrap_pin_tan_with_inner_transform(&repaired_raw, |inner| {
+            client.quirks().apply_unwrapped_response(inner.to_vec())
+        })?;
+
+        if unwrapped.message_number != msg_num {
+            tracing::warn!(
+                expected = msg_num,
+                received = unwrapped.message_number,
+                "bank response message_number differed from request"
+            );
+        }
+
+        if !unwrapped.dialog_id.is_empty() && unwrapped.dialog_id != "0" {
+            self.dialog_id = unwrapped.dialog_id.clone();
+        }
+
+        let codes = ResponseCodes::parse_with_request_orders(&unwrapped.segments, &request_orders)?;
+
+        let resp_codes: Vec<&str> = codes.codes.iter().map(|c| c.code.as_str()).collect();
+        tracing::debug!(
+            msg_num,
+            incoming_bytes = unwrapped.actual_length,
+            return_codes = ?resp_codes,
+            "received FinTS response"
+        );
+
+        if codes.has_code("9800") {
+            self.ended = true;
+        }
+
+        Ok(ExchangeResponse {
+            dialog_id: unwrapped.dialog_id,
+            message_number: unwrapped.message_number,
+            segments: unwrapped.segments,
+            codes,
+        })
+    }
+
+    /// Cleanly terminate an open dialog with `HKEND:1` if the bank assigned a dialog ID.
+    pub async fn send_hkend(&mut self, client: &BankClient, creds: &Credentials) -> Result<()> {
+        if self.ended || self.dialog_id == "0" {
+            self.ended = true;
+            return Ok(());
+        }
+        let hkend = encode_hkend(&self.dialog_id);
+        let res = self
+            .exchange_with_quirks(client, creds, &[hkend], None)
+            .await;
+        self.ended = true;
+        res.map(|_| ())
+    }
+}

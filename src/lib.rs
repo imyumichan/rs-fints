@@ -9,10 +9,19 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs)]
 
+pub mod banks;
 pub mod error;
+pub mod jobs;
 pub mod return_code;
 pub mod secret;
+pub mod transport;
 pub mod types;
+
+#[cfg(feature = "tooling")]
+pub mod protocol;
+#[cfg(not(feature = "tooling"))]
+#[allow(dead_code)]
+pub(crate) mod protocol;
 
 #[cfg(feature = "tooling")]
 pub mod segments;
@@ -26,11 +35,22 @@ pub mod wire;
 #[allow(dead_code)]
 pub(crate) mod wire;
 
+pub use banks::directory::{BankDirectory, BankEntry, CsvBankDirectory};
+pub use banks::quirks::{Quirk, QuirkPipeline};
+pub use banks::{
+    BankConfig, BankProfile, BookingIdSource, InitMode, TanOverride, UserIdRule, profile_for_blz,
+};
 pub use error::{
     BankError, ErrorCategory, FinTSError, OrderKind, Result, TransportError, TransportErrorKind,
 };
+pub use jobs::Completed;
+pub use jobs::open::synchronise;
+pub use protocol::params::{Bpd, TanMedium, TanMethod, Upd, accounts_from_upd};
+pub use protocol::session::{SESSION_STATE_FORMAT, SessionState};
+pub use protocol::{BankClient, BankClientBuilder};
 pub use return_code::{Notice, ResponseCodes, ReturnCode, ReturnCodeKind, ReturnCodeScope};
 pub use secret::{Pin, Tan};
+pub use transport::{BoxFuture, Transport};
 pub use types::{
     Account, AccountCapabilities, AccountKey, Bic, Blz, Clock, Credentials, Currency, DateRange,
     Iban, Money, ProductId, ProductVersion, SecurityFunction, SystemClock, SystemId, UserId,

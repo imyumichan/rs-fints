@@ -1,0 +1,11 @@
+[package]
+name = "testbank"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "In-process synthetic FinTS 3.0 bank server for rs-fints integration testing"
+
+[dependencies]
+rs-fints = { path = "../..", default-features = false, features = ["tooling"] }
