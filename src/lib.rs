@@ -15,6 +15,12 @@ pub mod secret;
 pub mod types;
 
 #[cfg(feature = "tooling")]
+pub mod segments;
+#[cfg(not(feature = "tooling"))]
+#[allow(dead_code)]
+pub(crate) mod segments;
+
+#[cfg(feature = "tooling")]
 pub mod wire;
 #[cfg(not(feature = "tooling"))]
 #[allow(dead_code)]
