@@ -11,6 +11,7 @@
 
 pub mod banks;
 pub mod error;
+pub mod formats;
 pub mod jobs;
 pub mod return_code;
 pub mod secret;
@@ -42,6 +43,10 @@ pub use banks::{
 };
 pub use error::{
     BankError, ErrorCategory, FinTSError, OrderKind, Result, TransportError, TransportErrorKind,
+};
+pub use formats::{
+    Counterparty, FetchCompleteness, RawDocument, StatementFormat, StatementResult, Transaction,
+    TransactionStatus, TxDetail,
 };
 pub use jobs::open::{Opened, fetch_tan_media, open, synchronise};
 pub use jobs::{CancelOutcome, Completed, Dialog, PendingResume, ResumableJob, Resume, Step};
