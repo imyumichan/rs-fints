@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
-use jiff::civil::Date;
+use jiff::civil::{Date, DateTime};
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
     BankClient, BankConfig, Blz, BoxFuture, Clock, Credentials, DateRange, Dialog,
@@ -867,6 +867,7 @@ async fn submit_tan_minimal_9941_hitan_preserves_original_challenge_text_and_med
     let Step::NeedTan { challenge, resume } = step else {
         panic!("expected Step::NeedTan");
     };
+    let expected_valid_until = Some(DateTime::constant(2026, 12, 23, 23, 59, 59, 0));
     assert_eq!(
         challenge.challenge_text.as_deref(),
         Some("Bitte photoTAN scannen")
@@ -878,8 +879,9 @@ async fn submit_tan_minimal_9941_hitan_preserves_original_challenge_text_and_med
             data: png_bytes.clone(),
         })
     );
+    assert_eq!(challenge.valid_until, expected_valid_until);
 
-    // Wrong TAN -> 9941 with minimal HITAN must preserve original challenge_text, media, and raw_hhduc.
+    // Wrong TAN -> 9941 with minimal HITAN must preserve original challenge_text, media, raw_hhduc, and valid_until.
     let Step::NeedTan {
         challenge: retry_challenge,
         resume: retry_resume,
@@ -906,6 +908,7 @@ async fn submit_tan_minimal_9941_hitan_preserves_original_challenge_text_and_med
         })
     );
     assert_eq!(retry_challenge.raw_hhduc, Some(hhduc));
+    assert_eq!(retry_challenge.valid_until, expected_valid_until);
 
     // Submitting the valid TAN completes the dialog cleanly.
     let Step::Done(opened) = dialog

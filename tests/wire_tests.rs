@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use proptest::prelude::*;
-use rs_fints::return_code::{ResponseCodes, ReturnCodeScope, classify};
+use rs_fints::return_code::{ResponseCodes, ReturnCodeKind, ReturnCodeScope, classify};
 use rs_fints::segments::params::decode_hitans;
 use rs_fints::segments::transactions::encode_hkcaz;
 use rs_fints::wire::envelope::{EnvelopeConfig, unwrap_pin_tan, wrap_pin_tan};
@@ -264,42 +264,61 @@ fn make_v5_tuple(sf: &str, name: &str, include_field_21: bool) -> Vec<Element> {
     v
 }
 
-fn make_v6_tuple(sf: &str, name: &str, include_field_19: bool) -> Vec<Element> {
+fn make_v6_tuple(
+    sf: &str,
+    name: &str,
+    challenge_structured: &str,
+    response_hhd_uc_required: &str,
+    include_field_20: bool,
+) -> Vec<Element> {
     let mut v = vec![
-        Element::text(sf),           // 0 sec_func
-        Element::text("2"),          // 1 tan_process
-        Element::text("photoTAN"),   // 2 tech_id
-        Element::text("HHD"),        // 3 zka_id
-        Element::text("1.4"),        // 4 zka_ver
-        Element::text(name),         // 5 name
-        Element::text("6"),          // 6 max_tan_len
-        Element::text("2"),          // 7 allowed_format
-        Element::text("TAN"),        // 8 text_return_val
-        Element::text("3"),          // 9 max_return_len
-        Element::text("1"),          // 10 multi_tan
-        Element::text("1"),          // 11 tan_time_dlg
-        Element::text("N"),          // 12 cancel_allowed
-        Element::text("0"),          // 13 sms_acct_req
-        Element::text("0"),          // 14 order_acct_req
-        Element::text("N"),          // 15 challenge_class_req
-        Element::text("J"),          // 16 response_hhd_uc_required
-        Element::text("00"),         // 17 init_mode
-        Element::text("1"),          // 18 tan_medium_req
+        Element::text(sf),                       // 0 sec_func
+        Element::text("2"),                      // 1 tan_process
+        Element::text("photoTAN"),               // 2 tech_id
+        Element::text("HHD"),                    // 3 zka_id
+        Element::text("1.4"),                    // 4 zka_ver
+        Element::text(name),                     // 5 name
+        Element::text("6"),                      // 6 max_tan_len
+        Element::text("2"),                      // 7 allowed_format
+        Element::text("TAN"),                    // 8 text_return_val
+        Element::text("3"),                      // 9 max_return_len
+        Element::text("1"),                      // 10 multi_tan
+        Element::text("1"),                      // 11 tan_time_dlg
+        Element::text("N"),                      // 12 cancel_allowed
+        Element::text("0"),                      // 13 sms_acct_req
+        Element::text("0"),                      // 14 order_acct_req
+        Element::text("N"),                      // 15 challenge_class_req
+        Element::text(challenge_structured),     // 16 challenge_structured
+        Element::text("00"),                     // 17 init_mode
+        Element::text("1"),                      // 18 tan_medium_req
+        Element::text(response_hhd_uc_required), // 19 response_hhd_uc_required
     ];
-    if include_field_19 {
-        v.push(Element::text("3")); // 19 supported_media_num
+    if include_field_20 {
+        v.push(Element::text("3")); // 20 supported_media_num
     }
     v
 }
 
-fn make_v7_tuple(sf: &str, name: &str, decoupled_fields: Option<(u32, u32, u32, &str, &str)>) -> Vec<Element> {
-    let mut v = make_v6_tuple(sf, name, decoupled_fields.is_some());
+fn make_v7_tuple(
+    sf: &str,
+    name: &str,
+    challenge_structured: &str,
+    response_hhd_uc_required: &str,
+    decoupled_fields: Option<(u32, u32, u32, &str, &str)>,
+) -> Vec<Element> {
+    let mut v = make_v6_tuple(
+        sf,
+        name,
+        challenge_structured,
+        response_hhd_uc_required,
+        decoupled_fields.is_some(),
+    );
     if let Some((max_polls, first_wait, next_wait, manual, auto_poll)) = decoupled_fields {
-        v.push(Element::text(max_polls.to_string()));  // 20 max_polls
-        v.push(Element::text(first_wait.to_string())); // 21 wait_before_first_poll
-        v.push(Element::text(next_wait.to_string()));  // 22 wait_before_next_poll
-        v.push(Element::text(manual));                 // 23 manual_confirmation_allowed
-        v.push(Element::text(auto_poll));              // 24 auto_polling_allowed
+        v.push(Element::text(max_polls.to_string())); // 21 max_polls
+        v.push(Element::text(first_wait.to_string())); // 22 wait_before_first_poll
+        v.push(Element::text(next_wait.to_string())); // 23 wait_before_next_poll
+        v.push(Element::text(manual)); // 24 manual_confirmation_allowed
+        v.push(Element::text(auto_poll)); // 25 auto_polling_allowed
     }
     v
 }
@@ -338,10 +357,10 @@ fn golden_multi_method_fi_shaped_hitans_v5_v6_v7_with_truncated_final_tuples() {
     );
     assert!(decode_hitans(&v5_bad).is_err());
 
-    // HITANS:6 — 2 methods: first full (20 fields), final truncated to 19 fields
+    // HITANS:6 — 2 methods: first full (21 fields), final truncated to 20 fields (no supported_media_num)
     let mut v6_comps = vec![Element::text("N"), Element::text("J"), Element::text("0")];
-    v6_comps.extend(make_v6_tuple("920", "smsTAN", true));
-    v6_comps.extend(make_v6_tuple("922", "photoTAN", false));
+    v6_comps.extend(make_v6_tuple("920", "smsTAN", "J", "N", true));
+    v6_comps.extend(make_v6_tuple("922", "photoTAN", "N", "J", false));
     let v6_seg = RawSegment::new(
         "HITANS",
         11,
@@ -353,15 +372,40 @@ fn golden_multi_method_fi_shaped_hitans_v5_v6_v7_with_truncated_final_tuples() {
     assert_eq!(v6.version, 6);
     assert!(v6.multi_tan_allowed);
     assert_eq!(v6.methods.len(), 2);
-    assert_eq!(v6.methods[0].response_hhd_uc_required, Some(true));
+    assert_eq!(v6.methods[0].sec_func.as_str(), "920");
+    assert_eq!(v6.methods[0].challenge_structured, Some(true));
+    assert_eq!(v6.methods[0].response_hhd_uc_required, Some(false));
     assert_eq!(v6.methods[0].supported_media_num, Some(3));
     assert_eq!(v6.methods[1].sec_func.as_str(), "922");
+    assert_eq!(v6.methods[1].challenge_structured, Some(false));
+    assert_eq!(v6.methods[1].response_hhd_uc_required, Some(true));
     assert_eq!(v6.methods[1].supported_media_num, None);
 
-    // HITANS:7 — 2 methods: first full decoupled (25 fields), final truncated to 19 fields (no decoupled tail)
+    // HITANS:6 final tuple truncated to 19 (< min 20) fails closed
+    let mut v6_short = vec![Element::text("N"), Element::text("J"), Element::text("0")];
+    v6_short.extend(
+        make_v6_tuple("922", "photoTAN", "N", "J", false)
+            .into_iter()
+            .take(19),
+    );
+    let v6_bad = RawSegment::new(
+        "HITANS",
+        11,
+        6,
+        vec![Element::text("1"), Element::text("1"), Element::text("0"), Element::group(v6_short)],
+    );
+    assert!(decode_hitans(&v6_bad).is_err());
+
+    // HITANS:7 — 2 methods: first full decoupled (26 fields), final truncated to 20 fields (no supported_media_num or decoupled tail)
     let mut v7_comps = vec![Element::text("N"), Element::text("N"), Element::text("0")];
-    v7_comps.extend(make_v7_tuple("921", "pushTAN 2.0", Some((40, 5, 2, "N", "J"))));
-    v7_comps.extend(make_v7_tuple("922", "chipTAN-QR", None));
+    v7_comps.extend(make_v7_tuple(
+        "921",
+        "pushTAN 2.0",
+        "J",
+        "N",
+        Some((40, 5, 2, "N", "J")),
+    ));
+    v7_comps.extend(make_v7_tuple("922", "chipTAN-QR", "N", "J", None));
     let v7_seg = RawSegment::new(
         "HITANS",
         12,
@@ -373,19 +417,28 @@ fn golden_multi_method_fi_shaped_hitans_v5_v6_v7_with_truncated_final_tuples() {
     assert_eq!(v7.version, 7);
     assert_eq!(v7.methods.len(), 2);
     assert_eq!(v7.methods[0].sec_func.as_str(), "921");
+    assert_eq!(v7.methods[0].challenge_structured, Some(true));
+    assert_eq!(v7.methods[0].response_hhd_uc_required, Some(false));
+    assert_eq!(v7.methods[0].supported_media_num, Some(3));
     assert_eq!(v7.methods[0].max_polls, Some(40));
     assert_eq!(v7.methods[0].wait_before_first_poll, Some(5));
     assert_eq!(v7.methods[0].wait_before_next_poll, Some(2));
     assert_eq!(v7.methods[0].manual_confirmation_allowed, Some(false));
     assert_eq!(v7.methods[0].auto_polling_allowed, Some(true));
     assert_eq!(v7.methods[1].sec_func.as_str(), "922");
+    assert_eq!(v7.methods[1].challenge_structured, Some(false));
+    assert_eq!(v7.methods[1].response_hhd_uc_required, Some(true));
     assert_eq!(v7.methods[1].supported_media_num, None);
     assert_eq!(v7.methods[1].max_polls, None);
     assert_eq!(v7.methods[1].auto_polling_allowed, None);
 
-    // HITANS:7 final tuple truncated to 18 (< min 19) fails closed
+    // HITANS:7 final tuple truncated to 19 (< min 20) fails closed
     let mut v7_short = vec![Element::text("N"), Element::text("N"), Element::text("0")];
-    v7_short.extend(make_v7_tuple("922", "chipTAN", None).into_iter().take(18));
+    v7_short.extend(
+        make_v7_tuple("922", "chipTAN", "N", "J", None)
+            .into_iter()
+            .take(19),
+    );
     let v7_bad = RawSegment::new(
         "HITANS",
         12,
@@ -465,11 +518,12 @@ fn fail_closed_on_missing_or_malformed_hirmg_hirms_and_envelope() {
         Err(FinTSError::InvalidResponse(_))
     ));
 
-    // Empty HIRMG, non-DEG HIRMG, invalid 4-digit code, HIRMS without reference
+    // Empty HIRMG, non-DEG HIRMG, invalid 4-digit code (4xxx-8xxx), HIRMS without reference
     for bad_wire in [
         &b"HIRMG:2:2'"[..],
         &b"HIRMG:2:2+0010'"[..],
-        &b"HIRMG:2:2+1010::BadLeadDigit'"[..],
+        &b"HIRMG:2:2+4010::BadLeadDigit'"[..],
+        &b"HIRMG:2:2+5010::BadLeadDigit'"[..],
         &b"HIRMG:2:2+999::TooShort'"[..],
         &b"HIRMG:2:2+0010::OK'HIRMS:3:2+0020::NoRef'"[..],
     ] {
@@ -479,6 +533,22 @@ fn fail_closed_on_missing_or_malformed_hirmg_hirms_and_envelope() {
             "expected InvalidResponse for {}",
             String::from_utf8_lossy(bad_wire)
         );
+    }
+
+    // 1xxx and 2xxx informational codes (e.g., 1040 BPD updated) parse as Success, not 3xxx notices or errors
+    let info_segs = tokenize(
+        b"HIRMG:2:2+0010::OK'HIRMS:3:2:3+1040::BPD aktualisiert+2010::Informational'",
+    )
+    .unwrap();
+    let info_rc = ResponseCodes::parse(&info_segs).unwrap();
+    assert!(info_rc.primary_error().is_none());
+    assert!(info_rc.unconsumed_notices(&[]).is_empty());
+    for code in ["1040", "2010"] {
+        let entry = info_rc.find_code(code).unwrap();
+        assert_eq!(entry.kind(), ReturnCodeKind::Success);
+        assert!(entry.is_success());
+        assert!(!entry.is_warning());
+        assert!(!entry.is_error());
     }
 
     // Missing HNHBK or missing/non-binary HNVSD fail closed

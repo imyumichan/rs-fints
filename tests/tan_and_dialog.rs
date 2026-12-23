@@ -697,7 +697,7 @@ fn build_mixed_hitans_segments() -> Vec<RawSegment> {
         ],
     );
 
-    // HITANS:6 (stride 20) advertising method 902 only
+    // HITANS:6 (stride 21) advertising method 902 only
     let hitans_6 = RawSegment::new(
         "HITANS",
         0,
@@ -710,7 +710,7 @@ fn build_mixed_hitans_segments() -> Vec<RawSegment> {
                 Element::text("N"),
                 Element::text("N"),
                 Element::text("0"),
-                // Method 902 (20 fields)
+                // Method 902 (21 fields)
                 Element::text("902"),
                 Element::text("2"),
                 Element::text("chipTAN"),
@@ -727,15 +727,16 @@ fn build_mixed_hitans_segments() -> Vec<RawSegment> {
                 Element::text("N"),
                 Element::text("N"),
                 Element::text("N"),
-                Element::text("J"),
+                Element::text("N"),
                 Element::text("00"),
                 Element::text("0"),
+                Element::text("J"),
                 Element::text("0"),
             ]),
         ],
     );
 
-    // HITANS:7 (stride 25) advertising method 903 only
+    // HITANS:7 (stride 26) advertising method 903 only
     let hitans_7 = RawSegment::new(
         "HITANS",
         0,
@@ -748,7 +749,7 @@ fn build_mixed_hitans_segments() -> Vec<RawSegment> {
                 Element::text("N"),
                 Element::text("N"),
                 Element::text("0"),
-                // Method 903 (25 fields)
+                // Method 903 (26 fields)
                 Element::text("903"),
                 Element::text("2"),
                 Element::text("pushTAN"),
@@ -768,6 +769,7 @@ fn build_mixed_hitans_segments() -> Vec<RawSegment> {
                 Element::text("N"),
                 Element::text("00"),
                 Element::text("0"),
+                Element::text("N"),
                 Element::text("5"),
                 Element::text("30"),
                 Element::text("5"),
