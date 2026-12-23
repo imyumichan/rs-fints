@@ -1,0 +1,37 @@
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "rs-fints"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Pure-Rust FinTS 3.0 PIN/TAN client library for German banks"
+keywords = ["fints", "hbci", "banking", "sepa", "camt"]
+categories = ["api-bindings", "finance"]
+
+[features]
+default = ["http"]
+http = ["dep:reqwest"]
+trace = []
+tooling = []
+
+[dependencies]
+base64 = "0.22"
+encoding_rs = "0.8"
+jiff = { version = "0.2", features = ["serde"] }
+quick-xml = "0.37"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"], optional = true }
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1"
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util"] }
