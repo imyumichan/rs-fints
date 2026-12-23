@@ -2,6 +2,7 @@
 
 pub mod dialog;
 pub mod params;
+pub mod tan;
 
 use thiserror::Error;
 

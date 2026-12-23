@@ -50,6 +50,7 @@ pub use protocol::session::{SESSION_STATE_FORMAT, SessionState};
 pub use protocol::{BankClient, BankClientBuilder};
 pub use return_code::{Notice, ResponseCodes, ReturnCode, ReturnCodeKind, ReturnCodeScope};
 pub use secret::{Pin, Tan};
+pub use segments::tan::{TanMedia, TanProcess};
 pub use transport::{BoxFuture, Transport};
 pub use types::{
     Account, AccountCapabilities, AccountKey, Bic, Blz, Clock, Credentials, Currency, DateRange,

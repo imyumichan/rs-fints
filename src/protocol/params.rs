@@ -107,18 +107,7 @@ impl From<HitansMethod> for TanMethod {
     }
 }
 
-/// Active TAN medium (e.g., pushTAN device or chipTAN card) returned by `HITAB`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TanMedium {
-    /// Bank-assigned TAN medium designation (`Bezeichnung des TAN-Mediums`).
-    pub name: String,
-    /// Optional status code (`1` = active, `2` = available).
-    pub status: Option<u8>,
-    /// Optional card number (for chipTAN media).
-    pub card_number: Option<String>,
-    /// Optional masked mobile phone number (for smsTAN media).
-    pub mobile_number: Option<String>,
-}
+pub use crate::segments::tan::TanMedium;
 
 /// Parsed Bank Parameter Data (BPD) collected from a bank's dialog initialization response.
 #[derive(Debug, Clone, PartialEq, Eq)]
