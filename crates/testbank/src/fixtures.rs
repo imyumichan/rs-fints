@@ -23,6 +23,59 @@ pub struct TestAccountFixture {
     pub allowed_orders: Vec<String>,
 }
 
+/// Configurable synthetic TAN medium returned inside `HITAB:4/5`.
+#[derive(Debug, Clone)]
+pub struct TestTanMediumFixture {
+    /// TAN medium class (`"M"` mobile, `"G"` generator, `"A"` all).
+    pub class: String,
+    /// Status code (`1` = active, `2` = available, `0` = used).
+    pub status: u8,
+    /// Optional security function code (e.g., `"921"`).
+    pub security_function: Option<String>,
+    /// Medium designation (`Bezeichnung des TAN-Mediums`).
+    pub name: String,
+    /// Optional masked mobile number.
+    pub mobile_masked: Option<String>,
+}
+
+/// Synthetic SCA challenge behavior used by [`crate::TestBank`] on normal dialog `open()`.
+#[derive(Debug, Clone)]
+pub enum LoginScaMode {
+    /// Bank grants immediate `3076` SCA exemption.
+    Exempt,
+    /// Bank issues a `0030` manual TAN challenge with optional `HHD_UC` bytes and retryable `9941`.
+    ManualTan {
+        /// Expected TAN string to accept.
+        expected_tan: String,
+        /// Challenge text emitted in `HITAN` DE 4.
+        challenge_text: String,
+        /// Optional raw `HHD_UC` binary payload emitted in `HITAN` DE 5.
+        hhduc: Option<Vec<u8>>,
+        /// Number of wrong TAN attempts before locking with `9931` + `9800`.
+        max_wrong_attempts: u32,
+    },
+    /// Bank issues a `3955` decoupled pushTAN challenge that stays `3956` for `pending_polls`
+    /// status polls before succeeding with `0020`.
+    DecoupledPushTan {
+        /// Number of `HKTAN` status polls returning `3956` before approval (`0020`).
+        pending_polls: u32,
+        /// Challenge text emitted in `HITAN` DE 4.
+        challenge_text: String,
+    },
+}
+
+/// Build a binary `HHD_UC` matrix-code payload (`[mime_len][mime][data_len][image]`).
+#[must_use]
+pub fn build_matrix_hhduc(mime_type: &str, image_bytes: &[u8]) -> Vec<u8> {
+    let mime_bytes = mime_type.as_bytes();
+    let mut out = Vec::with_capacity(4 + mime_bytes.len() + image_bytes.len());
+    out.extend_from_slice(&(mime_bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(mime_bytes);
+    out.extend_from_slice(&(image_bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(image_bytes);
+    out
+}
+
 /// Configuration driving [`crate::TestBank`] behavior and returned BPD/UPD/status fixtures.
 #[derive(Debug, Clone)]
 pub struct TestBankConfig {
@@ -54,6 +107,16 @@ pub struct TestBankConfig {
     pub camt_descriptors: Vec<String>,
     /// Days stored advertised in `HICAZS:1` / `HIKAZS:7`.
     pub days_stored: u32,
+    /// SCA challenge mode applied during normal dialog `open()`.
+    pub login_sca: LoginScaMode,
+    /// Registered TAN media returned in `HITAB:4/5`.
+    pub tan_media: Vec<TestTanMediumFixture>,
+    /// `HITANS:7` `max_polls` advertised for decoupled pushTAN (`921`).
+    pub decoupled_max_polls: u32,
+    /// Whether `HITANS` advertises `cancel_allowed = true` (`"J"`).
+    pub cancel_allowed: bool,
+    /// Whether BPD includes `HITABS:5` (set `false` to test `VersionMismatch` on `HKTAB`).
+    pub advertise_hitabs: bool,
 }
 
 impl Default for TestBankConfig {
@@ -85,11 +148,42 @@ impl Default for TestBankConfig {
                 "urn:iso:std:iso:20022:tech:xsd:camt.052.001.08".into(),
             ],
             days_stored: 90,
+            login_sca: LoginScaMode::Exempt,
+            tan_media: vec![
+                TestTanMediumFixture {
+                    class: "M".into(),
+                    status: 1,
+                    security_function: Some("921".into()),
+                    name: "iPhone-Push".into(),
+                    mobile_masked: Some("+49****890".into()),
+                },
+                TestTanMediumFixture {
+                    class: "G".into(),
+                    status: 1,
+                    security_function: Some("922".into()),
+                    name: "photoTAN-Reader".into(),
+                    mobile_masked: None,
+                },
+            ],
+            decoupled_max_polls: 30,
+            cancel_allowed: true,
+            advertise_hitabs: true,
         }
     }
 }
 
 impl TestBankConfig {
+    /// Override the bank's 8-digit BLZ (also updates default account BLZ).
+    #[must_use]
+    pub fn with_blz(mut self, blz: impl Into<String>) -> Self {
+        let blz = blz.into();
+        for acct in &mut self.accounts {
+            acct.blz = blz.clone();
+        }
+        self.blz = blz;
+        self
+    }
+
     /// Override the UPD version (use `0` to verify UPD v0 non-persistence).
     #[must_use]
     pub fn with_upd_version(mut self, version: u32) -> Self {
@@ -115,6 +209,34 @@ impl TestBankConfig {
     #[must_use]
     pub fn with_extra_notice(mut self, code: impl Into<String>, text: impl Into<String>) -> Self {
         self.extra_notice = Some((code.into(), text.into()));
+        self
+    }
+
+    /// Configure the SCA challenge behavior on dialog `open()`.
+    #[must_use]
+    pub fn with_login_sca(mut self, mode: LoginScaMode) -> Self {
+        self.login_sca = mode;
+        self
+    }
+
+    /// Override `HITANS:7` `max_polls` advertised for decoupled pushTAN (`921`).
+    #[must_use]
+    pub fn with_decoupled_max_polls(mut self, max_polls: u32) -> Self {
+        self.decoupled_max_polls = max_polls;
+        self
+    }
+
+    /// Configure whether `HITANS` advertises `cancel_allowed = true`.
+    #[must_use]
+    pub fn with_cancel_allowed(mut self, allowed: bool) -> Self {
+        self.cancel_allowed = allowed;
+        self
+    }
+
+    /// Configure whether BPD advertises `HITABS:5`.
+    #[must_use]
+    pub fn with_advertise_hitabs(mut self, advertise: bool) -> Self {
+        self.advertise_hitabs = advertise;
         self
     }
 
@@ -190,6 +312,9 @@ impl TestBankConfig {
             ],
         ));
 
+        let cancel_flag = if self.cancel_allowed { "J" } else { "N" };
+        let max_polls_str = self.decoupled_max_polls.to_string();
+
         // HITANS:6 (stride 20)
         segs.push(RawSegment::new(
             "HITANS",
@@ -216,7 +341,7 @@ impl TestBankConfig {
                     Element::text("6"),
                     Element::text("N"),
                     Element::text("0"),
-                    Element::text("J"),
+                    Element::text(cancel_flag),
                     Element::text("N"),
                     Element::text("N"),
                     Element::text("N"),
@@ -254,7 +379,7 @@ impl TestBankConfig {
                     Element::text("6"),
                     Element::text("N"),
                     Element::text("0"),
-                    Element::text("J"),
+                    Element::text(cancel_flag),
                     Element::text("N"),
                     Element::text("N"),
                     Element::text("N"),
@@ -262,7 +387,7 @@ impl TestBankConfig {
                     Element::text("00"),
                     Element::text("2"),
                     Element::text("5"),
-                    Element::text("30"),
+                    Element::text(max_polls_str.as_str()),
                     Element::text("5"),
                     Element::text("2"),
                     Element::text("J"),
@@ -280,7 +405,7 @@ impl TestBankConfig {
                     Element::text("6"),
                     Element::text("N"),
                     Element::text("0"),
-                    Element::text("J"),
+                    Element::text(cancel_flag),
                     Element::text("N"),
                     Element::text("N"),
                     Element::text("N"),
@@ -367,14 +492,42 @@ impl TestBankConfig {
         ));
 
         // HITABS:5
-        segs.push(RawSegment::new(
-            "HITABS",
-            alloc(next_seg_num),
-            5,
-            vec![Element::text("1"), Element::text("1"), Element::text("0")],
-        ));
+        if self.advertise_hitabs {
+            segs.push(RawSegment::new(
+                "HITABS",
+                alloc(next_seg_num),
+                5,
+                vec![Element::text("1"), Element::text("1"), Element::text("0")],
+            ));
+        }
 
         segs
+    }
+
+    /// Build a `HITAB:4/5` segment listing all configured [`TestTanMediumFixture`] entries.
+    #[must_use]
+    pub fn build_hitab_segment(&self, seg_num: u16, version: u16, ref_num: u16) -> RawSegment {
+        let mut elems = vec![Element::text("0")];
+        for m in &self.tan_media {
+            elems.push(Element::group(vec![
+                Element::text(m.class.as_str()),
+                Element::text(m.status.to_string()),
+                m.security_function
+                    .as_deref()
+                    .map_or(Element::Empty, Element::text),
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::text("20240101"),
+                Element::text("20281231"),
+                Element::Empty,
+                Element::text(m.name.as_str()),
+                m.mobile_masked
+                    .as_deref()
+                    .map_or(Element::Empty, Element::text),
+            ]));
+        }
+        RawSegment::new("HITAB", seg_num, version, elems).with_reference(ref_num)
     }
 
     /// Build `HIUPA:4` and `HIUPD:6` segments for `user_id` starting at `next_seg_num`.

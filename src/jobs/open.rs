@@ -1,17 +1,35 @@
-//! Dialog synchronisation (`synchronise`) for learning `system_id`, BPD, UPD, and TAN methods.
+//! Dialog synchronisation (`synchronise`), TAN media discovery (`fetch_tan_media`),
+//! and normal dialog initialization (`open`).
 
-use crate::error::{FinTSError, Result};
-use crate::jobs::Completed;
-use crate::protocol::params::{Bpd, Upd};
-use crate::protocol::session::SessionState;
+use jiff::Timestamp;
+
+use crate::banks::InitMode;
+use crate::error::{FinTSError, OrderKind, Result};
+use crate::jobs::{Completed, Dialog, Resume, Step};
+use crate::protocol::params::{Bpd, TanMedium, Upd, accounts_from_upd};
+use crate::protocol::session::{PendingJobState, PendingTanMeta, SessionState};
+use crate::protocol::tan::{
+    build_challenge, is_sca_exempt, is_tan_challenge, should_attach_hktan,
+};
 use crate::protocol::{BankClient, DialogCore};
+use crate::return_code::ResponseCodes;
 use crate::segments::dialog::{decode_hisyn, encode_hkidn, encode_hksyn, encode_hkvvb};
-use crate::types::{Credentials, SecurityFunction, SystemId};
+use crate::segments::tan::{HktabRequest, HktanRequest, decode_hitab, decode_hitan};
+use crate::types::{Account, Credentials, SecurityFunction, SystemId};
 use crate::wire::RawSegment;
 
 const BPD_SEGMENT_CODES: &[&str] = &[
     "HIBPA", "HIKOM", "HIPINS", "HITANS", "HISPAS", "HISALS", "HICAZS", "HIKAZS", "HITABS",
 ];
+
+/// Output produced when a normal FinTS dialog has opened (including after any login SCA).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    /// Accounts discovered from the dialog's BPD and UPD.
+    pub accounts: Vec<Account>,
+    /// Updated [`SessionState`] reflecting any refreshed BPD, UPD, `3920`, or `3072` values.
+    pub session_state: SessionState,
+}
 
 /// Synchronise with the bank using a temporary PIN-only (`999`) dialog (`HKIDN` + `HKVVB` + `HKSYN:3`).
 ///
@@ -65,29 +83,12 @@ pub async fn synchronise(
         next_state.system_id = hisyn.system_id;
     }
 
-    if let Some(bpd) = Bpd::from_segments(&resp.segments)? {
-        let bpd_segments = extract_bpd_segments(&resp.segments);
-        next_state.set_bpd_segments(bpd.version, &bpd_segments)?;
-    }
-
-    if let Some(upd) = Upd::from_segments(&resp.segments)? {
-        let upd_segments = extract_upd_segments(&resp.segments);
-        next_state.set_upd_segments(upd.version, &upd_segments)?;
-    }
-
-    let allowed = resp.codes.allowed_security_functions();
-    if !allowed.is_empty() {
-        next_state.allowed_security_functions = allowed;
-    }
-
-    if let Some(new_user_id) = resp.codes.changed_user_id()
-        && new_user_id != next_state.user_id
-    {
-        next_state.previous_user_id = Some(next_state.user_id.clone());
-        next_state.user_id = new_user_id;
-    }
-
-    next_state.updated_at = Some(client.clock().now());
+    let _ = apply_param_updates(
+        &mut next_state,
+        &resp.segments,
+        &resp.codes,
+        client.clock().now(),
+    )?;
 
     // Always close the temporary synchronisation dialog with HKEND:1.
     core.send_hkend(client, creds).await?;
@@ -97,6 +98,290 @@ pub async fn synchronise(
         value: next_state,
         notices,
     })
+}
+
+/// Open a normal FinTS 3.0 dialog (`HKIDN:2` + `HKVVB:3`, plus `HKTAN` process `4` when
+/// two-step SCA is active and the bank supports `HKTAN >= 6`).
+///
+/// Returns `(Dialog, Step<Opened>)`:
+/// - On `3076` (SCA exemption) or PIN-only (`999` / `DirectPinOnly`), returns [`Step::Done`].
+/// - On `0030` (manual TAN) or `3955` (decoupled pushTAN), returns [`Step::NeedTan`] with a
+///   [`Resume<Opened>`](crate::Resume) handle for [`Dialog::submit_tan`], [`Dialog::poll`],
+///   [`Dialog::cancel`], or [`Dialog::freeze`].
+pub async fn open(
+    client: &BankClient,
+    creds: &Credentials,
+    state: &SessionState,
+) -> Result<(Dialog, Step<Opened>)> {
+    if state.blz != *client.blz() {
+        return Err(FinTSError::InvalidConfig(format!(
+            "SessionState BLZ ({}) does not match BankClient BLZ ({})",
+            state.blz,
+            client.blz()
+        )));
+    }
+
+    let cached_bpd = state.bpd()?;
+    let cached_upd = state.upd()?;
+
+    let sec_func = match client.profile().init_mode {
+        InitMode::DirectPinOnly { security_function } => SecurityFunction::new(security_function)?,
+        InitMode::Standard => state
+            .tan_method
+            .clone()
+            .unwrap_or_else(SecurityFunction::pin_only),
+    };
+
+    let wire_customer_id = client
+        .profile()
+        .user_id_rule
+        .apply(creds.effective_customer_id());
+
+    let mut segments = vec![
+        encode_hkidn(client.blz(), &wire_customer_id, &state.system_id),
+        encode_hkvvb(
+            state.bpd_version,
+            state.upd_version,
+            client.product_id(),
+            client.product_version(),
+        ),
+    ];
+
+    let attach_hktan = should_attach_hktan(
+        &sec_func,
+        client.profile(),
+        state,
+        cached_bpd.as_ref(),
+        "HKIDN",
+    );
+    let negotiated_hktan_ver = if attach_hktan {
+        let bpd = cached_bpd.as_ref().ok_or(FinTSError::NoBpd)?;
+        let hktan_ver = bpd.negotiate_version(OrderKind::Tan)?;
+        let tan_method = bpd.tan_method(&sec_func);
+        let tan_medium_name = if tan_method.is_none_or(|m| m.allows_tan_medium()) {
+            state.tan_medium.clone()
+        } else {
+            None
+        };
+        segments.push(HktanRequest::process_4(hktan_ver, "HKIDN", tan_medium_name).encode()?);
+        Some(hktan_ver)
+    } else {
+        None
+    };
+
+    let mut core = DialogCore::new(state.system_id.clone(), sec_func.clone());
+    let resp = core
+        .exchange_with_quirks(client, creds, &segments, None)
+        .await?;
+    let now = client.clock().now();
+
+    if let Err(bank_err) = resp.codes.check_errors() {
+        let _ = core.send_hkend(client, creds).await;
+        return Err(bank_err);
+    }
+
+    let mut next_state = state.clone();
+    let (new_bpd, new_upd) =
+        apply_param_updates(&mut next_state, &resp.segments, &resp.codes, now)?;
+
+    let active_bpd = new_bpd.or(cached_bpd);
+    let active_upd = new_upd.or(cached_upd);
+    let accounts = match (&active_bpd, &active_upd) {
+        (Some(b), Some(u)) => accounts_from_upd(b, u),
+        _ => Vec::new(),
+    };
+
+    if is_tan_challenge(&resp.codes) && !is_sca_exempt(&resp.codes) {
+        let hitan_seg = resp
+            .segments
+            .iter()
+            .find(|s| s.code == "HITAN")
+            .ok_or_else(|| {
+                FinTSError::InvalidResponse(
+                    "bank returned 0030/3955 TAN challenge without HITAN segment".into(),
+                )
+            })?;
+        let hitan = decode_hitan(hitan_seg)?;
+        let tan_method = active_bpd.as_ref().and_then(|b| b.tan_method(&sec_func));
+        let challenge = build_challenge(&hitan, &resp.codes, tan_method, now)?;
+        let hktan_version = negotiated_hktan_ver.unwrap_or(hitan.version);
+        let cancel_allowed = tan_method.is_some_and(|m| m.cancel_allowed);
+
+        let pending = PendingJobState::Open {
+            tan: PendingTanMeta {
+                task_reference: challenge.task_reference.clone(),
+                challenge: challenge.clone(),
+                polls_used: 0,
+                max_polls: tan_method.and_then(|m| m.max_polls),
+                wait_before_next_poll: tan_method.and_then(|m| m.wait_before_next_poll),
+                hktan_version,
+                cancel_allowed,
+            },
+        };
+
+        let resume = Resume::new(
+            core.dialog_id().to_owned(),
+            challenge.task_reference.clone(),
+        );
+        let dialog = Dialog::from_open(
+            client.clone(),
+            creds.clone(),
+            core,
+            next_state,
+            active_bpd,
+            active_upd,
+            accounts,
+            Some(pending),
+            now,
+        );
+        return Ok((dialog, Step::NeedTan { challenge, resume }));
+    }
+
+    let notices = resp.codes.unconsumed_notices(&["3072", "3076", "3920"]);
+    let opened = Opened {
+        accounts: accounts.clone(),
+        session_state: next_state.clone(),
+    };
+    let dialog = Dialog::from_open(
+        client.clone(),
+        creds.clone(),
+        core,
+        next_state,
+        active_bpd,
+        active_upd,
+        accounts,
+        None,
+        now,
+    );
+    Ok((
+        dialog,
+        Step::Done(Completed {
+            value: opened,
+            notices,
+        }),
+    ))
+}
+
+/// Discover registered TAN media (`HKTAB:4/5` → `HITAB:4/5`) for `security_function` in a
+/// dedicated short-lived dialog that always ends with `HKEND:1`.
+///
+/// Sends `HKIDN` + `HKVVB` + `HKTAB` (+ `HKTAN` process `4` with `order_code = "HKTAB"` and
+/// **no** `tan_medium_name` in DE 11, per FinTS 3.0 PIN/TAN specification).
+pub async fn fetch_tan_media(
+    client: &BankClient,
+    creds: &Credentials,
+    state: &SessionState,
+    security_function: &SecurityFunction,
+) -> Result<Completed<(Vec<TanMedium>, SessionState)>> {
+    if state.blz != *client.blz() {
+        return Err(FinTSError::InvalidConfig(format!(
+            "SessionState BLZ ({}) does not match BankClient BLZ ({})",
+            state.blz,
+            client.blz()
+        )));
+    }
+
+    let bpd = state.bpd()?.ok_or(FinTSError::NoBpd)?;
+    let hktab_ver = bpd.negotiate_version(OrderKind::TanMedia)?;
+
+    let wire_customer_id = client
+        .profile()
+        .user_id_rule
+        .apply(creds.effective_customer_id());
+
+    let mut segments = vec![
+        encode_hkidn(client.blz(), &wire_customer_id, &state.system_id),
+        encode_hkvvb(
+            state.bpd_version,
+            state.upd_version,
+            client.product_id(),
+            client.product_version(),
+        ),
+        HktabRequest::all(hktab_ver).encode()?,
+    ];
+
+    if !security_function.is_pin_only() {
+        let hktan_ver = bpd.negotiate_version(OrderKind::Tan)?;
+        // Never include tan_medium_name during HKTAB discovery.
+        segments.push(HktanRequest::process_4(hktan_ver, "HKTAB", None).encode()?);
+    }
+
+    let mut core = DialogCore::new(state.system_id.clone(), security_function.clone());
+    let resp = core
+        .exchange_with_quirks(client, creds, &segments, None)
+        .await?;
+
+    if let Err(bank_err) = resp.codes.check_errors() {
+        let _ = core.send_hkend(client, creds).await;
+        return Err(bank_err);
+    }
+
+    let mut next_state = state.clone();
+    let _ = apply_param_updates(
+        &mut next_state,
+        &resp.segments,
+        &resp.codes,
+        client.clock().now(),
+    )?;
+
+    let media = if let Some(hitab_seg) = resp.segments.iter().find(|s| s.code == "HITAB") {
+        decode_hitab(hitab_seg)?.media
+    } else if resp.codes.has_code("3010") {
+        Vec::new()
+    } else if is_tan_challenge(&resp.codes) && !is_sca_exempt(&resp.codes) {
+        let _ = core.send_hkend(client, creds).await;
+        return Err(FinTSError::UnsupportedOperation(
+            "bank requested interactive TAN during HKTAB TAN-media discovery".into(),
+        ));
+    } else {
+        let _ = core.send_hkend(client, creds).await;
+        return Err(FinTSError::InvalidResponse(
+            "missing HITAB segment in HKTAB response".into(),
+        ));
+    };
+
+    core.send_hkend(client, creds).await?;
+
+    let notices = resp.codes.unconsumed_notices(&["3072", "3076", "3920"]);
+    Ok(Completed {
+        value: (media, next_state),
+        notices,
+    })
+}
+
+/// Apply BPD, UPD (respecting UPD v0 exclusion), `3920`, and `3072` updates from a bank response.
+pub(crate) fn apply_param_updates(
+    state: &mut SessionState,
+    segments: &[RawSegment],
+    codes: &ResponseCodes,
+    now: Timestamp,
+) -> Result<(Option<Bpd>, Option<Upd>)> {
+    let parsed_bpd = Bpd::from_segments(segments)?;
+    if let Some(ref bpd) = parsed_bpd {
+        let bpd_segments = extract_bpd_segments(segments);
+        state.set_bpd_segments(bpd.version, &bpd_segments)?;
+    }
+
+    let parsed_upd = Upd::from_segments(segments)?;
+    if let Some(ref upd) = parsed_upd {
+        let upd_segments = extract_upd_segments(segments);
+        state.set_upd_segments(upd.version, &upd_segments)?;
+    }
+
+    let allowed = codes.allowed_security_functions();
+    if !allowed.is_empty() {
+        state.allowed_security_functions = allowed;
+    }
+
+    if let Some(new_user_id) = codes.changed_user_id()
+        && new_user_id != state.user_id
+    {
+        state.previous_user_id = Some(state.user_id.clone());
+        state.user_id = new_user_id;
+    }
+
+    state.updated_at = Some(now);
+    Ok((parsed_bpd, parsed_upd))
 }
 
 fn extract_bpd_segments(segments: &[RawSegment]) -> Vec<RawSegment> {

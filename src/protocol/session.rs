@@ -7,12 +7,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{FinTSError, Result};
 use crate::protocol::params::{Bpd, Upd};
+use crate::protocol::tan::{TanChallenge, TaskReference};
 use crate::types::{Blz, SecurityFunction, SystemId, UserId};
 use crate::wire::encoding::{decode_iso8859_1, encode_iso8859_1};
 use crate::wire::{RawSegment, serialize, tokenize};
 
 /// Versioned JSON format tag embedded in serialized [`SessionState`] payloads.
 pub const SESSION_STATE_FORMAT: &str = "rs-fints-session/1";
+
+/// Versioned JSON format tag embedded in serialized [`PausedDialog`] payloads.
+pub const PAUSED_DIALOG_FORMAT: &str = "rs-fints-paused/1";
 
 /// Caller-persisted FinTS session state across dialogs and process restarts.
 ///
@@ -198,6 +202,195 @@ impl fmt::Debug for SessionState {
     }
 }
 
+/// Shared TAN continuation metadata stored inside a [`PendingJobState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingTanMeta {
+    /// Bank-assigned task reference (`Auftragsreferenz`).
+    pub task_reference: TaskReference,
+    /// Latest TAN or decoupled challenge presented to the caller.
+    pub challenge: TanChallenge,
+    /// Number of decoupled status polls already issued for this task.
+    pub polls_used: u32,
+    /// Maximum decoupled polls allowed by `HITANS`, if bounded.
+    pub max_polls: Option<u32>,
+    /// Wait seconds between subsequent decoupled status polls (`HITANS`).
+    pub wait_before_next_poll: Option<u32>,
+    /// Negotiated `HKTAN` segment version (`6` or `7`) for continuation messages.
+    pub hktan_version: u16,
+    /// Whether cancelling this pending TAN order is permitted (`HITANS` `cancel_allowed`).
+    pub cancel_allowed: bool,
+}
+
+/// Active paused FinTS job waiting on caller TAN submission or decoupled approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum PendingJobState {
+    /// Dialog initialization (`HKIDN` + `HKVVB` + `HKTAN:4`) awaiting SCA completion.
+    Open {
+        /// Active TAN continuation metadata.
+        tan: PendingTanMeta,
+    },
+    /// TAN media discovery (`HKTAB`) awaiting SCA completion.
+    TanMedia {
+        /// Active TAN continuation metadata.
+        tan: PendingTanMeta,
+        /// Negotiated `HKTAB` segment version (`4` or `5`).
+        hktab_version: u16,
+    },
+}
+
+impl PendingJobState {
+    /// Borrow the shared TAN continuation metadata for this pending job.
+    #[must_use]
+    pub fn tan(&self) -> &PendingTanMeta {
+        match self {
+            Self::Open { tan } | Self::TanMedia { tan, .. } => tan,
+        }
+    }
+
+    /// Mutably borrow the shared TAN continuation metadata for this pending job.
+    pub fn tan_mut(&mut self) -> &mut PendingTanMeta {
+        match self {
+            Self::Open { tan } | Self::TanMedia { tan, .. } => tan,
+        }
+    }
+
+    /// Bank-assigned task reference for this pending job.
+    #[must_use]
+    pub fn task_reference(&self) -> &TaskReference {
+        &self.tan().task_reference
+    }
+
+    /// Latest challenge presented to the caller.
+    #[must_use]
+    pub fn challenge(&self) -> &TanChallenge {
+        &self.tan().challenge
+    }
+
+    /// Number of decoupled status polls already issued.
+    #[must_use]
+    pub fn polls_used(&self) -> u32 {
+        self.tan().polls_used
+    }
+
+    /// Negotiated `HKTAN` version (`6` or `7`) for continuation requests.
+    #[must_use]
+    pub fn hktan_version(&self) -> u16 {
+        self.tan().hktan_version
+    }
+
+    /// Whether cancelling this pending TAN order is allowed by `HITANS`.
+    #[must_use]
+    pub fn cancel_allowed(&self) -> bool {
+        self.tan().cancel_allowed
+    }
+}
+
+/// Serializable snapshot of an in-flight FinTS dialog produced by `Dialog::freeze`
+/// and restored across process or HTTP-request boundaries via `Dialog::thaw`.
+///
+/// # Security contract
+/// - `PausedDialog` **never** contains a PIN or TAN.
+/// - Callers persisting [`PausedDialog::to_json`] (especially on mobile devices or multi-tenant
+///   backends) **must** encrypt and authenticate the serialized blob (AEAD / HMAC bound to
+///   user/tenant identity) and never deserialize untrusted client-supplied blobs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PausedDialog {
+    /// Strict schema tag (must equal [`PAUSED_DIALOG_FORMAT`]).
+    pub format: String,
+    /// Target bank's 8-digit Bankleitzahl (verified on thaw).
+    pub blz: Blz,
+    /// Target bank's FinTS endpoint URL (verified on thaw).
+    pub url: String,
+    /// Online-banking user identifier (verified on thaw).
+    pub user_id: UserId,
+    /// Active bank-assigned FinTS dialog ID.
+    pub dialog_id: String,
+    /// Next 1-based FinTS message sequence number to transmit.
+    pub next_message_number: u32,
+    /// Security function active on this dialog (`"999"` or two-step `"9xx"`).
+    pub security_function: SecurityFunction,
+    /// Latest [`SessionState`] snapshot (with UPD v0 excluded).
+    pub session_state: SessionState,
+    /// Optional paused job awaiting TAN submission or decoupled approval.
+    pub pending_job: Option<PendingJobState>,
+    /// Timestamp of the last completed message exchange on this dialog.
+    pub last_activity_at: Timestamp,
+    /// Advisory expiration timestamp derived from bank `HIBPA` timeout metadata, if known.
+    pub expires_at: Option<Timestamp>,
+}
+
+impl PausedDialog {
+    /// Serialize this [`PausedDialog`] to versioned JSON.
+    ///
+    /// Enforces [`PAUSED_DIALOG_FORMAT`], [`SESSION_STATE_FORMAT`], and UPD v0 wire exclusion.
+    pub fn to_json(&self) -> Result<String> {
+        if self.format != PAUSED_DIALOG_FORMAT {
+            return Err(FinTSError::StateFormat(format!(
+                "unsupported paused dialog format '{}', expected '{PAUSED_DIALOG_FORMAT}'",
+                self.format
+            )));
+        }
+        if self.session_state.format != SESSION_STATE_FORMAT {
+            return Err(FinTSError::StateFormat(format!(
+                "unsupported session state format '{}', expected '{SESSION_STATE_FORMAT}'",
+                self.session_state.format
+            )));
+        }
+
+        if self.session_state.upd_version == 0 && self.session_state.upd_wire.is_some() {
+            let mut sanitized = self.clone();
+            sanitized.session_state.upd_wire = None;
+            return serde_json::to_string(&sanitized)
+                .map_err(|e| FinTSError::StateFormat(e.to_string()));
+        }
+
+        serde_json::to_string(self).map_err(|e| FinTSError::StateFormat(e.to_string()))
+    }
+
+    /// Deserialize a [`PausedDialog`] from JSON, enforcing strict schema and format-tag checks.
+    pub fn from_json(json: &str) -> Result<Self> {
+        let mut paused: Self =
+            serde_json::from_str(json).map_err(|e| FinTSError::StateFormat(e.to_string()))?;
+        if paused.format != PAUSED_DIALOG_FORMAT {
+            return Err(FinTSError::StateFormat(format!(
+                "unsupported paused dialog format '{}', expected '{PAUSED_DIALOG_FORMAT}'",
+                paused.format
+            )));
+        }
+        if paused.session_state.format != SESSION_STATE_FORMAT {
+            return Err(FinTSError::StateFormat(format!(
+                "unsupported session state format '{}', expected '{SESSION_STATE_FORMAT}'",
+                paused.session_state.format
+            )));
+        }
+        if paused.session_state.upd_version == 0 {
+            paused.session_state.upd_wire = None;
+        }
+        Ok(paused)
+    }
+}
+
+impl fmt::Debug for PausedDialog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PausedDialog")
+            .field("format", &self.format)
+            .field("blz", &self.blz)
+            .field("url", &self.url)
+            .field("user_id", &self.user_id)
+            .field("dialog_id", &"****")
+            .field("next_message_number", &self.next_message_number)
+            .field("security_function", &self.security_function)
+            .field("session_state", &self.session_state)
+            .field("has_pending_job", &self.pending_job.is_some())
+            .field("last_activity_at", &self.last_activity_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +434,72 @@ mod tests {
         let extra_field = format!("{},\"unexpected\":1}}", &json[..json.len() - 1]);
         assert!(matches!(
             SessionState::from_json(&extra_field),
+            Err(FinTSError::StateFormat(_))
+        ));
+    }
+
+    #[test]
+    fn paused_dialog_json_round_trip_enforces_format_redacts_debug_and_excludes_secrets() {
+        let blz = Blz::new("12030000").unwrap();
+        let uid = UserId::new("alice-secret").unwrap();
+        let mut session = SessionState::new(blz.clone(), uid.clone());
+        session.system_id = SystemId::new("SYS-123").unwrap();
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
+
+        let paused = PausedDialog {
+            format: PAUSED_DIALOG_FORMAT.to_owned(),
+            blz,
+            url: "https://testbank.invalid/fints".to_owned(),
+            user_id: uid,
+            dialog_id: "SENSITIVE-DLG-99".to_owned(),
+            next_message_number: 2,
+            security_function: SecurityFunction::new("921").unwrap(),
+            session_state: session,
+            pending_job: Some(PendingJobState::Open {
+                tan: PendingTanMeta {
+                    task_reference: TaskReference::new("TASK-42").unwrap(),
+                    challenge: TanChallenge {
+                        task_reference: TaskReference::new("TASK-42").unwrap(),
+                        challenge_text: Some("Approve in app".into()),
+                        challenge_markup: false,
+                        media: None,
+                        raw_hhduc: None,
+                        decoupled: true,
+                        not_before: Some(now),
+                        auto_polling_allowed: Some(true),
+                        valid_until: None,
+                        polls_remaining: Some(10),
+                        rejected: None,
+                    },
+                    polls_used: 0,
+                    max_polls: Some(10),
+                    wait_before_next_poll: Some(2),
+                    hktan_version: 7,
+                    cancel_allowed: true,
+                },
+            }),
+            last_activity_at: now,
+            expires_at: None,
+        };
+
+        let dbg = format!("{paused:?}");
+        assert!(!dbg.contains("alice-secret"));
+        assert!(!dbg.contains("SENSITIVE-DLG-99"));
+        assert!(!dbg.contains("SYS-123"));
+
+        let json = paused.to_json().unwrap();
+        let restored = PausedDialog::from_json(&json).unwrap();
+        assert_eq!(restored, paused);
+
+        let bad_fmt = json.replace(PAUSED_DIALOG_FORMAT, "rs-fints-paused/99");
+        assert!(matches!(
+            PausedDialog::from_json(&bad_fmt),
+            Err(FinTSError::StateFormat(_))
+        ));
+
+        let extra_field = format!("{},\"pin\":\"12345\"}}", &json[..json.len() - 1]);
+        assert!(matches!(
+            PausedDialog::from_json(&extra_field),
             Err(FinTSError::StateFormat(_))
         ));
     }

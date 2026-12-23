@@ -2,6 +2,7 @@
 
 pub mod params;
 pub mod session;
+pub mod tan;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -217,6 +218,23 @@ impl DialogCore {
         }
     }
 
+    /// Reconstruct an active [`DialogCore`] from a thawed [`crate::PausedDialog`].
+    #[must_use]
+    pub fn from_paused(
+        dialog_id: String,
+        next_message_number: u32,
+        security_function: SecurityFunction,
+        system_id: SystemId,
+    ) -> Self {
+        Self {
+            dialog_id,
+            next_message_number,
+            security_function,
+            system_id,
+            ended: false,
+        }
+    }
+
     /// Active FinTS dialog ID (`"0"` before bank assignment).
     #[must_use]
     pub fn dialog_id(&self) -> &str {
@@ -229,10 +247,27 @@ impl DialogCore {
         self.next_message_number
     }
 
+    /// Security function configured for this dialog (`"999"` or two-step `"9xx"`).
+    #[must_use]
+    pub fn security_function(&self) -> &SecurityFunction {
+        &self.security_function
+    }
+
+    /// System ID used in this dialog's `HNSHK`/`HNVSK` headers.
+    #[must_use]
+    pub fn system_id(&self) -> &SystemId {
+        &self.system_id
+    }
+
     /// Returns `true` if the dialog has already ended or been aborted by the bank (`9800`).
     #[must_use]
     pub fn is_ended(&self) -> bool {
         self.ended
+    }
+
+    /// Mark this dialog as ended without transmitting `HKEND`.
+    pub fn mark_ended(&mut self) {
+        self.ended = true;
     }
 
     /// Execute one FinTS request/response round-trip through the 3-stage quirk pipeline:
