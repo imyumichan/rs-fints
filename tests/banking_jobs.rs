@@ -6,6 +6,10 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use dummybank::{
+    DummyBank, DummyBankConfig, LoginScaMode, TestCamtPage, TestMt940Page, TestSepaAccountFixture,
+    build_matrix_hhduc,
+};
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
@@ -16,13 +20,9 @@ use rs_fints::{
     TransactionStatus, Transport, TransportError, UserId, open, synchronise,
 };
 use rust_decimal::Decimal;
-use testbank::{
-    LoginScaMode, TestBank, TestBankConfig, TestCamtPage, TestMt940Page, TestSepaAccountFixture,
-    build_matrix_hhduc,
-};
 
 struct TransformTransport<F> {
-    inner: Arc<TestBank>,
+    inner: Arc<DummyBank>,
     transform: F,
 }
 
@@ -74,7 +74,7 @@ fn rewrite_response_inner_segments(raw: &[u8], f: impl FnOnce(&mut Vec<RawSegmen
 fn make_client_with_transport(transport: Arc<dyn Transport>, clock: Arc<FakeClock>) -> BankClient {
     let cfg = BankConfig::new(
         Blz::new("12030000").unwrap(),
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
     )
     .unwrap();
     BankClient::builder(
@@ -102,10 +102,10 @@ impl Clock for FakeClock {
     }
 }
 
-fn make_client(bank: Arc<TestBank>, clock: Arc<FakeClock>) -> BankClient {
+fn make_client(bank: Arc<DummyBank>, clock: Arc<FakeClock>) -> BankClient {
     let cfg = BankConfig::new(
         Blz::new("12030000").unwrap(),
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
     )
     .unwrap();
     BankClient::builder(
@@ -169,7 +169,7 @@ fn sample_camt_xml(ref_id: &str, amount: &str, cdt_dbt: &str, counterparty: &str
 
 #[tokio::test]
 async fn hkspa_enriches_and_appends_accounts_and_hksal_learns_9075() {
-    let cfg = TestBankConfig::default()
+    let cfg = DummyBankConfig::default()
         .with_sepa_accounts(vec![
             TestSepaAccountFixture {
                 sepa_usable: true,
@@ -190,7 +190,7 @@ async fn hkspa_enriches_and_appends_accounts_and_hksal_learns_9075() {
         ])
         .with_hksal_9075(true);
 
-    let bank = Arc::new(TestBank::new(cfg));
+    let bank = Arc::new(DummyBank::new(cfg));
     // 2026-03-15T12:00:00Z
     let clock = Arc::new(FakeClock::new(1_773_576_000));
     let client = make_client(Arc::clone(&bank), clock);
@@ -276,7 +276,7 @@ async fn hkcaz_multipage_mid_tan_freeze_thaw_and_history_truncation() {
 </Document>"#
         .to_vec();
 
-    let cfg = TestBankConfig::default().with_camt_pages(vec![
+    let cfg = DummyBankConfig::default().with_camt_pages(vec![
         TestCamtPage {
             expected_touchdown: None,
             booked_xmls: vec![sample_camt_xml("REF-P1", "100.00", "CRDT", "Payer 1")],
@@ -311,7 +311,7 @@ async fn hkcaz_multipage_mid_tan_freeze_thaw_and_history_truncation() {
         },
     ]);
 
-    let bank = Arc::new(TestBank::new(cfg));
+    let bank = Arc::new(DummyBank::new(cfg));
     // 2026-03-15T12:00:00Z
     let clock = Arc::new(FakeClock::new(1_773_576_000));
     let client = make_client(Arc::clone(&bank), clock);
@@ -394,7 +394,7 @@ async fn hkcaz_multipage_mid_tan_freeze_thaw_and_history_truncation() {
 #[tokio::test]
 async fn hkcaz_preserves_prior_pages_on_mid_error_cycle_and_max_pages_cap() {
     // 1. Mid-pagination bank error on page 2
-    let cfg_err = TestBankConfig::default().with_camt_pages(vec![
+    let cfg_err = DummyBankConfig::default().with_camt_pages(vec![
         TestCamtPage {
             expected_touchdown: None,
             booked_xmls: vec![sample_camt_xml("OK-1", "12.34", "CRDT", "Alice")],
@@ -407,7 +407,7 @@ async fn hkcaz_preserves_prior_pages_on_mid_error_cycle_and_max_pages_cap() {
             ..TestCamtPage::default()
         },
     ]);
-    let bank = Arc::new(TestBank::new(cfg_err));
+    let bank = Arc::new(DummyBank::new(cfg_err));
     let clock = Arc::new(FakeClock::new(1_773_576_000));
     let client = make_client(Arc::clone(&bank), clock);
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -432,7 +432,7 @@ async fn hkcaz_preserves_prior_pages_on_mid_error_cycle_and_max_pages_cap() {
     dialog.end().await.unwrap();
 
     // 2. Pagination cycle detection (TD-1 repeats on page 2)
-    let cfg_cycle = TestBankConfig::default().with_camt_pages(vec![
+    let cfg_cycle = DummyBankConfig::default().with_camt_pages(vec![
         TestCamtPage {
             expected_touchdown: None,
             booked_xmls: vec![sample_camt_xml("CYC-1", "1.00", "CRDT", "A")],
@@ -446,7 +446,7 @@ async fn hkcaz_preserves_prior_pages_on_mid_error_cycle_and_max_pages_cap() {
             ..TestCamtPage::default()
         },
     ]);
-    let bank2 = Arc::new(TestBank::new(cfg_cycle));
+    let bank2 = Arc::new(DummyBank::new(cfg_cycle));
     let clock2 = Arc::new(FakeClock::new(1_773_576_000));
     let client2 = make_client(Arc::clone(&bank2), clock2);
     let (mut dialog2, _) = open_ready_dialog(&client2, &creds, "921").await;
@@ -525,7 +525,7 @@ async fn hkkaz_fallback_concatenates_mt940_split_mid_tag_across_3040_pages() {
     let chunk2 = full_mt940[split_at..].to_vec();
 
     // Disable HICAZS so Dialog automatically falls back to HKKAZ:7!
-    let cfg = TestBankConfig::default()
+    let cfg = DummyBankConfig::default()
         .with_advertise_hicazs(false)
         .with_mt940_pages(vec![
             TestMt940Page {
@@ -542,7 +542,7 @@ async fn hkkaz_fallback_concatenates_mt940_split_mid_tag_across_3040_pages() {
             },
         ]);
 
-    let bank = Arc::new(TestBank::new(cfg));
+    let bank = Arc::new(DummyBank::new(cfg));
     let clock = Arc::new(FakeClock::new(1_773_576_000));
     let client = make_client(Arc::clone(&bank), clock);
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -584,7 +584,7 @@ async fn hkkaz_fallback_concatenates_mt940_split_mid_tag_across_3040_pages() {
 
 #[tokio::test]
 async fn freeze_thaw_retains_hkspa_enriched_and_sepa_only_accounts() {
-    let cfg = TestBankConfig::default().with_sepa_accounts(vec![
+    let cfg = DummyBankConfig::default().with_sepa_accounts(vec![
         TestSepaAccountFixture {
             sepa_usable: true,
             iban: Some("DE89370400440532013000".into()),
@@ -603,7 +603,7 @@ async fn freeze_thaw_retains_hkspa_enriched_and_sepa_only_accounts() {
         },
     ]);
 
-    let bank = Arc::new(TestBank::new(cfg));
+    let bank = Arc::new(DummyBank::new(cfg));
     let clock = Arc::new(FakeClock::new(1_773_576_000));
     let client = make_client(Arc::clone(&bank), clock);
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -643,7 +643,9 @@ async fn freeze_thaw_retains_hkspa_enriched_and_sepa_only_accounts() {
 
 #[tokio::test]
 async fn freeze_thaw_retains_upd_v0_accounts_without_persisting_upd_wire_and_redacts_debug() {
-    let bank = Arc::new(TestBank::new(TestBankConfig::default().with_upd_version(0)));
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_upd_version(0),
+    ));
     let clock = Arc::new(FakeClock::new(1_773_576_000));
     let client = make_client(Arc::clone(&bank), clock);
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -679,8 +681,8 @@ async fn freeze_thaw_retains_upd_v0_accounts_without_persisting_upd_wire_and_red
 
 #[tokio::test]
 async fn hksal_9075_with_9800_abort_learns_tan_requirement_for_next_dialog() {
-    let bank = Arc::new(TestBank::new(
-        TestBankConfig::default().with_hksal_9075(true),
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_hksal_9075(true),
     ));
     let transport = Arc::new(TransformTransport {
         inner: Arc::clone(&bank),
@@ -756,8 +758,8 @@ async fn hksal_9075_with_9800_abort_learns_tan_requirement_for_next_dialog() {
 
 #[tokio::test]
 async fn decoupled_max_polls_clears_pending_job_so_dialog_is_not_wedged() {
-    let bank = Arc::new(TestBank::new(
-        TestBankConfig::default()
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
             .with_decoupled_max_polls(1)
             .with_hksal_9075(true)
             .with_hksal_tan(LoginScaMode::DecoupledPushTan {
@@ -809,7 +811,7 @@ async fn submit_tan_minimal_9941_hitan_preserves_original_challenge_text_and_med
     let png_bytes = b"\x89PNG\r\n\x1a\nMINIMAL9941".to_vec();
     let hhduc = build_matrix_hhduc("image/png", &png_bytes);
 
-    let bank = Arc::new(TestBank::new(TestBankConfig::default().with_login_sca(
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default().with_login_sca(
         LoginScaMode::ManualTan {
             expected_tan: "654321".into(),
             challenge_text: "Bitte photoTAN scannen".into(),

@@ -5,12 +5,12 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use dummybank::{DummyBank, DummyBankConfig, LoginScaMode, TestAccountFixture, TestCamtPage};
 use rs_fints::{
     BankClient, BankConfig, Blz, Credentials, DateRange, Dialog, ErrorCategory, FetchOptions,
     FinTSError, PausedDialog, PendingResume, Pin, ProductId, ProductVersion, SecurityFunction,
     SessionState, Step, Tan, Transport, UserId, open, synchronise,
 };
-use testbank::{LoginScaMode, TestAccountFixture, TestBank, TestBankConfig, TestCamtPage};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
@@ -103,7 +103,7 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
     )
     .into_bytes();
 
-    let bank_cfg = TestBankConfig {
+    let bank_cfg = DummyBankConfig {
         blz: "10000000".into(),
         expected_pin: canary_pin.into(),
         accounts: vec![TestAccountFixture {
@@ -132,7 +132,7 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
     let capture = LogCaptureSubscriber::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
 
-    let bank = Arc::new(TestBank::new(bank_cfg));
+    let bank = Arc::new(DummyBank::new(bank_cfg));
     let client = BankClient::builder(
         ProductId::new("DUMMYPROD123").unwrap(),
         ProductVersion::new("0.1").unwrap(),
@@ -265,6 +265,10 @@ mod http_e2e {
 
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
+    use dummybank::{
+        DummyBank, DummyBankConfig, LoginScaMode, TestAccountFixture, TestBalanceFixture,
+        TestCamtPage, TestSepaAccountFixture, TestTanMediumFixture,
+    };
     use jiff::Timestamp;
     use rs_fints::{
         BankClient, BankConfig, Blz, Clock, Credentials, DateRange, Dialog, FetchCompleteness,
@@ -273,10 +277,6 @@ mod http_e2e {
         fetch_tan_media, open, synchronise,
     };
     use rust_decimal::Decimal;
-    use testbank::{
-        LoginScaMode, TestAccountFixture, TestBalanceFixture, TestBank, TestBankConfig,
-        TestCamtPage, TestSepaAccountFixture, TestTanMediumFixture,
-    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -333,9 +333,9 @@ mod http_e2e {
         buf[header_end..header_end + content_length].to_vec()
     }
 
-    /// Spawn a real HTTP/1.1 loopback server bridging Base64 FinTS POST bodies to `TestBank`.
-    async fn spawn_http_testbank(
-        bank: Arc<TestBank>,
+    /// Spawn a real HTTP/1.1 loopback server bridging Base64 FinTS POST bodies to `DummyBank`.
+    async fn spawn_http_dummybank(
+        bank: Arc<DummyBank>,
         bind_addr: &str,
     ) -> std::io::Result<(String, tokio::task::JoinHandle<()>)> {
         let listener = TcpListener::bind(bind_addr).await?;
@@ -447,7 +447,7 @@ mod http_e2e {
 </Document>"#
             .to_vec();
 
-        let cfg = TestBankConfig {
+        let cfg = DummyBankConfig {
             blz: "10000000".into(),
             bank_name: "Dummy Loopback Bank".into(),
             expected_pin: "98765".into(),
@@ -503,8 +503,8 @@ mod http_e2e {
             ..Default::default()
         };
 
-        let bank = Arc::new(TestBank::new(cfg));
-        let (url, server_handle) = spawn_http_testbank(Arc::clone(&bank), "127.0.0.1:0")
+        let bank = Arc::new(DummyBank::new(cfg));
+        let (url, server_handle) = spawn_http_dummybank(Arc::clone(&bank), "127.0.0.1:0")
             .await
             .unwrap();
 
@@ -708,10 +708,10 @@ mod http_e2e {
 
     #[tokio::test]
     async fn http_supports_ipv6_loopback_when_host_provides_ipv6() {
-        let bank = Arc::new(TestBank::new(
-            TestBankConfig::default().with_blz("10000000"),
+        let bank = Arc::new(DummyBank::new(
+            DummyBankConfig::default().with_blz("10000000"),
         ));
-        let Ok((url, server_handle)) = spawn_http_testbank(Arc::clone(&bank), "[::1]:0").await
+        let Ok((url, server_handle)) = spawn_http_dummybank(Arc::clone(&bank), "[::1]:0").await
         else {
             // Host environment does not have IPv6 loopback enabled; skip gracefully.
             return;

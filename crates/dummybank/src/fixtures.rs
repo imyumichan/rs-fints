@@ -1,4 +1,4 @@
-//! Synthetic BPD/UPD fixtures and configuration for [`crate::TestBank`].
+//! Synthetic BPD/UPD fixtures and configuration for [`crate::DummyBank`].
 
 use rs_fints::wire::{Element, RawSegment};
 
@@ -132,7 +132,7 @@ pub struct TestMt940Page {
     pub require_9075_if_no_hktan: bool,
 }
 
-/// Synthetic SCA challenge behavior used by [`crate::TestBank`] on normal dialog `open()`.
+/// Synthetic SCA challenge behavior used by [`crate::DummyBank`] on normal dialog `open()`.
 #[derive(Debug, Clone)]
 pub enum LoginScaMode {
     /// Bank grants immediate `3076` SCA exemption.
@@ -170,9 +170,9 @@ pub fn build_matrix_hhduc(mime_type: &str, image_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Configuration driving [`crate::TestBank`] behavior and returned BPD/UPD/status fixtures.
+/// Configuration driving [`crate::DummyBank`] behavior and returned BPD/UPD/status fixtures.
 #[derive(Debug, Clone)]
-pub struct TestBankConfig {
+pub struct DummyBankConfig {
     /// Bank's 8-digit BLZ.
     pub blz: String,
     /// Bank display name advertised in `HIBPA:3`.
@@ -229,13 +229,13 @@ pub struct TestBankConfig {
     pub mt940_pages: Vec<TestMt940Page>,
 }
 
-impl Default for TestBankConfig {
+impl Default for DummyBankConfig {
     fn default() -> Self {
         Self {
             blz: "12030000".into(),
-            bank_name: "Synthetic TestBank AG".into(),
+            bank_name: "Synthetic DummyBank AG".into(),
             expected_pin: "12345".into(),
-            assigned_system_id: "TESTBANK-SYS-0001".into(),
+            assigned_system_id: "DUMMYBANK-SYS-0001".into(),
             bpd_version: 24,
             upd_version: 7,
             upd_usage: 0,
@@ -297,7 +297,7 @@ impl Default for TestBankConfig {
     }
 }
 
-impl TestBankConfig {
+impl DummyBankConfig {
     /// Override the bank's 8-digit BLZ (also updates default account BLZ).
     #[must_use]
     pub fn with_blz(mut self, blz: impl Into<String>) -> Self {
@@ -465,7 +465,7 @@ impl TestBankConfig {
                 Element::text("1"),
                 Element::group(vec![
                     Element::text("3"),
-                    Element::text("https://testbank.invalid/fints"),
+                    Element::text("https://dummybank.invalid/fints"),
                     Element::Empty,
                     Element::text("MIM"),
                     Element::text("1"),

@@ -3,6 +3,10 @@
 
 use std::sync::Arc;
 
+use dummybank::{
+    DummyBank, DummyBankConfig, LoginScaMode, TestAccountFixture, TestCamtPage, TestMt940Page,
+    TestSepaAccountFixture, TestTanMediumFixture,
+};
 use proptest::prelude::*;
 use rs_fints::wire::{Element, serialize, tokenize};
 use rs_fints::{
@@ -11,15 +15,11 @@ use rs_fints::{
     StatementFormat, Step, Tan, TraceMasker, Transport, TransportError, UserId, fetch_tan_media,
     mask_fints_message, open, synchronise,
 };
-use testbank::{
-    LoginScaMode, TestAccountFixture, TestBank, TestBankConfig, TestCamtPage, TestMt940Page,
-    TestSepaAccountFixture, TestTanMediumFixture,
-};
 
 fn make_client(transport: Arc<dyn Transport>) -> BankClient {
     let cfg = BankConfig::new(
         Blz::new("12030000").unwrap(),
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
     )
     .unwrap();
     BankClient::builder(
@@ -71,7 +71,7 @@ fn sample_mt940_bytes() -> Vec<u8> {
 
 #[tokio::test]
 async fn records_masks_and_replays_full_camt_and_mt940_flows_offline() {
-    let cfg = TestBankConfig {
+    let cfg = DummyBankConfig {
         expected_pin: "S3cr3tP1n99".into(),
         assigned_system_id: "REAL-BANK-SYS-42".into(),
         login_sca: LoginScaMode::ManualTan {
@@ -99,8 +99,8 @@ async fn records_masks_and_replays_full_camt_and_mt940_flows_offline() {
         ..Default::default()
     };
 
-    // 1. Live recording pass against TestBank
-    let bank = Arc::new(TestBank::new(cfg));
+    // 1. Live recording pass against DummyBank
+    let bank = Arc::new(DummyBank::new(cfg));
     let recorder = Arc::new(RecordingTransport::new(bank));
     let live_client = make_client(Arc::clone(&recorder) as Arc<dyn Transport>);
 
@@ -302,7 +302,7 @@ async fn records_masks_and_replays_full_camt_and_mt940_flows_offline() {
 
 #[tokio::test]
 async fn replay_transport_rejects_segment_mismatch_and_exhaustion() {
-    let bank = Arc::new(TestBank::new(TestBankConfig::default()));
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
     let recorder = Arc::new(RecordingTransport::new(bank));
     let client = make_client(Arc::clone(&recorder) as Arc<dyn Transport>);
 
@@ -318,7 +318,7 @@ async fn replay_transport_rejects_segment_mismatch_and_exhaustion() {
     // Sending wrong business segment sequence triggers mismatch error
     let wrong_req = b"HNHBK:1:3+000000000060+300+0+1'HNVSD:999:1+@12@HKEND:3:1+0''HNHBS:4:1+1'";
     let err = replay
-        .exchange("https://testbank.invalid/fints", wrong_req)
+        .exchange("https://dummybank.invalid/fints", wrong_req)
         .await
         .unwrap_err();
     assert!(err.message.contains("mismatch"), "got: {}", err.message);
@@ -327,7 +327,7 @@ async fn replay_transport_rejects_segment_mismatch_and_exhaustion() {
     let empty_replay =
         ReplayTransport::from_json(r#"{"format":"rs-fints-trace/1","exchanges":[]}"#).unwrap();
     let err2 = empty_replay
-        .exchange("https://testbank.invalid/fints", wrong_req)
+        .exchange("https://dummybank.invalid/fints", wrong_req)
         .await
         .unwrap_err();
     assert!(err2.message.contains("exhausted"), "got: {}", err2.message);
@@ -400,7 +400,7 @@ async fn records_masks_and_replays_multipage_camt_split_mt940_hitab_decoupled_pu
     let mt_chunk_1 = full_mt940[..split_at].to_vec();
     let mt_chunk_2 = full_mt940[split_at..].to_vec();
 
-    let cfg = TestBankConfig {
+    let cfg = DummyBankConfig {
         expected_pin: canary_pin.into(),
         assigned_system_id: canary_sys_id.into(),
         changed_user_id: Some(canary_new_uid.into()),
@@ -457,7 +457,7 @@ async fn records_masks_and_replays_multipage_camt_split_mt940_hitab_decoupled_pu
     };
 
     // 1. Live record pass
-    let bank = Arc::new(TestBank::new(cfg));
+    let bank = Arc::new(DummyBank::new(cfg));
     let recorder = Arc::new(RecordingTransport::new(bank));
     let live_client = make_client(Arc::clone(&recorder) as Arc<dyn Transport>);
 
@@ -655,7 +655,7 @@ async fn records_masks_and_replays_multipage_camt_split_mt940_hitab_decoupled_pu
 }
 
 struct CanaryEnrichingTransport {
-    inner: Arc<TestBank>,
+    inner: Arc<DummyBank>,
 }
 
 impl Transport for CanaryEnrichingTransport {
@@ -785,7 +785,7 @@ async fn records_and_redacts_expanded_pii_and_product_id_canaries_across_segment
 </Document>"#
         .to_vec();
 
-    let cfg = TestBankConfig {
+    let cfg = DummyBankConfig {
         login_sca: LoginScaMode::ManualTan {
             expected_tan: "778899".into(),
             challenge_text: "Approve DE75512108001245126199 via +4917611223344".into(),
@@ -799,13 +799,13 @@ async fn records_and_redacts_expanded_pii_and_product_id_canaries_across_segment
         ..Default::default()
     };
 
-    let bank = Arc::new(TestBank::new(cfg));
+    let bank = Arc::new(DummyBank::new(cfg));
     let enriched = Arc::new(CanaryEnrichingTransport { inner: bank });
     let recorder = Arc::new(RecordingTransport::new(enriched));
 
     let bank_cfg = BankConfig::new(
         Blz::new("12030000").unwrap(),
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
     )
     .unwrap();
     let client = BankClient::builder(

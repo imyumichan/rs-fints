@@ -534,7 +534,7 @@ mod tests {
         let paused = PausedDialog {
             format: PAUSED_DIALOG_FORMAT.to_owned(),
             blz,
-            url: "https://testbank.invalid/fints".to_owned(),
+            url: "https://dummybank.invalid/fints".to_owned(),
             user_id: uid,
             dialog_id: "SENSITIVE-DLG-99".to_owned(),
             next_message_number: 2,

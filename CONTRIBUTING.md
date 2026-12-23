@@ -1,6 +1,6 @@
 # Contributing to `rs-fints`
 
-Thank you for contributing to `rs-fints`. This guide covers local setup, coding standards, testing with `testbank` and trace replay, and verification checks expected by CI.
+Thank you for contributing to `rs-fints`. This guide covers local setup, coding standards, testing with `dummybank` and trace replay, and verification checks expected by CI.
 
 ## Prerequisites
 
@@ -23,7 +23,7 @@ rs-fints/
 │   ├── secret.rs         # Layer 6: Zeroized Pin and Tan wrappers
 │   ├── transport.rs      # Layer 6: Transport trait and rustls HttpTransport
 │   └── trace.rs          # Layer 6: Structural trace masker, RecordingTransport, ReplayTransport
-├── crates/testbank/      # Unpublished in-process synthetic FinTS 3.0 server for tests
+├── crates/dummybank/     # Unpublished in-process synthetic FinTS 3.0 server for tests
 ├── tests/                # Integration, E2E HTTP, format, replay, and property tests
 └── docs/                 # Developer guides
 ```
@@ -77,7 +77,7 @@ cargo test --workspace --all-features
 
 ## Testing Patterns
 
-- **Synthetic bank tests (`crates/testbank`):** Prefer adding integration tests against `testbank::TestBank` for dialog flows, SCA states (`0030`, `3076`, `3955`, `3956`, `9075`, `9941`, `9800`), pagination (`3040`), and `freeze`/`thaw`.
+- **Synthetic bank tests (`crates/dummybank`):** Prefer adding integration tests against `dummybank::DummyBank` for dialog flows, SCA states (`0030`, `3076`, `3955`, `3956`, `9075`, `9941`, `9800`), pagination (`3040`), and `freeze`/`thaw`.
 - **Masked trace replay (`trace` feature):** When fixing a real-bank parsing or protocol bug, capture a masked trace via `RecordingTransport`, verify no PII remains, and add an offline regression test using `ReplayTransport::from_json`.
 - **Property/fuzz tests (`proptest`):** Add property tests for wire tokenization, statement parsers, and trace masking edge cases (UTF-8 boundaries, escape sequences, malformed binary lengths).
 

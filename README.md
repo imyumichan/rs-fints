@@ -234,7 +234,7 @@ async fn resume_after_user_input(
 
 ## Development & Testing
 
-The repository includes an in-process synthetic FinTS 3.0 bank server (`crates/testbank`) for deterministic integration tests with zero external network dependencies.
+The repository includes an in-process synthetic FinTS 3.0 bank server (`crates/dummybank`) for deterministic integration tests with zero external network dependencies.
 
 ```bash
 # Formatting & clippy

@@ -280,7 +280,7 @@ mod tests {
 
     fn make_bpd() -> Bpd {
         let raw = concat!(
-            "HIBPA:3:3+10+280:12030000+TestBank+10+1+300'",
+            "HIBPA:3:3+10+280:12030000+DummyBank+10+1+300'",
             "HIPINS:4:1+1+1+0+5:20:6:UID:CID:HKSAL:N:HKCAZ:J'",
             "HITANS:5:7+1+1+0+N:N:0:921:2:pushTAN:Decoupled:1.0:App:6:1:TAN:6:N:0:J:N:N:N:N:00:2:N:5:30:5:2:J:J'"
         );

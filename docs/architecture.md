@@ -69,6 +69,6 @@ Exposed publicly under `tooling`; selected output types (`AccountBalance`, `Bala
 - **Secrets (`src/secret.rs`):** `Pin` and `Tan` wrap `Zeroizing<String>`, redact `Debug`/`Display`, and omit `serde::Serialize`.
 - **Masked Trace Recorder (`src/trace.rs`, feature `trace`):** `RecordingTransport` structurally masks outer envelopes, inner PIN/TAN & business segments, CAMT.052 XML text nodes, and MT940 tags via a stateful `TraceMasker`, re-serializes `HNVSD`, and backpatches `HNHBK` lengths so the output replays deterministically through `ReplayTransport` with zero PII leakage.
 
-## Test Harness (`crates/testbank`)
+## Test Harness (`crates/dummybank`)
 
-`crates/testbank` is an unpublished workspace crate implementing `Transport` in memory. It simulates a configurable FinTS 3.0 bank (BPD/UPD, `HITANS:5–7`, `3076` exemptions, `0030` manual TAN + `HHD_UC` media, `3955`/`3956` decoupled polling, `9075` SCA upgrades, `9941` retries, `9800` dialog aborts, and multi-page `3040` CAMT/MT940 pagination), enabling fast, deterministic integration tests across Linux, macOS, and Windows.
+`crates/dummybank` is an unpublished workspace crate implementing `Transport` in memory. It simulates a configurable FinTS 3.0 bank (BPD/UPD, `HITANS:5–7`, `3076` exemptions, `0030` manual TAN + `HHD_UC` media, `3955`/`3956` decoupled polling, `9075` SCA upgrades, `9941` retries, `9800` dialog aborts, and multi-page `3040` CAMT/MT940 pagination), enabling fast, deterministic integration tests across Linux, macOS, and Windows.

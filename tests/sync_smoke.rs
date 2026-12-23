@@ -1,17 +1,17 @@
-//! Smoke tests exercising `synchronise` end-to-end against the in-process `testbank`.
+//! Smoke tests exercising `synchronise` end-to-end against the in-process `dummybank`.
 
 use std::sync::Arc;
 
+use dummybank::{DummyBank, DummyBankConfig};
 use rs_fints::{
     BankClient, BankConfig, Blz, Credentials, ErrorCategory, FinTSError, Pin, ProductId,
     ProductVersion, SecurityFunction, SessionState, UserId, accounts_from_upd, synchronise,
 };
-use testbank::{TestBank, TestBankConfig};
 
-fn make_client(bank: Arc<TestBank>) -> BankClient {
+fn make_client(bank: Arc<DummyBank>) -> BankClient {
     let cfg = BankConfig::new(
         Blz::new("12030000").unwrap(),
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
     )
     .unwrap();
     BankClient::builder(
@@ -26,8 +26,8 @@ fn make_client(bank: Arc<TestBank>) -> BankClient {
 
 #[tokio::test]
 async fn synchronise_happy_path_updates_state_closes_dialog_and_roundtrips_json() {
-    let bank = Arc::new(TestBank::new(
-        TestBankConfig::default().with_extra_notice("3010", "Bankwartung Sonntag"),
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_extra_notice("3010", "Bankwartung Sonntag"),
     ));
     let client = make_client(Arc::clone(&bank));
     let uid = UserId::new("alice").unwrap();
@@ -37,7 +37,7 @@ async fn synchronise_happy_path_updates_state_closes_dialog_and_roundtrips_json(
     let completed = synchronise(&client, &creds, &initial).await.unwrap();
     let state = completed.value;
 
-    assert_eq!(state.system_id.as_str(), "TESTBANK-SYS-0001");
+    assert_eq!(state.system_id.as_str(), "DUMMYBANK-SYS-0001");
     assert_eq!(state.bpd_version, 24);
     assert_eq!(state.upd_version, 7);
     assert!(state.can_skip_sync());
@@ -74,8 +74,8 @@ async fn synchronise_happy_path_updates_state_closes_dialog_and_roundtrips_json(
 
 #[tokio::test]
 async fn synchronise_handles_3072_changed_user_id_and_upd_v0_exclusion() {
-    let bank = Arc::new(TestBank::new(
-        TestBankConfig::default()
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
             .with_upd_version(0)
             .with_changed_user_id("alice-new"),
     ));
@@ -99,7 +99,7 @@ async fn synchronise_handles_3072_changed_user_id_and_upd_v0_exclusion() {
 
 #[tokio::test]
 async fn synchronise_wrong_pin_returns_bank_error_wrong_pin() {
-    let bank = Arc::new(TestBank::new(TestBankConfig::default()));
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
     let client = make_client(bank);
     let uid = UserId::new("alice").unwrap();
     let creds = Credentials::new(uid.clone(), Pin::new("wrong").unwrap());

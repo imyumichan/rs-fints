@@ -42,7 +42,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///
 /// Implementations accept raw outgoing FinTS wire bytes (`fints_message`) and return
 /// raw incoming FinTS wire bytes. HTTP transports perform Base64 encoding/decoding
-/// internally; in-process mock transports (such as `testbank`) exchange raw bytes directly.
+/// internally; in-process mock transports (such as `dummybank`) exchange raw bytes directly.
 pub trait Transport: Send + Sync {
     /// Send a single FinTS 3.0 message to `url` and return the bank's raw wire response.
     fn exchange<'a>(

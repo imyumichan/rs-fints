@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{BoxFuture, Transport, TransportError, TransportErrorKind};
 
-use crate::fixtures::{LoginScaMode, TestBankConfig};
+use crate::fixtures::{DummyBankConfig, LoginScaMode};
 
-/// Summary of a validated incoming request recorded by [`TestBank`].
+/// Summary of a validated incoming request recorded by [`DummyBank`].
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {
     /// Dialog ID from `HNHBK` DE 3.
@@ -103,15 +103,15 @@ struct ServerState {
 /// - Matching `HNSHK`/`HNSHA` control reference
 /// - Dialog ID lifecycle and monotonically incrementing message numbers
 /// - PIN verification (responds with `9942` on wrong PIN)
-pub struct TestBank {
-    config: TestBankConfig,
+pub struct DummyBank {
+    config: DummyBankConfig,
     state: Mutex<ServerState>,
 }
 
-impl TestBank {
-    /// Create a new [`TestBank`] using the provided [`TestBankConfig`].
+impl DummyBank {
+    /// Create a new [`DummyBank`] using the provided [`DummyBankConfig`].
     #[must_use]
-    pub fn new(config: TestBankConfig) -> Self {
+    pub fn new(config: DummyBankConfig) -> Self {
         Self {
             config,
             state: Mutex::new(ServerState::default()),
@@ -140,7 +140,7 @@ impl TestBank {
         let outer = tokenize(raw).map_err(|e| {
             TransportError::new(
                 TransportErrorKind::Other,
-                format!("testbank: invalid outer FinTS syntax: {e}"),
+                format!("dummybank: invalid outer FinTS syntax: {e}"),
             )
         })?;
 
@@ -148,7 +148,7 @@ impl TestBank {
             .first()
             .filter(|s| s.code == "HNHBK" && s.number == 1 && s.version == 3)
             .ok_or_else(|| {
-                TransportError::new(TransportErrorKind::Other, "testbank: missing HNHBK:1:3")
+                TransportError::new(TransportErrorKind::Other, "dummybank: missing HNHBK:1:3")
             })?;
 
         let declared_len: usize = hnhbk
@@ -158,14 +158,14 @@ impl TestBank {
             .ok_or_else(|| {
                 TransportError::new(
                     TransportErrorKind::Other,
-                    "testbank: invalid HNHBK declared length",
+                    "dummybank: invalid HNHBK declared length",
                 )
             })?;
         if declared_len != raw.len() {
             return Err(TransportError::new(
                 TransportErrorKind::Other,
                 format!(
-                    "testbank: HNHBK declared length {declared_len} != actual length {}",
+                    "dummybank: HNHBK declared length {declared_len} != actual length {}",
                     raw.len()
                 ),
             ));
@@ -175,7 +175,7 @@ impl TestBank {
             .element(2)
             .and_then(Element::as_text)
             .ok_or_else(|| {
-                TransportError::new(TransportErrorKind::Other, "testbank: missing dialog_id")
+                TransportError::new(TransportErrorKind::Other, "dummybank: missing dialog_id")
             })?
             .to_owned();
         let req_msg_num: u32 = hnhbk
@@ -185,7 +185,7 @@ impl TestBank {
             .ok_or_else(|| {
                 TransportError::new(
                     TransportErrorKind::Other,
-                    "testbank: invalid message_number",
+                    "dummybank: invalid message_number",
                 )
             })?;
 
@@ -193,14 +193,14 @@ impl TestBank {
             .get(1)
             .filter(|s| s.code == "HNVSK" && s.number == 998 && s.version == 3)
             .ok_or_else(|| {
-                TransportError::new(TransportErrorKind::Other, "testbank: missing HNVSK:998:3")
+                TransportError::new(TransportErrorKind::Other, "dummybank: missing HNVSK:998:3")
             })?;
 
         let hnvsd = outer
             .get(2)
             .filter(|s| s.code == "HNVSD" && s.number == 999 && s.version == 1)
             .ok_or_else(|| {
-                TransportError::new(TransportErrorKind::Other, "testbank: missing HNVSD:999:1")
+                TransportError::new(TransportErrorKind::Other, "dummybank: missing HNVSD:999:1")
             })?;
 
         let inner_bytes = hnvsd
@@ -209,21 +209,21 @@ impl TestBank {
             .ok_or_else(|| {
                 TransportError::new(
                     TransportErrorKind::Other,
-                    "testbank: HNVSD missing binary payload",
+                    "dummybank: HNVSD missing binary payload",
                 )
             })?;
 
         let inner = tokenize(inner_bytes).map_err(|e| {
             TransportError::new(
                 TransportErrorKind::Other,
-                format!("testbank: invalid inner FinTS syntax: {e}"),
+                format!("dummybank: invalid inner FinTS syntax: {e}"),
             )
         })?;
 
         if inner.len() < 3 {
             return Err(TransportError::new(
                 TransportErrorKind::Other,
-                "testbank: inner message must contain HNSHK, >=1 business segment, and HNSHA",
+                "dummybank: inner message must contain HNSHK, >=1 business segment, and HNSHA",
             ));
         }
 
@@ -231,7 +231,7 @@ impl TestBank {
         if hnshk.code != "HNSHK" || hnshk.number != 2 || hnshk.version != 4 {
             return Err(TransportError::new(
                 TransportErrorKind::Other,
-                "testbank: first inner segment must be HNSHK:2:4",
+                "dummybank: first inner segment must be HNSHK:2:4",
             ));
         }
 
@@ -241,32 +241,32 @@ impl TestBank {
             .ok_or_else(|| {
                 TransportError::new(
                     TransportErrorKind::Other,
-                    "testbank: HNSHK missing security function",
+                    "dummybank: HNSHK missing security function",
                 )
             })?
             .to_owned();
         let sh_ctrl_ref = hnshk.element(2).and_then(Element::as_text).ok_or_else(|| {
             TransportError::new(
                 TransportErrorKind::Other,
-                "testbank: HNSHK missing control_ref",
+                "dummybank: HNSHK missing control_ref",
             )
         })?;
 
         let expected_last_inner_num = u16::try_from(inner.len() + 1).map_err(|_| {
             TransportError::new(
                 TransportErrorKind::Other,
-                "testbank: segment count overflow",
+                "dummybank: segment count overflow",
             )
         })?;
         for (i, seg) in inner.iter().enumerate() {
             let expected_num = u16::try_from(i + 2).map_err(|_| {
-                TransportError::new(TransportErrorKind::Other, "testbank: segment num overflow")
+                TransportError::new(TransportErrorKind::Other, "dummybank: segment num overflow")
             })?;
             if seg.number != expected_num {
                 return Err(TransportError::new(
                     TransportErrorKind::Other,
                     format!(
-                        "testbank: inner segment {} has number {}, expected {expected_num}",
+                        "dummybank: inner segment {} has number {}, expected {expected_num}",
                         seg.code, seg.number
                     ),
                 ));
@@ -274,24 +274,24 @@ impl TestBank {
         }
 
         let hnsha = inner.last().ok_or_else(|| {
-            TransportError::new(TransportErrorKind::Other, "testbank: missing HNSHA")
+            TransportError::new(TransportErrorKind::Other, "dummybank: missing HNSHA")
         })?;
         if hnsha.code != "HNSHA" || hnsha.version != 2 {
             return Err(TransportError::new(
                 TransportErrorKind::Other,
-                "testbank: last inner segment must be HNSHA:<N>:2",
+                "dummybank: last inner segment must be HNSHA:<N>:2",
             ));
         }
         let ha_ctrl_ref = hnsha.element(0).and_then(Element::as_text).ok_or_else(|| {
             TransportError::new(
                 TransportErrorKind::Other,
-                "testbank: HNSHA missing control_ref",
+                "dummybank: HNSHA missing control_ref",
             )
         })?;
         if sh_ctrl_ref != ha_ctrl_ref {
             return Err(TransportError::new(
                 TransportErrorKind::Other,
-                "testbank: HNSHK/HNSHA control_ref mismatch",
+                "dummybank: HNSHK/HNSHA control_ref mismatch",
             ));
         }
 
@@ -299,13 +299,13 @@ impl TestBank {
             .get(3)
             .filter(|s| s.code == "HNHBS" && s.version == 1)
             .ok_or_else(|| {
-                TransportError::new(TransportErrorKind::Other, "testbank: missing HNHBS")
+                TransportError::new(TransportErrorKind::Other, "dummybank: missing HNHBS")
             })?;
         if hnhbs.number != expected_last_inner_num + 1 {
             return Err(TransportError::new(
                 TransportErrorKind::Other,
                 format!(
-                    "testbank: HNHBS segment number {} != last_inner_seg_num + 1 ({})",
+                    "dummybank: HNHBS segment number {} != last_inner_seg_num + 1 ({})",
                     hnhbs.number,
                     expected_last_inner_num + 1
                 ),
@@ -346,14 +346,14 @@ impl TestBank {
             .map(str::to_owned);
 
         let mut state = self.state.lock().map_err(|_| {
-            TransportError::new(TransportErrorKind::Other, "testbank: mutex poisoned")
+            TransportError::new(TransportErrorKind::Other, "dummybank: mutex poisoned")
         })?;
 
         let dialog_id = if req_dialog_id == "0" {
             if req_msg_num != 1 {
                 return Err(TransportError::new(
                     TransportErrorKind::Other,
-                    format!("testbank: dialog init must use msg_num 1, got {req_msg_num}"),
+                    format!("dummybank: dialog init must use msg_num 1, got {req_msg_num}"),
                 ));
             }
             state.next_dialog_seq += 1;
@@ -372,20 +372,20 @@ impl TestBank {
             let dlg = state.dialogs.get_mut(&req_dialog_id).ok_or_else(|| {
                 TransportError::new(
                     TransportErrorKind::Other,
-                    format!("testbank: unknown dialog_id '{req_dialog_id}'"),
+                    format!("dummybank: unknown dialog_id '{req_dialog_id}'"),
                 )
             })?;
             if dlg.ended {
                 return Err(TransportError::new(
                     TransportErrorKind::Other,
-                    format!("testbank: dialog '{req_dialog_id}' already ended"),
+                    format!("dummybank: dialog '{req_dialog_id}' already ended"),
                 ));
             }
             if dlg.expected_msg_num != req_msg_num {
                 return Err(TransportError::new(
                     TransportErrorKind::Other,
                     format!(
-                        "testbank: expected msg_num {}, got {req_msg_num}",
+                        "dummybank: expected msg_num {}, got {req_msg_num}",
                         dlg.expected_msg_num
                     ),
                 ));
@@ -562,7 +562,7 @@ impl TestBank {
             {
                 return Err(TransportError::new(
                     TransportErrorKind::Other,
-                    "testbank: HKTAN for HKTAB discovery must not include tan_medium_name (DE 11)",
+                    "dummybank: HKTAN for HKTAB discovery must not include tan_medium_name (DE 11)",
                 ));
             }
 
@@ -874,19 +874,19 @@ impl TestBank {
             let cancel_flag = hktan.element(6).and_then(Element::as_text);
 
             let dlg = state.dialogs.get_mut(&dialog_id).ok_or_else(|| {
-                TransportError::new(TransportErrorKind::Other, "testbank: dialog disappeared")
+                TransportError::new(TransportErrorKind::Other, "dummybank: dialog disappeared")
             })?;
             let Some(pending) = dlg.pending_task.as_mut() else {
                 return Err(TransportError::new(
                     TransportErrorKind::Other,
-                    "testbank: received continuation HKTAN with no pending task",
+                    "dummybank: received continuation HKTAN with no pending task",
                 ));
             };
             if pending.task_reference != req_task_ref {
                 return Err(TransportError::new(
                     TransportErrorKind::Other,
                     format!(
-                        "testbank: HKTAN task_reference '{req_task_ref}' != expected '{}'",
+                        "dummybank: HKTAN task_reference '{req_task_ref}' != expected '{}'",
                         pending.task_reference
                     ),
                 ));
@@ -939,7 +939,7 @@ impl TestBank {
                     if proc != "2" {
                         return Err(TransportError::new(
                             TransportErrorKind::Other,
-                            format!("testbank: expected HKTAN process '2', got '{proc}'"),
+                            format!("dummybank: expected HKTAN process '2', got '{proc}'"),
                         ));
                     }
                     if submitted_tan.as_deref() == Some(expected_tan.as_str()) {
@@ -964,7 +964,7 @@ impl TestBank {
                         return Err(TransportError::new(
                             TransportErrorKind::Other,
                             format!(
-                                "testbank: expected decoupled poll process '{expected_proc}', got '{proc}'"
+                                "dummybank: expected decoupled poll process '{expected_proc}', got '{proc}'"
                             ),
                         ));
                     }
@@ -1055,7 +1055,7 @@ impl TestBank {
                             pending_xml,
                             ..
                         } => {
-                            resp_segs.push(TestBankConfig::build_hicaz_segment(
+                            resp_segs.push(DummyBankConfig::build_hicaz_segment(
                                 next_seg_num,
                                 hktan.number,
                                 account_elem,
@@ -1071,7 +1071,7 @@ impl TestBank {
                             pending_mt942,
                             ..
                         } => {
-                            resp_segs.push(TestBankConfig::build_hikaz_segment(
+                            resp_segs.push(DummyBankConfig::build_hikaz_segment(
                                 next_seg_num,
                                 version,
                                 hktan.number,
@@ -1322,7 +1322,7 @@ impl TestBank {
             if !self.config.camt_descriptors.iter().any(|d| d == &req_desc) {
                 return Err(TransportError::new(
                     TransportErrorKind::Other,
-                    format!("testbank: HKCAZ descriptor '{req_desc}' not advertised in HICAZS"),
+                    format!("dummybank: HKCAZ descriptor '{req_desc}' not advertised in HICAZS"),
                 ));
             }
             let req_td = hkcaz
@@ -1413,7 +1413,7 @@ impl TestBank {
                     build_order_ok_hirms(hktan.is_some(), page.next_touchdown.as_deref()),
                 )
                 .with_reference(hkcaz.number),
-                TestBankConfig::build_hicaz_segment(
+                DummyBankConfig::build_hicaz_segment(
                     4,
                     hkcaz.number,
                     account_elem,
@@ -1531,7 +1531,7 @@ impl TestBank {
                     build_order_ok_hirms(hktan.is_some(), page.next_touchdown.as_deref()),
                 )
                 .with_reference(hkkaz.number),
-                TestBankConfig::build_hikaz_segment(
+                DummyBankConfig::build_hikaz_segment(
                     4,
                     hkkaz.version,
                     hkkaz.number,
@@ -1560,7 +1560,7 @@ impl TestBank {
 
         Err(TransportError::new(
             TransportErrorKind::Other,
-            "testbank: unsupported request segments",
+            "dummybank: unsupported request segments",
         ))
     }
 }
@@ -1658,7 +1658,7 @@ fn start_order_tan_challenge(
     outcome: PendingTaskOutcome,
 ) -> Result<Vec<u8>, TransportError> {
     let dlg = state.dialogs.get_mut(dialog_id).ok_or_else(|| {
-        TransportError::new(TransportErrorKind::Other, "testbank: dialog disappeared")
+        TransportError::new(TransportErrorKind::Other, "dummybank: dialog disappeared")
     })?;
     dlg.task_seq += 1;
     let task_ref = format!("ORD-{dialog_id}-{}", dlg.task_seq);
@@ -1707,7 +1707,7 @@ fn start_order_tan_challenge(
         LoginScaMode::Exempt => {
             return Err(TransportError::new(
                 TransportErrorKind::Other,
-                "testbank: unexpected Exempt in start_order_tan_challenge",
+                "dummybank: unexpected Exempt in start_order_tan_challenge",
             ));
         }
     };
@@ -1745,7 +1745,7 @@ fn start_order_tan_challenge(
     build_response_envelope(dialog_id, req_msg_num, &[hirmg, hirms, hitan])
 }
 
-impl Transport for TestBank {
+impl Transport for DummyBank {
     fn exchange<'a>(
         &'a self,
         _url: &'a str,
@@ -1764,7 +1764,7 @@ fn build_response_envelope(
     let inner_bytes = serialize(inner_segments).map_err(|e| {
         TransportError::new(
             TransportErrorKind::Other,
-            format!("testbank: failed serializing inner response: {e}"),
+            format!("dummybank: failed serializing inner response: {e}"),
         )
     })?;
 
@@ -1791,7 +1791,7 @@ fn build_response_envelope(
     let mut raw = serialize(&outer).map_err(|e| {
         TransportError::new(
             TransportErrorKind::Other,
-            format!("testbank: failed serializing outer response: {e}"),
+            format!("dummybank: failed serializing outer response: {e}"),
         )
     })?;
 

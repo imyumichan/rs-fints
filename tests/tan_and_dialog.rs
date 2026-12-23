@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use dummybank::{DummyBank, DummyBankConfig, LoginScaMode, build_matrix_hhduc};
 use jiff::Timestamp;
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
@@ -12,7 +13,6 @@ use rs_fints::{
     ProductVersion, SecurityFunction, SessionState, Step, Tan, TanMedia, Transport, TransportError,
     UserId, fetch_tan_media, open, synchronise,
 };
-use testbank::{LoginScaMode, TestBank, TestBankConfig, build_matrix_hhduc};
 
 struct FakeClock(AtomicI64);
 
@@ -32,7 +32,7 @@ impl Clock for FakeClock {
     }
 }
 
-fn make_client(bank: Arc<TestBank>, blz: &str, url: &str, clock: Arc<FakeClock>) -> BankClient {
+fn make_client(bank: Arc<DummyBank>, blz: &str, url: &str, clock: Arc<FakeClock>) -> BankClient {
     let cfg = BankConfig::new(Blz::new(blz).unwrap(), url).unwrap();
     BankClient::builder(
         ProductId::new("TESTPRODUCT1").unwrap(),
@@ -61,14 +61,14 @@ async fn sync_and_select(
 
 #[tokio::test]
 async fn open_with_3076_sca_exemption_completes_immediately_and_ends_cleanly() {
-    let bank = Arc::new(TestBank::new(
-        TestBankConfig::default().with_login_sca(LoginScaMode::Exempt),
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_login_sca(LoginScaMode::Exempt),
     ));
     let clock = Arc::new(FakeClock::new(1_700_000_000));
     let client = make_client(
         Arc::clone(&bank),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         clock,
     );
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -84,7 +84,7 @@ async fn open_with_3076_sca_exemption_completes_immediately_and_ends_cleanly() {
     assert!(!dialog.is_ended());
 
     let final_state = dialog.end().await.unwrap();
-    assert_eq!(final_state.system_id.as_str(), "TESTBANK-SYS-0001");
+    assert_eq!(final_state.system_id.as_str(), "DUMMYBANK-SYS-0001");
     assert!(bank.all_dialogs_ended());
 
     // Confirm HKTAN:4 for HKIDN carried the chosen tan_medium_name
@@ -102,7 +102,7 @@ async fn open_with_3076_sca_exemption_completes_immediately_and_ends_cleanly() {
 async fn open_manual_tan_with_hhduc_matrix_image_and_9941_retry() {
     let png_bytes = b"\x89PNG\r\n\x1a\nFAKEPNG".to_vec();
     let hhduc = build_matrix_hhduc("image/png", &png_bytes);
-    let bank = Arc::new(TestBank::new(TestBankConfig::default().with_login_sca(
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default().with_login_sca(
         LoginScaMode::ManualTan {
             expected_tan: "654321".into(),
             challenge_text: "Bitte photoTAN scannen".into(),
@@ -114,7 +114,7 @@ async fn open_manual_tan_with_hhduc_matrix_image_and_9941_retry() {
     let client = make_client(
         Arc::clone(&bank),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         clock,
     );
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -171,7 +171,7 @@ async fn open_manual_tan_with_hhduc_matrix_image_and_9941_retry() {
 
 #[tokio::test]
 async fn open_manual_tan_with_flicker_code_and_fatal_9931_lock() {
-    let bank = Arc::new(TestBank::new(TestBankConfig::default().with_login_sca(
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default().with_login_sca(
         LoginScaMode::ManualTan {
             expected_tan: "999999".into(),
             challenge_text: "ChipTAN eingeben".into(),
@@ -183,7 +183,7 @@ async fn open_manual_tan_with_flicker_code_and_fatal_9931_lock() {
     let client = make_client(
         Arc::clone(&bank),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         clock,
     );
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -219,7 +219,7 @@ async fn open_manual_tan_with_flicker_code_and_fatal_9931_lock() {
 
 #[tokio::test]
 async fn open_decoupled_pushtan_polls_with_process_s_then_approves() {
-    let bank = Arc::new(TestBank::new(TestBankConfig::default().with_login_sca(
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default().with_login_sca(
         LoginScaMode::DecoupledPushTan {
             pending_polls: 2,
             challenge_text: "Bitte in der App bestätigen".into(),
@@ -229,7 +229,7 @@ async fn open_decoupled_pushtan_polls_with_process_s_then_approves() {
     let client = make_client(
         Arc::clone(&bank),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         Arc::clone(&clock),
     );
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -298,8 +298,8 @@ async fn open_decoupled_pushtan_polls_with_process_s_then_approves() {
 
 #[tokio::test]
 async fn decoupled_poll_enforces_max_polls_before_sending() {
-    let bank = Arc::new(TestBank::new(
-        TestBankConfig::default()
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
             .with_decoupled_max_polls(2)
             .with_login_sca(LoginScaMode::DecoupledPushTan {
                 pending_polls: 10,
@@ -310,7 +310,7 @@ async fn decoupled_poll_enforces_max_polls_before_sending() {
     let client = make_client(
         Arc::clone(&bank),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         clock,
     );
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -348,8 +348,8 @@ async fn decoupled_poll_enforces_max_polls_before_sending() {
 #[tokio::test]
 async fn cancel_pending_tan_sends_hktan_cancel_or_reports_not_supported() {
     // 1. Cancel supported
-    let bank = Arc::new(TestBank::new(
-        TestBankConfig::default()
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
             .with_cancel_allowed(true)
             .with_login_sca(LoginScaMode::DecoupledPushTan {
                 pending_polls: 5,
@@ -360,7 +360,7 @@ async fn cancel_pending_tan_sends_hktan_cancel_or_reports_not_supported() {
     let client = make_client(
         Arc::clone(&bank),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         clock,
     );
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -378,8 +378,8 @@ async fn cancel_pending_tan_sends_hktan_cancel_or_reports_not_supported() {
     assert!(bank.all_dialogs_ended());
 
     // 2. Cancel not supported by bank HITANS
-    let bank2 = Arc::new(TestBank::new(
-        TestBankConfig::default()
+    let bank2 = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
             .with_cancel_allowed(false)
             .with_login_sca(LoginScaMode::DecoupledPushTan {
                 pending_polls: 5,
@@ -390,7 +390,7 @@ async fn cancel_pending_tan_sends_hktan_cancel_or_reports_not_supported() {
     let client2 = make_client(
         Arc::clone(&bank2),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         clock2,
     );
     let state2 = sync_and_select(&client2, &creds, "12030000", "921", Some("iPhone-Push")).await;
@@ -408,8 +408,8 @@ async fn cancel_pending_tan_sends_hktan_cancel_or_reports_not_supported() {
 #[tokio::test]
 async fn freeze_and_thaw_resumes_pending_open_across_client_boundary_and_rejects_mismatch() {
     let secret_pin = "S3cr3tPin99";
-    let bank = Arc::new(TestBank::new(
-        TestBankConfig::default()
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
             .with_expected_pin(secret_pin)
             .with_login_sca(LoginScaMode::DecoupledPushTan {
                 pending_polls: 1,
@@ -420,7 +420,7 @@ async fn freeze_and_thaw_resumes_pending_open_across_client_boundary_and_rejects
     let client_a = make_client(
         Arc::clone(&bank),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         Arc::clone(&clock),
     );
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new(secret_pin).unwrap());
@@ -460,7 +460,7 @@ async fn freeze_and_thaw_resumes_pending_open_across_client_boundary_and_rejects
     let wrong_blz_client = make_client(
         Arc::clone(&bank),
         "50010517",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         Arc::clone(&clock),
     );
     assert!(matches!(
@@ -487,7 +487,7 @@ async fn freeze_and_thaw_resumes_pending_open_across_client_boundary_and_rejects
     let client_b = make_client(
         Arc::clone(&bank),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         clock,
     );
     let restored_paused = PausedDialog::from_json(&json).unwrap();
@@ -506,12 +506,12 @@ async fn freeze_and_thaw_resumes_pending_open_across_client_boundary_and_rejects
 
 #[tokio::test]
 async fn fetch_tan_media_discovers_devices_without_medium_in_hktan_and_handles_missing_hitabs() {
-    let bank = Arc::new(TestBank::new(TestBankConfig::default()));
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
     let clock = Arc::new(FakeClock::new(1_700_000_000));
     let client = make_client(
         Arc::clone(&bank),
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         clock,
     );
     let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
@@ -537,14 +537,14 @@ async fn fetch_tan_media_discovers_devices_without_medium_in_hktan_and_handles_m
     assert_eq!(hktab_req.hktan_medium, None);
 
     // When bank does not advertise HITABS in BPD, fetch_tan_media fails with VersionMismatch
-    let no_hitabs_bank = Arc::new(TestBank::new(
-        TestBankConfig::default().with_advertise_hitabs(false),
+    let no_hitabs_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_advertise_hitabs(false),
     ));
     let clock2 = Arc::new(FakeClock::new(1_700_000_000));
     let client2 = make_client(
         no_hitabs_bank,
         "12030000",
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
         clock2,
     );
     let state2 = synchronise(&client2, &creds, &initial).await.unwrap().value;
@@ -563,8 +563,8 @@ async fn fetch_tan_media_discovers_devices_without_medium_in_hktan_and_handles_m
 #[tokio::test]
 async fn open_applies_bank_profile_direct_pin_only_and_user_id_rule() {
     // 1. ING profile (50010517): DirectPinOnly ("999"), no HKTAN on HKIDN
-    let ing_bank = Arc::new(TestBank::new(
-        TestBankConfig::default().with_blz("50010517"),
+    let ing_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_blz("50010517"),
     ));
     let clock = Arc::new(FakeClock::new(1_700_000_000));
     let ing_client = make_client(
@@ -590,8 +590,8 @@ async fn open_applies_bank_profile_direct_pin_only_and_user_id_rule() {
     assert_eq!(ing_open_req.security_function, "999");
 
     // 2. Consorsbank profile (70120400): appends "001" to 9/10-digit user IDs
-    let consors_bank = Arc::new(TestBank::new(
-        TestBankConfig::default().with_blz("70120400"),
+    let consors_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_blz("70120400"),
     ));
     let consors_client = make_client(
         Arc::clone(&consors_bank),
@@ -622,7 +622,7 @@ struct WireCapture {
 }
 
 struct InspectingTransport<F> {
-    inner: Arc<TestBank>,
+    inner: Arc<DummyBank>,
     captures: Arc<Mutex<Vec<WireCapture>>>,
     rewrite_response: F,
 }
@@ -842,11 +842,11 @@ fn replace_bpd_hitans(raw: Vec<u8>) -> Vec<u8> {
 
 #[tokio::test]
 async fn mixed_hitans_v5_v6_v7_negotiates_per_method_hktan_version() {
-    let cfg = TestBankConfig {
+    let cfg = DummyBankConfig {
         allowed_security_functions: vec!["901".into(), "902".into(), "903".into()],
         ..Default::default()
     };
-    let bank = Arc::new(TestBank::new(cfg));
+    let bank = Arc::new(DummyBank::new(cfg));
     let captures = Arc::new(Mutex::new(Vec::new()));
     let transport = Arc::new(InspectingTransport {
         inner: Arc::clone(&bank),
@@ -856,7 +856,7 @@ async fn mixed_hitans_v5_v6_v7_negotiates_per_method_hktan_version() {
 
     let bank_cfg = BankConfig::new(
         Blz::new("12030000").unwrap(),
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
     )
     .unwrap();
     let client = BankClient::builder(
@@ -912,7 +912,7 @@ async fn mixed_hitans_v5_v6_v7_negotiates_per_method_hktan_version() {
 
 #[tokio::test]
 async fn synchronise_sends_zero_hkvvb_versions_when_wire_caches_are_none() {
-    let bank = Arc::new(TestBank::new(TestBankConfig::default()));
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
     let captures = Arc::new(Mutex::new(Vec::new()));
     let transport = Arc::new(InspectingTransport {
         inner: Arc::clone(&bank),
@@ -922,7 +922,7 @@ async fn synchronise_sends_zero_hkvvb_versions_when_wire_caches_are_none() {
 
     let bank_cfg = BankConfig::new(
         Blz::new("12030000").unwrap(),
-        "https://testbank.invalid/fints",
+        "https://dummybank.invalid/fints",
     )
     .unwrap();
     let client = BankClient::builder(

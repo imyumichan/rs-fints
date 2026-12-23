@@ -1,4 +1,4 @@
-//! Unpublished in-process synthetic FinTS 3.0 testbank server for `rs-fints`.
+//! Unpublished in-process synthetic FinTS 3.0 dummybank server for `rs-fints`.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
@@ -9,7 +9,7 @@ pub mod fixtures;
 pub mod server;
 
 pub use fixtures::{
-    LoginScaMode, TestAccountFixture, TestBalanceFixture, TestBankConfig, TestCamtPage,
+    DummyBankConfig, LoginScaMode, TestAccountFixture, TestBalanceFixture, TestCamtPage,
     TestMt940Page, TestSepaAccountFixture, TestTanMediumFixture, build_matrix_hhduc,
 };
-pub use server::{RecordedRequest, TestBank};
+pub use server::{DummyBank, RecordedRequest};

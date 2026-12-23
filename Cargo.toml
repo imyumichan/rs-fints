@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/testbank"]
+members = [".", "crates/dummybank"]
 resolver = "3"
 
 [package]
@@ -40,5 +40,5 @@ zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 proptest = "1"
-testbank = { path = "crates/testbank" }
+dummybank = { path = "crates/dummybank" }
 tokio = { version = "1", features = ["macros", "rt", "net", "io-util"] }
