@@ -1,26 +1,38 @@
 //! High-level caller-facing FinTS banking operations, [`Dialog`], and caller-driven [`Step`].
 
+pub mod balance;
 pub mod open;
+pub mod transactions;
 
 use std::fmt;
 use std::marker::PhantomData;
 
 use jiff::Timestamp;
 
-use crate::error::{FinTSError, Result};
-use crate::jobs::open::{Opened, apply_param_updates};
+use crate::error::{FinTSError, OrderKind, Result};
+use crate::formats::StatementResult;
+use crate::jobs::balance::finalize_balance_response;
+use crate::jobs::open::{
+    Opened, apply_param_updates, finalize_sepa_accounts_response, merge_sepa_accounts_into,
+};
+use crate::jobs::transactions::resume_transactions_after_tan;
 use crate::protocol::params::{Bpd, TanMedium, Upd, accounts_from_upd};
 use crate::protocol::session::{
-    PAUSED_DIALOG_FORMAT, PausedDialog, PendingJobState, SESSION_STATE_FORMAT, SessionState,
+    PAUSED_DIALOG_FORMAT, PausedDialog, PendingJobState, PendingTanMeta, SESSION_STATE_FORMAT,
+    SessionState,
 };
 use crate::protocol::tan::{
     TanChallenge, TaskReference, add_wait_secs, build_challenge, extract_9941_rejection,
-    is_9941_retryable, is_decoupled_pending, is_sca_exempt, is_tan_challenge,
+    is_9075_retryable, is_9941_retryable, is_decoupled_pending, is_sca_exempt, is_tan_challenge,
+    should_attach_hktan,
 };
 use crate::protocol::{BankClient, DialogCore, ExchangeResponse};
 use crate::return_code::{Notice, ResponseCodes};
 use crate::secret::Tan;
+use crate::segments::balance::AccountBalance;
 use crate::segments::tan::{HktanRequest, decode_hitab, decode_hitan};
+use crate::segments::transactions::SepaAccount;
+use crate::transport::BoxFuture;
 use crate::types::{Account, Credentials};
 use crate::wire::RawSegment;
 
@@ -102,6 +114,12 @@ pub enum PendingResume {
     Open(Resume<Opened>),
     /// Paused TAN media discovery (`HKTAB`).
     TanMedia(Resume<Vec<TanMedium>>),
+    /// Paused SEPA account discovery (`HKSPA`).
+    SepaAccounts(Resume<Vec<Account>>),
+    /// Paused balance query (`HKSAL`).
+    Balance(Resume<AccountBalance>),
+    /// Paused statement / transaction fetch (`HKCAZ` / `HKKAZ`).
+    Transactions(Resume<StatementResult>),
 }
 
 /// Result of calling [`Dialog::cancel`] on a pending TAN challenge.
@@ -121,18 +139,18 @@ mod sealed {
 
 /// Sealed trait implemented by FinTS job output types that can pause for TAN/SCA and resume
 /// via [`Dialog::submit_tan`], [`Dialog::poll`], and [`Dialog::cancel`].
-pub trait ResumableJob: sealed::Sealed + Sized {
+pub trait ResumableJob: sealed::Sealed + Sized + Send + 'static {
     /// Check whether `pending` corresponds to this job output type.
     #[doc(hidden)]
     fn matches_pending(pending: &PendingJobState) -> bool;
 
-    /// Finalize this job from the bank's completion response.
+    /// Finalize (or continue pagination for) this job from the bank's completion response.
     #[doc(hidden)]
-    fn complete_from_response(
-        dialog: &mut Dialog,
+    fn complete_from_response<'a>(
+        dialog: &'a mut Dialog,
         pending: PendingJobState,
         resp: ExchangeResponse,
-    ) -> Result<Completed<Self>>;
+    ) -> BoxFuture<'a, Result<Step<Self>>>;
 }
 
 impl sealed::Sealed for Opened {}
@@ -142,21 +160,23 @@ impl ResumableJob for Opened {
         matches!(pending, PendingJobState::Open { .. })
     }
 
-    fn complete_from_response(
-        dialog: &mut Dialog,
+    fn complete_from_response<'a>(
+        dialog: &'a mut Dialog,
         _pending: PendingJobState,
         resp: ExchangeResponse,
-    ) -> Result<Completed<Self>> {
-        dialog.apply_response_updates(&resp.segments, &resp.codes)?;
-        let notices = resp
-            .codes
-            .unconsumed_notices(&["3072", "3076", "3920", "3955", "3956", "3957"]);
-        Ok(Completed {
-            value: Opened {
-                accounts: dialog.accounts.clone(),
-                session_state: dialog.session_state.clone(),
-            },
-            notices,
+    ) -> BoxFuture<'a, Result<Step<Self>>> {
+        Box::pin(async move {
+            dialog.apply_response_updates(&resp.segments, &resp.codes)?;
+            let notices = resp
+                .codes
+                .unconsumed_notices(&["3072", "3076", "3920", "3955", "3956", "3957"]);
+            Ok(Step::Done(Completed {
+                value: Opened {
+                    accounts: dialog.accounts.clone(),
+                    session_state: dialog.session_state.clone(),
+                },
+                notices,
+            }))
         })
     }
 }
@@ -168,27 +188,90 @@ impl ResumableJob for Vec<TanMedium> {
         matches!(pending, PendingJobState::TanMedia { .. })
     }
 
-    fn complete_from_response(
-        dialog: &mut Dialog,
+    fn complete_from_response<'a>(
+        dialog: &'a mut Dialog,
         _pending: PendingJobState,
         resp: ExchangeResponse,
-    ) -> Result<Completed<Self>> {
-        dialog.apply_response_updates(&resp.segments, &resp.codes)?;
-        let media = if let Some(hitab_seg) = resp.segments.iter().find(|s| s.code == "HITAB") {
-            decode_hitab(hitab_seg)?.media
-        } else if resp.codes.has_code("3010") {
-            Vec::new()
-        } else {
-            return Err(FinTSError::InvalidResponse(
-                "missing HITAB segment in TAN media response".into(),
-            ));
-        };
-        let notices = resp
-            .codes
-            .unconsumed_notices(&["3072", "3076", "3920", "3955", "3956", "3957"]);
-        Ok(Completed {
-            value: media,
-            notices,
+    ) -> BoxFuture<'a, Result<Step<Self>>> {
+        Box::pin(async move {
+            dialog.apply_response_updates(&resp.segments, &resp.codes)?;
+            let media = if let Some(hitab_seg) = resp.segments.iter().find(|s| s.code == "HITAB") {
+                decode_hitab(hitab_seg)?.media
+            } else if resp.codes.has_code("3010") {
+                Vec::new()
+            } else {
+                return Err(FinTSError::InvalidResponse(
+                    "missing HITAB segment in TAN media response".into(),
+                ));
+            };
+            let notices = resp
+                .codes
+                .unconsumed_notices(&["3072", "3076", "3920", "3955", "3956", "3957"]);
+            Ok(Step::Done(Completed {
+                value: media,
+                notices,
+            }))
+        })
+    }
+}
+
+impl sealed::Sealed for Vec<Account> {}
+
+impl ResumableJob for Vec<Account> {
+    fn matches_pending(pending: &PendingJobState) -> bool {
+        matches!(pending, PendingJobState::SepaAccounts { .. })
+    }
+
+    fn complete_from_response<'a>(
+        dialog: &'a mut Dialog,
+        _pending: PendingJobState,
+        resp: ExchangeResponse,
+    ) -> BoxFuture<'a, Result<Step<Self>>> {
+        Box::pin(async move {
+            let completed = finalize_sepa_accounts_response(dialog, resp)?;
+            Ok(Step::Done(completed))
+        })
+    }
+}
+
+impl sealed::Sealed for AccountBalance {}
+
+impl ResumableJob for AccountBalance {
+    fn matches_pending(pending: &PendingJobState) -> bool {
+        matches!(pending, PendingJobState::Balance { .. })
+    }
+
+    fn complete_from_response<'a>(
+        dialog: &'a mut Dialog,
+        _pending: PendingJobState,
+        resp: ExchangeResponse,
+    ) -> BoxFuture<'a, Result<Step<Self>>> {
+        Box::pin(async move {
+            let completed = finalize_balance_response(dialog, resp)?;
+            Ok(Step::Done(completed))
+        })
+    }
+}
+
+impl sealed::Sealed for StatementResult {}
+
+impl ResumableJob for StatementResult {
+    fn matches_pending(pending: &PendingJobState) -> bool {
+        matches!(pending, PendingJobState::Transactions { .. })
+    }
+
+    fn complete_from_response<'a>(
+        dialog: &'a mut Dialog,
+        pending: PendingJobState,
+        resp: ExchangeResponse,
+    ) -> BoxFuture<'a, Result<Step<Self>>> {
+        Box::pin(async move {
+            let PendingJobState::Transactions { state, .. } = pending else {
+                return Err(FinTSError::InvalidState(
+                    "expected PendingJobState::Transactions".into(),
+                ));
+            };
+            resume_transactions_after_tan(dialog, state, resp).await
         })
     }
 }
@@ -367,8 +450,7 @@ impl Dialog {
         let pending = self.pending_job.take().ok_or_else(|| {
             FinTSError::InvalidState("pending TAN state unexpectedly absent".into())
         })?;
-        let completed = T::complete_from_response(self, pending, resp)?;
-        Ok(Step::Done(completed))
+        T::complete_from_response(self, pending, resp).await
     }
 
     /// Poll a pending decoupled pushTAN challenge (`HKTAN:7` process `S`, or `HKTAN:6` process `2`).
@@ -451,8 +533,7 @@ impl Dialog {
         let pending = self.pending_job.take().ok_or_else(|| {
             FinTSError::InvalidState("pending TAN state unexpectedly absent".into())
         })?;
-        let completed = T::complete_from_response(self, pending, resp)?;
-        Ok(Step::Done(completed))
+        T::complete_from_response(self, pending, resp).await
     }
 
     /// Cancel an active pending TAN or decoupled pushTAN task (`HKTAN` with `DE 7 = J`).
@@ -596,6 +677,22 @@ impl Dialog {
                 paused.dialog_id.clone(),
                 tan.task_reference.clone(),
             )),
+            PendingJobState::SepaAccounts { tan, .. } => {
+                PendingResume::SepaAccounts(Resume::new(
+                    paused.dialog_id.clone(),
+                    tan.task_reference.clone(),
+                ))
+            }
+            PendingJobState::Balance { tan, .. } => PendingResume::Balance(Resume::new(
+                paused.dialog_id.clone(),
+                tan.task_reference.clone(),
+            )),
+            PendingJobState::Transactions { tan, .. } => {
+                PendingResume::Transactions(Resume::new(
+                    paused.dialog_id.clone(),
+                    tan.task_reference.clone(),
+                ))
+            }
         });
 
         let core = DialogCore::from_paused(
@@ -661,6 +758,128 @@ impl Dialog {
         ))
     }
 
+    pub(crate) fn client(&self) -> &BankClient {
+        &self.client
+    }
+
+    pub(crate) fn ensure_ready_for_order(&self) -> Result<&Bpd> {
+        if self.core.is_ended() {
+            return Err(FinTSError::InvalidState(
+                "cannot issue order on an ended FinTS dialog".into(),
+            ));
+        }
+        if self.pending_job.is_some() {
+            return Err(FinTSError::InvalidState(
+                "cannot issue a new order while a TAN challenge is pending".into(),
+            ));
+        }
+        self.bpd.as_ref().ok_or(FinTSError::NoBpd)
+    }
+
+    fn build_hktan_for_order(&self, order_code: &str) -> Result<(RawSegment, u16)> {
+        let bpd = self.bpd.as_ref().ok_or(FinTSError::NoBpd)?;
+        let hktan_ver = bpd.negotiate_version(OrderKind::Tan)?;
+        let tan_method = bpd.tan_method(self.core.security_function());
+        let tan_medium_name = if tan_method.is_none_or(|m| m.allows_tan_medium()) {
+            self.session_state.tan_medium.clone()
+        } else {
+            None
+        };
+        let seg = HktanRequest::process_4(hktan_ver, order_code, tan_medium_name).encode()?;
+        Ok((seg, hktan_ver))
+    }
+
+    pub(crate) async fn send_order_with_9075_retry(
+        &mut self,
+        order_code: &str,
+        order_seg: RawSegment,
+    ) -> Result<(ExchangeResponse, Option<u16>)> {
+        let attach_hktan = should_attach_hktan(
+            self.core.security_function(),
+            self.client.profile(),
+            &self.session_state,
+            self.bpd.as_ref(),
+            order_code,
+        );
+
+        let (segments, negotiated_hktan_ver) = if attach_hktan {
+            let (hktan_seg, hktan_ver) = self.build_hktan_for_order(order_code)?;
+            (vec![order_seg.clone(), hktan_seg], Some(hktan_ver))
+        } else {
+            (vec![order_seg.clone()], None)
+        };
+
+        let resp = self
+            .core
+            .exchange_with_quirks(&self.client, &self.creds, &segments, None)
+            .await?;
+        self.last_activity_at = self.client.clock().now();
+
+        if !attach_hktan
+            && is_9075_retryable(&resp.codes)
+            && !self.core.security_function().is_pin_only()
+        {
+            self.session_state.record_tan_required(order_code);
+            let (hktan_seg, hktan_ver) = self.build_hktan_for_order(order_code)?;
+            let retry_resp = self
+                .core
+                .exchange_with_quirks(&self.client, &self.creds, &[order_seg, hktan_seg], None)
+                .await?;
+            self.last_activity_at = self.client.clock().now();
+            return Ok((retry_resp, Some(hktan_ver)));
+        }
+
+        Ok((resp, negotiated_hktan_ver))
+    }
+
+    pub(crate) fn build_pending_tan_meta(
+        &self,
+        resp: &ExchangeResponse,
+        negotiated_hktan_ver: Option<u16>,
+    ) -> Result<PendingTanMeta> {
+        let hitan_seg = resp
+            .segments
+            .iter()
+            .find(|s| s.code == "HITAN")
+            .ok_or_else(|| {
+                FinTSError::InvalidResponse(
+                    "bank returned 0030/3955 TAN challenge without HITAN segment".into(),
+                )
+            })?;
+        let hitan = decode_hitan(hitan_seg)?;
+        let tan_method = self
+            .bpd
+            .as_ref()
+            .and_then(|b| b.tan_method(self.core.security_function()));
+        let challenge = build_challenge(&hitan, &resp.codes, tan_method, self.last_activity_at)?;
+        let hktan_version = negotiated_hktan_ver.unwrap_or(hitan.version);
+        let cancel_allowed = tan_method.is_some_and(|m| m.cancel_allowed);
+
+        Ok(PendingTanMeta {
+            task_reference: challenge.task_reference.clone(),
+            challenge,
+            polls_used: 0,
+            max_polls: tan_method.and_then(|m| m.max_polls),
+            wait_before_next_poll: tan_method.and_then(|m| m.wait_before_next_poll),
+            hktan_version,
+            cancel_allowed,
+        })
+    }
+
+    pub(crate) fn set_pending_job<T>(&mut self, pending: PendingJobState) -> Step<T> {
+        let challenge = pending.challenge().clone();
+        let resume = Resume::new(
+            self.core.dialog_id().to_owned(),
+            pending.task_reference().clone(),
+        );
+        self.pending_job = Some(pending);
+        Step::NeedTan { challenge, resume }
+    }
+
+    pub(crate) fn merge_sepa_accounts(&mut self, sepa_accounts: &[SepaAccount]) {
+        merge_sepa_accounts_into(&mut self.accounts, self.bpd.as_ref(), sepa_accounts);
+    }
+
     pub(crate) fn apply_response_updates(
         &mut self,
         segments: &[RawSegment],
@@ -672,13 +891,16 @@ impl Dialog {
             codes,
             self.client.clock().now(),
         )?;
+        let params_changed = maybe_bpd.is_some() || maybe_upd.is_some();
         if let Some(bpd) = maybe_bpd {
             self.bpd = Some(bpd);
         }
         if let Some(upd) = maybe_upd {
             self.upd = Some(upd);
         }
-        if let (Some(bpd), Some(upd)) = (&self.bpd, &self.upd) {
+        if params_changed
+            && let (Some(bpd), Some(upd)) = (&self.bpd, &self.upd)
+        {
             self.accounts = accounts_from_upd(bpd, upd);
         }
         Ok(())

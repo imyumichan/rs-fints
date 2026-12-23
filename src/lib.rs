@@ -49,17 +49,20 @@ pub use formats::{
     TransactionStatus, TxDetail,
 };
 pub use jobs::open::{Opened, fetch_tan_media, open, synchronise};
+pub use jobs::transactions::FetchOptions;
 pub use jobs::{CancelOutcome, Completed, Dialog, PendingResume, ResumableJob, Resume, Step};
 pub use protocol::params::{Bpd, TanMedium, TanMethod, Upd, accounts_from_upd};
 pub use protocol::session::{
-    PAUSED_DIALOG_FORMAT, PausedDialog, PendingJobState, PendingTanMeta, SESSION_STATE_FORMAT,
-    SessionState,
+    PAUSED_DIALOG_FORMAT, PausedDialog, PendingJobState, PendingTanMeta, PendingTransactionsState,
+    SESSION_STATE_FORMAT, SessionState,
 };
 pub use protocol::tan::{TanChallenge, TanRejection, TaskReference};
 pub use protocol::{BankClient, BankClientBuilder};
 pub use return_code::{Notice, ResponseCodes, ReturnCode, ReturnCodeKind, ReturnCodeScope};
 pub use secret::{Pin, Tan};
+pub use segments::balance::{AccountBalance, BalanceEntry};
 pub use segments::tan::{TanMedia, TanProcess};
+pub use segments::transactions::SepaAccount;
 pub use transport::{BoxFuture, Transport};
 pub use types::{
     Account, AccountCapabilities, AccountKey, Bic, Blz, Clock, Credentials, Currency, DateRange,

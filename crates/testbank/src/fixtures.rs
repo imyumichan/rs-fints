@@ -38,6 +38,100 @@ pub struct TestTanMediumFixture {
     pub mobile_masked: Option<String>,
 }
 
+/// Configurable synthetic SEPA account entry emitted inside `HISPA:1–3`.
+#[derive(Debug, Clone)]
+pub struct TestSepaAccountFixture {
+    /// Whether the account is SEPA-usable (`J`/`N`).
+    pub sepa_usable: bool,
+    /// Optional IBAN.
+    pub iban: Option<String>,
+    /// Optional BIC.
+    pub bic: Option<String>,
+    /// Optional national account number.
+    pub account_number: Option<String>,
+    /// Optional subaccount discriminator.
+    pub subaccount: Option<String>,
+    /// Optional 8-digit BLZ.
+    pub blz: Option<String>,
+}
+
+/// Configurable synthetic balance returned by `HISAL:5–7`.
+#[derive(Debug, Clone)]
+pub struct TestBalanceFixture {
+    /// Product name (DE 2).
+    pub product_name: String,
+    /// Account currency (DE 3).
+    pub currency: String,
+    /// Booked credit/debit mark (`"C"` or `"D"`).
+    pub booked_mark: String,
+    /// Booked amount with FinTS comma decimal (e.g., `"1234,56"`).
+    pub booked_amount: String,
+    /// Booked balance date (`YYYYMMDD`).
+    pub booked_date: String,
+    /// Optional booked balance time (`HHMMSS`).
+    pub booked_time: Option<String>,
+    /// Optional pending balance `(mark, amount_comma, date)`.
+    pub pending: Option<(String, String, String)>,
+    /// Optional credit line amount with comma decimal.
+    pub credit_line: Option<String>,
+    /// Optional available amount with comma decimal.
+    pub available: Option<String>,
+}
+
+impl Default for TestBalanceFixture {
+    fn default() -> Self {
+        Self {
+            product_name: "Girokonto".into(),
+            currency: "EUR".into(),
+            booked_mark: "C".into(),
+            booked_amount: "1500,25".into(),
+            booked_date: "20260315".into(),
+            booked_time: Some("120000".into()),
+            pending: Some(("D".into(), "49,95".into(), "20260315".into())),
+            credit_line: Some("500,00".into()),
+            available: Some("1950,30".into()),
+        }
+    }
+}
+
+/// Single synthetic CAMT.052 statement page returned by `HICAZ:1`.
+#[derive(Debug, Clone, Default)]
+pub struct TestCamtPage {
+    /// Expected incoming touchdown token (`None` for page 1).
+    pub expected_touchdown: Option<String>,
+    /// Booked CAMT.052 XML documents emitted in `HICAZ` DE 3.
+    pub booked_xmls: Vec<Vec<u8>>,
+    /// Optional pending CAMT.052 XML document emitted in `HICAZ` DE 4.
+    pub pending_xml: Option<Vec<u8>>,
+    /// Optional next touchdown token returned via `3040` (`None` = last page).
+    pub next_touchdown: Option<String>,
+    /// Optional SCA challenge triggered when serving this page.
+    pub require_tan: Option<LoginScaMode>,
+    /// Optional bank error `(code, text)` returned instead of statement data.
+    pub fail_with_code: Option<(String, String)>,
+    /// Emit a single `9075` SCA-required response when `HKTAN` is absent on this page.
+    pub require_9075_if_no_hktan: bool,
+}
+
+/// Single synthetic MT940/MT942 statement page returned by `HIKAZ:5–7`.
+#[derive(Debug, Clone, Default)]
+pub struct TestMt940Page {
+    /// Expected incoming touchdown token (`None` for page 1).
+    pub expected_touchdown: Option<String>,
+    /// Optional raw booked MT940 bytes emitted in `HIKAZ` DE 1.
+    pub booked_mt940: Option<Vec<u8>>,
+    /// Optional raw pending MT942 bytes emitted in `HIKAZ` DE 2.
+    pub pending_mt942: Option<Vec<u8>>,
+    /// Optional next touchdown token returned via `3040` (`None` = last page).
+    pub next_touchdown: Option<String>,
+    /// Optional SCA challenge triggered when serving this page.
+    pub require_tan: Option<LoginScaMode>,
+    /// Optional bank error `(code, text)` returned instead of statement data.
+    pub fail_with_code: Option<(String, String)>,
+    /// Emit a single `9075` SCA-required response when `HKTAN` is absent on this page.
+    pub require_9075_if_no_hktan: bool,
+}
+
 /// Synthetic SCA challenge behavior used by [`crate::TestBank`] on normal dialog `open()`.
 #[derive(Debug, Clone)]
 pub enum LoginScaMode {
@@ -117,6 +211,22 @@ pub struct TestBankConfig {
     pub cancel_allowed: bool,
     /// Whether BPD includes `HITABS:5` (set `false` to test `VersionMismatch` on `HKTAB`).
     pub advertise_hitabs: bool,
+    /// Whether BPD includes `HICAZS:1` (set `false` to test automatic `HKCAZ` → `HKKAZ` fallback).
+    pub advertise_hicazs: bool,
+    /// SEPA account entries returned in `HISPA:1–3`.
+    pub sepa_accounts: Vec<TestSepaAccountFixture>,
+    /// Optional SCA challenge required on `HKSPA`.
+    pub hkspa_require_tan: Option<LoginScaMode>,
+    /// Synthetic balance returned by `HISAL:5–7`.
+    pub balance: TestBalanceFixture,
+    /// Emit `9075` on `HKSAL` when `HKTAN` is absent.
+    pub hksal_require_9075_if_no_hktan: bool,
+    /// Optional SCA challenge required on `HKSAL` (when `HKTAN` is present).
+    pub hksal_require_tan: Option<LoginScaMode>,
+    /// Synthetic CAMT.052 pages served by `HKCAZ:1`.
+    pub camt_pages: Vec<TestCamtPage>,
+    /// Synthetic MT940/MT942 pages served by `HKKAZ:5–7`.
+    pub mt940_pages: Vec<TestMt940Page>,
 }
 
 impl Default for TestBankConfig {
@@ -168,6 +278,21 @@ impl Default for TestBankConfig {
             decoupled_max_polls: 30,
             cancel_allowed: true,
             advertise_hitabs: true,
+            advertise_hicazs: true,
+            sepa_accounts: vec![TestSepaAccountFixture {
+                sepa_usable: true,
+                iban: Some("DE89370400440532013000".into()),
+                bic: Some("BYLADEM1001".into()),
+                account_number: Some("0012345678".into()),
+                subaccount: Some("00".into()),
+                blz: Some("12030000".into()),
+            }],
+            hkspa_require_tan: None,
+            balance: TestBalanceFixture::default(),
+            hksal_require_9075_if_no_hktan: false,
+            hksal_require_tan: None,
+            camt_pages: Vec::new(),
+            mt940_pages: Vec::new(),
         }
     }
 }
@@ -237,6 +362,69 @@ impl TestBankConfig {
     #[must_use]
     pub fn with_advertise_hitabs(mut self, advertise: bool) -> Self {
         self.advertise_hitabs = advertise;
+        self
+    }
+
+    /// Configure whether BPD advertises `HICAZS:1`.
+    #[must_use]
+    pub fn with_advertise_hicazs(mut self, advertise: bool) -> Self {
+        self.advertise_hicazs = advertise;
+        self
+    }
+
+    /// Configure `HISPAS.national_account_allowed`.
+    #[must_use]
+    pub fn with_national_account_allowed(mut self, allowed: bool) -> Self {
+        self.national_account_allowed = allowed;
+        self
+    }
+
+    /// Configure SEPA accounts returned in `HISPA`.
+    #[must_use]
+    pub fn with_sepa_accounts(mut self, accounts: Vec<TestSepaAccountFixture>) -> Self {
+        self.sepa_accounts = accounts;
+        self
+    }
+
+    /// Configure optional TAN challenge on `HKSPA`.
+    #[must_use]
+    pub fn with_hkspa_tan(mut self, mode: LoginScaMode) -> Self {
+        self.hkspa_require_tan = Some(mode);
+        self
+    }
+
+    /// Configure balance returned by `HISAL`.
+    #[must_use]
+    pub fn with_balance(mut self, balance: TestBalanceFixture) -> Self {
+        self.balance = balance;
+        self
+    }
+
+    /// Configure `9075` single-retry enforcement on `HKSAL` when `HKTAN` is omitted.
+    #[must_use]
+    pub fn with_hksal_9075(mut self, require: bool) -> Self {
+        self.hksal_require_9075_if_no_hktan = require;
+        self
+    }
+
+    /// Configure optional TAN challenge on `HKSAL`.
+    #[must_use]
+    pub fn with_hksal_tan(mut self, mode: LoginScaMode) -> Self {
+        self.hksal_require_tan = Some(mode);
+        self
+    }
+
+    /// Configure CAMT.052 pages served for `HKCAZ:1`.
+    #[must_use]
+    pub fn with_camt_pages(mut self, pages: Vec<TestCamtPage>) -> Self {
+        self.camt_pages = pages;
+        self
+    }
+
+    /// Configure MT940/MT942 pages served for `HKKAZ:5–7`.
+    #[must_use]
+    pub fn with_mt940_pages(mut self, pages: Vec<TestMt940Page>) -> Self {
+        self.mt940_pages = pages;
         self
     }
 
@@ -454,25 +642,27 @@ impl TestBankConfig {
         ));
 
         // HICAZS:1
-        let mut camt_params = vec![
-            Element::text(self.days_stored.to_string()),
-            Element::text("J"),
-            Element::text("N"),
-        ];
-        for desc in &self.camt_descriptors {
-            camt_params.push(Element::text(desc.as_str()));
+        if self.advertise_hicazs {
+            let mut camt_params = vec![
+                Element::text(self.days_stored.to_string()),
+                Element::text("J"),
+                Element::text("N"),
+            ];
+            for desc in &self.camt_descriptors {
+                camt_params.push(Element::text(desc.as_str()));
+            }
+            segs.push(RawSegment::new(
+                "HICAZS",
+                alloc(next_seg_num),
+                1,
+                vec![
+                    Element::text("1"),
+                    Element::text("1"),
+                    Element::text("0"),
+                    Element::group(camt_params),
+                ],
+            ));
         }
-        segs.push(RawSegment::new(
-            "HICAZS",
-            alloc(next_seg_num),
-            1,
-            vec![
-                Element::text("1"),
-                Element::text("1"),
-                Element::text("0"),
-                Element::group(camt_params),
-            ],
-        ));
 
         // HIKAZS:7
         segs.push(RawSegment::new(
@@ -528,6 +718,150 @@ impl TestBankConfig {
             ]));
         }
         RawSegment::new("HITAB", seg_num, version, elems).with_reference(ref_num)
+    }
+
+    /// Build a `HISPA:1–3` segment listing all configured [`TestSepaAccountFixture`] entries.
+    #[must_use]
+    pub fn build_hispa_segment(&self, seg_num: u16, version: u16, ref_num: u16) -> RawSegment {
+        let mut elems = Vec::with_capacity(self.sepa_accounts.len());
+        for a in &self.sepa_accounts {
+            elems.push(Element::group(vec![
+                Element::text(if a.sepa_usable { "J" } else { "N" }),
+                a.iban.as_deref().map_or(Element::Empty, Element::text),
+                a.bic.as_deref().map_or(Element::Empty, Element::text),
+                a.account_number
+                    .as_deref()
+                    .map_or(Element::Empty, Element::text),
+                a.subaccount
+                    .as_deref()
+                    .map_or(Element::Empty, Element::text),
+                if a.blz.is_some() {
+                    Element::text("280")
+                } else {
+                    Element::Empty
+                },
+                a.blz.as_deref().map_or(Element::Empty, Element::text),
+            ]));
+        }
+        RawSegment::new("HISPA", seg_num, version, elems).with_reference(ref_num)
+    }
+
+    /// Build a `HISAL:5–7` segment from `self.balance` echoing `account_elem`.
+    #[must_use]
+    pub fn build_hisal_segment(
+        &self,
+        seg_num: u16,
+        version: u16,
+        ref_num: u16,
+        account_elem: Element,
+    ) -> RawSegment {
+        let b = &self.balance;
+        let mut booked_deg = vec![
+            Element::text(b.booked_mark.as_str()),
+            Element::text(b.booked_amount.as_str()),
+            Element::text(b.currency.as_str()),
+            Element::text(b.booked_date.as_str()),
+        ];
+        if let Some(t) = &b.booked_time {
+            booked_deg.push(Element::text(t.as_str()));
+        }
+
+        let pending_elem = match &b.pending {
+            Some((mark, amt, date)) => Element::group(vec![
+                Element::text(mark.as_str()),
+                Element::text(amt.as_str()),
+                Element::text(b.currency.as_str()),
+                Element::text(date.as_str()),
+            ]),
+            None => Element::Empty,
+        };
+
+        let credit_line_elem = b.credit_line.as_ref().map_or(Element::Empty, |amt| {
+            Element::group(vec![
+                Element::text(amt.as_str()),
+                Element::text(b.currency.as_str()),
+            ])
+        });
+
+        let available_elem = b.available.as_ref().map_or(Element::Empty, |amt| {
+            Element::group(vec![
+                Element::text(amt.as_str()),
+                Element::text(b.currency.as_str()),
+            ])
+        });
+
+        RawSegment::new(
+            "HISAL",
+            seg_num,
+            version,
+            vec![
+                account_elem,
+                Element::text(b.product_name.as_str()),
+                Element::text(b.currency.as_str()),
+                Element::group(booked_deg),
+                pending_elem,
+                credit_line_elem,
+                available_elem,
+            ],
+        )
+        .with_reference(ref_num)
+    }
+
+    /// Build a `HICAZ:1` segment carrying booked and optional pending CAMT.052 XML documents.
+    #[must_use]
+    pub fn build_hicaz_segment(
+        seg_num: u16,
+        ref_num: u16,
+        account_elem: Element,
+        camt_descriptor: &str,
+        booked_xmls: &[Vec<u8>],
+        pending_xml: Option<&[u8]>,
+    ) -> RawSegment {
+        let booked_elem = match booked_xmls.len() {
+            0 => Element::Empty,
+            1 => Element::binary(booked_xmls[0].clone()),
+            _ => Element::group(
+                booked_xmls
+                    .iter()
+                    .map(|b| Element::binary(b.clone()))
+                    .collect(),
+            ),
+        };
+        let pending_elem = pending_xml.map_or(Element::Empty, |b| Element::binary(b.to_vec()));
+
+        RawSegment::new(
+            "HICAZ",
+            seg_num,
+            1,
+            vec![
+                account_elem,
+                Element::text(camt_descriptor),
+                booked_elem,
+                pending_elem,
+            ],
+        )
+        .with_reference(ref_num)
+    }
+
+    /// Build a `HIKAZ:5–7` segment carrying optional booked MT940 and pending MT942 bytes.
+    #[must_use]
+    pub fn build_hikaz_segment(
+        seg_num: u16,
+        version: u16,
+        ref_num: u16,
+        booked_mt940: Option<&[u8]>,
+        pending_mt942: Option<&[u8]>,
+    ) -> RawSegment {
+        RawSegment::new(
+            "HIKAZ",
+            seg_num,
+            version,
+            vec![
+                booked_mt940.map_or(Element::Empty, |b| Element::binary(b.to_vec())),
+                pending_mt942.map_or(Element::Empty, |b| Element::binary(b.to_vec())),
+            ],
+        )
+        .with_reference(ref_num)
     }
 
     /// Build `HIUPA:4` and `HIUPD:6` segments for `user_id` starting at `next_seg_num`.

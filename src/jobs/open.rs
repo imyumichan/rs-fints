@@ -11,11 +11,12 @@ use crate::protocol::session::{PendingJobState, PendingTanMeta, SessionState};
 use crate::protocol::tan::{
     build_challenge, is_sca_exempt, is_tan_challenge, should_attach_hktan,
 };
-use crate::protocol::{BankClient, DialogCore};
+use crate::protocol::{BankClient, DialogCore, ExchangeResponse};
 use crate::return_code::ResponseCodes;
 use crate::segments::dialog::{decode_hisyn, encode_hkidn, encode_hksyn, encode_hkvvb};
 use crate::segments::tan::{HktabRequest, HktanRequest, decode_hitab, decode_hitan};
-use crate::types::{Account, Credentials, SecurityFunction, SystemId};
+use crate::segments::transactions::{SepaAccount, decode_hispa, encode_hkspa};
+use crate::types::{Account, AccountCapabilities, AccountKey, Credentials, SecurityFunction, SystemId};
 use crate::wire::RawSegment;
 
 const BPD_SEGMENT_CODES: &[&str] = &[
@@ -347,6 +348,140 @@ pub async fn fetch_tan_media(
         value: (media, next_state),
         notices,
     })
+}
+
+impl Dialog {
+    /// Query SEPA account connections (`HKSPA:1–3` → `HISPA:1–3`) and merge returned
+    /// IBAN/BIC/account details into [`Dialog::accounts`].
+    ///
+    /// Existing `HIUPD` accounts matched by normalized national [`AccountKey`] or IBAN are
+    /// enriched in place (populating BIC, IBAN, or missing national identifiers); any SEPA
+    /// accounts absent from `HIUPD` are appended. Supports `9075` single retry + learning,
+    /// `3076` exemption, and interactive TAN / decoupled pause (`freeze`/`thaw`).
+    pub async fn fetch_sepa_accounts(&mut self) -> Result<Step<Vec<Account>>> {
+        let hkspa_version = {
+            let bpd = self.ensure_ready_for_order()?;
+            bpd.negotiate_version(OrderKind::SepaAccounts)?
+        };
+
+        let hkspa_seg = encode_hkspa(hkspa_version)?;
+        let (resp, negotiated_hktan_ver) =
+            self.send_order_with_9075_retry("HKSPA", hkspa_seg).await?;
+
+        resp.codes.check_errors()?;
+
+        if is_tan_challenge(&resp.codes) && !is_sca_exempt(&resp.codes) {
+            let tan = self.build_pending_tan_meta(&resp, negotiated_hktan_ver)?;
+            let pending = PendingJobState::SepaAccounts { tan, hkspa_version };
+            return Ok(self.set_pending_job(pending));
+        }
+
+        let completed = finalize_sepa_accounts_response(self, resp)?;
+        Ok(Step::Done(completed))
+    }
+}
+
+pub(crate) fn finalize_sepa_accounts_response(
+    dialog: &mut Dialog,
+    resp: ExchangeResponse,
+) -> Result<Completed<Vec<Account>>> {
+    dialog.apply_response_updates(&resp.segments, &resp.codes)?;
+
+    let mut sepa_accounts = Vec::new();
+    for seg in resp.segments.iter().filter(|s| s.code == "HISPA") {
+        sepa_accounts.extend(decode_hispa(seg)?);
+    }
+
+    dialog.merge_sepa_accounts(&sepa_accounts);
+
+    let notices = resp
+        .codes
+        .unconsumed_notices(&["3072", "3076", "3920", "3955", "3956", "3957"]);
+    Ok(Completed {
+        value: dialog.accounts().to_vec(),
+        notices,
+    })
+}
+
+pub(crate) fn merge_sepa_accounts_into(
+    accounts: &mut Vec<Account>,
+    bpd: Option<&Bpd>,
+    sepa_accounts: &[SepaAccount],
+) {
+    let default_caps = bpd.map_or_else(AccountCapabilities::default, |b| {
+        let balance = !b.hisals.is_empty();
+        let camt = !b.hicazs.is_empty();
+        let mt940 = !b.hikazs.is_empty();
+        let days_stored = b.days_stored_camt().or_else(|| b.days_stored_mt940());
+        AccountCapabilities {
+            balance,
+            camt,
+            mt940,
+            days_stored,
+        }
+    });
+
+    for sepa in sepa_accounts {
+        let candidate_nat_key = match (&sepa.blz, &sepa.account_number) {
+            (Some(blz), Some(num)) => {
+                AccountKey::national(blz.clone(), num, sepa.subaccount.clone()).ok()
+            }
+            _ => None,
+        };
+        let candidate_iban_key = sepa
+            .iban
+            .as_ref()
+            .map(|iban| AccountKey::iban(iban.clone(), sepa.subaccount.clone()));
+
+        let matched_idx = accounts.iter().position(|acct| {
+            if let Some(ref nat_key) = candidate_nat_key
+                && &acct.key == nat_key
+            {
+                return true;
+            }
+            if let Some(ref iban) = sepa.iban
+                && acct.iban.as_ref() == Some(iban)
+                && (sepa.subaccount.is_none()
+                    || acct.subaccount.is_none()
+                    || acct.subaccount == sepa.subaccount)
+            {
+                return true;
+            }
+            false
+        });
+
+        if let Some(idx) = matched_idx {
+            let existing = &mut accounts[idx];
+            if sepa.iban.is_some() {
+                existing.iban = sepa.iban.clone();
+            }
+            if sepa.bic.is_some() {
+                existing.bic = sepa.bic.clone();
+            }
+            if existing.blz.is_none() && sepa.blz.is_some() {
+                existing.blz = sepa.blz.clone();
+            }
+            if existing.account_number.is_none() && sepa.account_number.is_some() {
+                existing.account_number = sepa.account_number.clone();
+            }
+            if existing.subaccount.is_none() && sepa.subaccount.is_some() {
+                existing.subaccount = sepa.subaccount.clone();
+            }
+        } else if let Some(key) = candidate_nat_key.or(candidate_iban_key) {
+            accounts.push(Account {
+                key,
+                iban: sepa.iban.clone(),
+                bic: sepa.bic.clone(),
+                blz: sepa.blz.clone(),
+                account_number: sepa.account_number.clone(),
+                subaccount: sepa.subaccount.clone(),
+                currency: None,
+                owner_name: None,
+                product_name: None,
+                capabilities: default_caps,
+            });
+        }
+    }
 }
 
 /// Apply BPD, UPD (respecting UPD v0 exclusion), `3920`, and `3072` updates from a bank response.

@@ -1,8 +1,10 @@
 //! Typed FinTS 3.0 segment encoders, decoders, and "parse what you can" helpers.
 
+pub mod balance;
 pub mod dialog;
 pub mod params;
 pub mod tan;
+pub mod transactions;
 
 use thiserror::Error;
 

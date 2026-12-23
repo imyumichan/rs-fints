@@ -9,6 +9,7 @@ pub mod fixtures;
 pub mod server;
 
 pub use fixtures::{
-    LoginScaMode, TestAccountFixture, TestBankConfig, TestTanMediumFixture, build_matrix_hhduc,
+    LoginScaMode, TestAccountFixture, TestBalanceFixture, TestBankConfig, TestCamtPage,
+    TestMt940Page, TestSepaAccountFixture, TestTanMediumFixture, build_matrix_hhduc,
 };
 pub use server::{RecordedRequest, TestBank};

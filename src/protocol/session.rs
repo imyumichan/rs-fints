@@ -6,9 +6,12 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FinTSError, Result};
+use crate::formats::{RawDocument, StatementFormat};
+use crate::jobs::transactions::FetchOptions;
 use crate::protocol::params::{Bpd, Upd};
 use crate::protocol::tan::{TanChallenge, TaskReference};
-use crate::types::{Blz, SecurityFunction, SystemId, UserId};
+use crate::return_code::Notice;
+use crate::types::{Account, AccountKey, Blz, DateRange, SecurityFunction, SystemId, UserId};
 use crate::wire::encoding::{decode_iso8859_1, encode_iso8859_1};
 use crate::wire::{RawSegment, serialize, tokenize};
 
@@ -222,9 +225,41 @@ pub struct PendingTanMeta {
     pub cancel_allowed: bool,
 }
 
+/// Serializable in-flight pagination state for a statement fetch (`HKCAZ` / `HKKAZ`)
+/// paused awaiting TAN submission or decoupled approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingTransactionsState {
+    /// Target account being queried.
+    pub account: Account,
+    /// Requested inclusive date range.
+    pub range: DateRange,
+    /// Caller-supplied pagination and format options.
+    pub options: FetchOptions,
+    /// Selected statement wire format (`Camt052` or `Mt940`).
+    pub format: StatementFormat,
+    /// Negotiated FinTS segment version (`1` for `HKCAZ`, `5..=7` for `HKKAZ`).
+    pub segment_version: u16,
+    /// Exact bank CAMT descriptor URN echoed in `HKCAZ:1`, if CAMT was selected.
+    pub camt_descriptor: Option<String>,
+    /// Maximum history horizon in days advertised by BPD (`HICAZS`/`HIKAZS`), if known.
+    pub days_stored: Option<u32>,
+    /// Raw statement documents accumulated from pages completed before the TAN pause.
+    pub raw_documents: Vec<RawDocument>,
+    /// Count of pages already completed prior to the paused page.
+    pub pages_fetched: usize,
+    /// Touchdown tokens already seen in this pagination loop (cycle guard).
+    pub seen_touchdowns: Vec<String>,
+    /// Touchdown token used on the currently paused page (`None` for page 1).
+    pub current_touchdown: Option<String>,
+    /// Unconsumed bank notices accumulated from completed pages.
+    pub notices: Vec<Notice>,
+}
+
 /// Active paused FinTS job waiting on caller TAN submission or decoupled approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
+#[allow(clippy::large_enum_variant)]
 pub enum PendingJobState {
     /// Dialog initialization (`HKIDN` + `HKVVB` + `HKTAN:4`) awaiting SCA completion.
     Open {
@@ -238,6 +273,29 @@ pub enum PendingJobState {
         /// Negotiated `HKTAB` segment version (`4` or `5`).
         hktab_version: u16,
     },
+    /// SEPA account discovery (`HKSPA`) awaiting SCA completion.
+    SepaAccounts {
+        /// Active TAN continuation metadata.
+        tan: PendingTanMeta,
+        /// Negotiated `HKSPA` segment version (`1..=3`).
+        hkspa_version: u16,
+    },
+    /// Account balance query (`HKSAL`) awaiting SCA completion.
+    Balance {
+        /// Active TAN continuation metadata.
+        tan: PendingTanMeta,
+        /// Target account key being queried.
+        account_key: AccountKey,
+        /// Negotiated `HKSAL` segment version (`5..=7`).
+        hksal_version: u16,
+    },
+    /// Statement / transaction fetch (`HKCAZ` / `HKKAZ`) awaiting SCA completion on page 1 or k > 1.
+    Transactions {
+        /// Active TAN continuation metadata.
+        tan: PendingTanMeta,
+        /// Accumulated pagination state preserved across TAN and `freeze`/`thaw`.
+        state: PendingTransactionsState,
+    },
 }
 
 impl PendingJobState {
@@ -245,14 +303,22 @@ impl PendingJobState {
     #[must_use]
     pub fn tan(&self) -> &PendingTanMeta {
         match self {
-            Self::Open { tan } | Self::TanMedia { tan, .. } => tan,
+            Self::Open { tan }
+            | Self::TanMedia { tan, .. }
+            | Self::SepaAccounts { tan, .. }
+            | Self::Balance { tan, .. }
+            | Self::Transactions { tan, .. } => tan,
         }
     }
 
     /// Mutably borrow the shared TAN continuation metadata for this pending job.
     pub fn tan_mut(&mut self) -> &mut PendingTanMeta {
         match self {
-            Self::Open { tan } | Self::TanMedia { tan, .. } => tan,
+            Self::Open { tan }
+            | Self::TanMedia { tan, .. }
+            | Self::SepaAccounts { tan, .. }
+            | Self::Balance { tan, .. }
+            | Self::Transactions { tan, .. } => tan,
         }
     }
 

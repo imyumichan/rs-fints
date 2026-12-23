@@ -299,6 +299,18 @@ impl Bpd {
     /// suffix on a tie, and returns the bank's **exact** verbatim string for echoing in `HKCAZ`.
     #[must_use]
     pub fn select_camt_descriptor(&self) -> Option<&str> {
+        self.select_camt_descriptor_in_range(0, u32::MAX)
+    }
+
+    /// Select the highest-version supported `camt.052.001.02`–`.08` descriptor offered by `HICAZS`.
+    ///
+    /// Prefers non-`.xsd` on version ties and returns the bank's **exact** verbatim URN.
+    #[must_use]
+    pub fn select_supported_camt052_descriptor(&self) -> Option<&str> {
+        self.select_camt_descriptor_in_range(2, 8)
+    }
+
+    fn select_camt_descriptor_in_range(&self, min_ver: u32, max_ver: u32) -> Option<&str> {
         let mut best: Option<(u32, bool, &str)> = None;
 
         for hicazs in &self.hicazs {
@@ -306,6 +318,9 @@ impl Bpd {
                 let Some((ver, has_xsd)) = parse_camt052_descriptor(desc) else {
                     continue;
                 };
+                if !(min_ver..=max_ver).contains(&ver) {
+                    continue;
+                }
                 // Prefer higher version; on tie, prefer !has_xsd (true > false).
                 let candidate = (ver, !has_xsd, desc.as_str());
                 let replace = match best {

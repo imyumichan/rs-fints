@@ -44,11 +44,38 @@ enum PendingTaskKind {
     },
 }
 
+#[derive(Debug, Clone)]
+enum PendingTaskOutcome {
+    Open {
+        user_id: String,
+    },
+    SepaAccounts {
+        version: u16,
+    },
+    Balance {
+        version: u16,
+        account_elem: Element,
+    },
+    CamtPage {
+        account_elem: Element,
+        camt_descriptor: String,
+        booked_xmls: Vec<Vec<u8>>,
+        pending_xml: Option<Vec<u8>>,
+        next_touchdown: Option<String>,
+    },
+    Mt940Page {
+        version: u16,
+        booked_mt940: Option<Vec<u8>>,
+        pending_mt942: Option<Vec<u8>>,
+        next_touchdown: Option<String>,
+    },
+}
+
 #[derive(Debug)]
 struct PendingTask {
     task_reference: String,
     hktan_version: u16,
-    user_id: String,
+    outcome: PendingTaskOutcome,
     kind: PendingTaskKind,
 }
 
@@ -57,6 +84,7 @@ struct ActiveDialog {
     expected_msg_num: u32,
     ended: bool,
     pending_task: Option<PendingTask>,
+    task_seq: u32,
 }
 
 #[derive(Debug, Default)]
@@ -336,6 +364,7 @@ impl TestBank {
                     expected_msg_num: 2,
                     ended: false,
                     pending_task: None,
+                    task_seq: 0,
                 },
             );
             assigned
@@ -702,7 +731,9 @@ impl TestBank {
                             dlg.pending_task = Some(PendingTask {
                                 task_reference: task_ref.clone(),
                                 hktan_version: hktan_seg.version,
-                                user_id: req_user_id.clone(),
+                                outcome: PendingTaskOutcome::Open {
+                                    user_id: req_user_id.clone(),
+                                },
                                 kind: PendingTaskKind::ManualTan {
                                     expected_tan: expected_tan.clone(),
                                     wrong_attempts: 0,
@@ -757,7 +788,9 @@ impl TestBank {
                             dlg.pending_task = Some(PendingTask {
                                 task_reference: task_ref.clone(),
                                 hktan_version: hktan_seg.version,
-                                user_id: req_user_id.clone(),
+                                outcome: PendingTaskOutcome::Open {
+                                    user_id: req_user_id.clone(),
+                                },
                                 kind: PendingTaskKind::Decoupled {
                                     polls_seen: 0,
                                     pending_polls: *pending_polls,
@@ -856,7 +889,7 @@ impl TestBank {
 
             let hktan_ver = pending.hktan_version;
             let task_ref = pending.task_reference.clone();
-            let user_id = pending.user_id.clone();
+            let outcome = pending.outcome.clone();
 
             // Cancel flow (DE 7 == "J")
             if cancel_flag == Some("J") {
@@ -957,22 +990,91 @@ impl TestBank {
                     ));
                     next_seg_num += 1;
 
+                    let mut hirms_elems = vec![Element::group(vec![
+                        Element::text("0020"),
+                        Element::Empty,
+                        Element::text("Auftrag ausgeführt."),
+                    ])];
+                    let maybe_td = match &outcome {
+                        PendingTaskOutcome::CamtPage { next_touchdown, .. }
+                        | PendingTaskOutcome::Mt940Page { next_touchdown, .. } => {
+                            next_touchdown.as_deref()
+                        }
+                        _ => None,
+                    };
+                    if let Some(td) = maybe_td {
+                        hirms_elems.push(Element::group(vec![
+                            Element::text("3040"),
+                            Element::Empty,
+                            Element::text("Es liegen weitere Informationen vor."),
+                            Element::text(td),
+                        ]));
+                    }
+
                     resp_segs.push(
-                        RawSegment::new(
-                            "HIRMS",
-                            next_seg_num,
-                            2,
-                            vec![Element::group(vec![
-                                Element::text("0020"),
-                                Element::Empty,
-                                Element::text("Auftrag ausgeführt."),
-                            ])],
-                        )
-                        .with_reference(hktan.number),
+                        RawSegment::new("HIRMS", next_seg_num, 2, hirms_elems)
+                            .with_reference(hktan.number),
                     );
                     next_seg_num += 1;
 
-                    resp_segs.extend(self.config.build_upd_segments(&user_id, &mut next_seg_num));
+                    match outcome {
+                        PendingTaskOutcome::Open { user_id } => {
+                            resp_segs
+                                .extend(self.config.build_upd_segments(&user_id, &mut next_seg_num));
+                        }
+                        PendingTaskOutcome::SepaAccounts { version } => {
+                            resp_segs.push(self.config.build_hispa_segment(
+                                next_seg_num,
+                                version,
+                                hktan.number,
+                            ));
+                            next_seg_num += 1;
+                        }
+                        PendingTaskOutcome::Balance {
+                            version,
+                            account_elem,
+                        } => {
+                            resp_segs.push(self.config.build_hisal_segment(
+                                next_seg_num,
+                                version,
+                                hktan.number,
+                                account_elem,
+                            ));
+                            next_seg_num += 1;
+                        }
+                        PendingTaskOutcome::CamtPage {
+                            account_elem,
+                            camt_descriptor,
+                            booked_xmls,
+                            pending_xml,
+                            ..
+                        } => {
+                            resp_segs.push(TestBankConfig::build_hicaz_segment(
+                                next_seg_num,
+                                hktan.number,
+                                account_elem,
+                                &camt_descriptor,
+                                &booked_xmls,
+                                pending_xml.as_deref(),
+                            ));
+                            next_seg_num += 1;
+                        }
+                        PendingTaskOutcome::Mt940Page {
+                            version,
+                            booked_mt940,
+                            pending_mt942,
+                            ..
+                        } => {
+                            resp_segs.push(TestBankConfig::build_hikaz_segment(
+                                next_seg_num,
+                                version,
+                                hktan.number,
+                                booked_mt940.as_deref(),
+                                pending_mt942.as_deref(),
+                            ));
+                            next_seg_num += 1;
+                        }
+                    }
 
                     resp_segs.push(
                         RawSegment::new(
@@ -1084,11 +1186,551 @@ impl TestBank {
             }
         }
 
+        // Dispatch HKSPA (SEPA accounts discovery)
+        if let Some(hkspa) = business.iter().find(|s| s.code == "HKSPA") {
+            let hktan = business.iter().find(|s| s.code == "HKTAN");
+            if let Some(mode) = &self.config.hkspa_require_tan
+                && let Some(hktan_seg) = hktan
+                && !matches!(mode, LoginScaMode::Exempt)
+            {
+                return start_order_tan_challenge(
+                    &mut state,
+                    &dialog_id,
+                    req_msg_num,
+                    hktan_seg,
+                    mode,
+                    PendingTaskOutcome::SepaAccounts {
+                        version: hkspa.version,
+                    },
+                );
+            }
+
+            let mut resp_segs = vec![
+                RawSegment::new(
+                    "HIRMG",
+                    2,
+                    2,
+                    vec![Element::group(vec![
+                        Element::text("0010"),
+                        Element::Empty,
+                        Element::text("Nachricht entgegengenommen."),
+                    ])],
+                ),
+                RawSegment::new(
+                    "HIRMS",
+                    3,
+                    2,
+                    build_order_ok_hirms(hktan.is_some(), None),
+                )
+                .with_reference(hkspa.number),
+                self.config
+                    .build_hispa_segment(4, hkspa.version, hkspa.number),
+            ];
+            if let Some(hktan_seg) = hktan {
+                resp_segs.push(
+                    RawSegment::new(
+                        "HITAN",
+                        5,
+                        hktan_seg.version,
+                        vec![
+                            Element::text("4"),
+                            Element::Empty,
+                            Element::Empty,
+                            Element::text("nochallenge"),
+                        ],
+                    )
+                    .with_reference(hktan_seg.number),
+                );
+            }
+            return build_response_envelope(&dialog_id, req_msg_num, &resp_segs);
+        }
+
+        // Dispatch HKSAL (account balance)
+        if let Some(hksal) = business.iter().find(|s| s.code == "HKSAL") {
+            let hktan = business.iter().find(|s| s.code == "HKTAN");
+            if self.config.hksal_require_9075_if_no_hktan && hktan.is_none() {
+                return build_9075_response(&dialog_id, req_msg_num, hksal.number);
+            }
+
+            let account_elem = hksal.element(0).cloned().unwrap_or(Element::Empty);
+            if let Some(mode) = &self.config.hksal_require_tan
+                && let Some(hktan_seg) = hktan
+                && !matches!(mode, LoginScaMode::Exempt)
+            {
+                return start_order_tan_challenge(
+                    &mut state,
+                    &dialog_id,
+                    req_msg_num,
+                    hktan_seg,
+                    mode,
+                    PendingTaskOutcome::Balance {
+                        version: hksal.version,
+                        account_elem,
+                    },
+                );
+            }
+
+            let mut resp_segs = vec![
+                RawSegment::new(
+                    "HIRMG",
+                    2,
+                    2,
+                    vec![Element::group(vec![
+                        Element::text("0010"),
+                        Element::Empty,
+                        Element::text("Nachricht entgegengenommen."),
+                    ])],
+                ),
+                RawSegment::new(
+                    "HIRMS",
+                    3,
+                    2,
+                    build_order_ok_hirms(hktan.is_some(), None),
+                )
+                .with_reference(hksal.number),
+                self.config
+                    .build_hisal_segment(4, hksal.version, hksal.number, account_elem),
+            ];
+            if let Some(hktan_seg) = hktan {
+                resp_segs.push(
+                    RawSegment::new(
+                        "HITAN",
+                        5,
+                        hktan_seg.version,
+                        vec![
+                            Element::text("4"),
+                            Element::Empty,
+                            Element::Empty,
+                            Element::text("nochallenge"),
+                        ],
+                    )
+                    .with_reference(hktan_seg.number),
+                );
+            }
+            return build_response_envelope(&dialog_id, req_msg_num, &resp_segs);
+        }
+
+        // Dispatch HKCAZ (CAMT.052 transactions)
+        if let Some(hkcaz) = business.iter().find(|s| s.code == "HKCAZ") {
+            let hktan = business.iter().find(|s| s.code == "HKTAN");
+            let account_elem = hkcaz.element(0).cloned().unwrap_or(Element::Empty);
+            let req_desc = hkcaz
+                .element(1)
+                .and_then(Element::as_text)
+                .unwrap_or("")
+                .to_owned();
+            if !self.config.camt_descriptors.iter().any(|d| d == &req_desc) {
+                return Err(TransportError::new(
+                    TransportErrorKind::Other,
+                    format!("testbank: HKCAZ descriptor '{req_desc}' not advertised in HICAZS"),
+                ));
+            }
+            let req_td = hkcaz
+                .element(6)
+                .and_then(Element::as_text)
+                .filter(|s| !s.is_empty());
+
+            let page = self
+                .config
+                .camt_pages
+                .iter()
+                .find(|p| p.expected_touchdown.as_deref() == req_td);
+
+            let Some(page) = page else {
+                let hirmg = RawSegment::new(
+                    "HIRMG",
+                    2,
+                    2,
+                    vec![Element::group(vec![
+                        Element::text("0010"),
+                        Element::Empty,
+                        Element::text("Nachricht entgegengenommen."),
+                    ])],
+                );
+                let hirms = RawSegment::new(
+                    "HIRMS",
+                    3,
+                    2,
+                    vec![Element::group(vec![
+                        Element::text("3010"),
+                        Element::Empty,
+                        Element::text("Keine Umsätze vorhanden."),
+                    ])],
+                )
+                .with_reference(hkcaz.number);
+                return build_response_envelope(&dialog_id, req_msg_num, &[hirmg, hirms]);
+            };
+
+            if page.require_9075_if_no_hktan && hktan.is_none() {
+                return build_9075_response(&dialog_id, req_msg_num, hkcaz.number);
+            }
+
+            if let Some((code, text)) = &page.fail_with_code {
+                return build_order_error_response(&dialog_id, req_msg_num, hkcaz.number, code, text);
+            }
+
+            if let Some(mode) = &page.require_tan
+                && let Some(hktan_seg) = hktan
+                && !matches!(mode, LoginScaMode::Exempt)
+            {
+                return start_order_tan_challenge(
+                    &mut state,
+                    &dialog_id,
+                    req_msg_num,
+                    hktan_seg,
+                    mode,
+                    PendingTaskOutcome::CamtPage {
+                        account_elem,
+                        camt_descriptor: req_desc,
+                        booked_xmls: page.booked_xmls.clone(),
+                        pending_xml: page.pending_xml.clone(),
+                        next_touchdown: page.next_touchdown.clone(),
+                    },
+                );
+            }
+
+            let mut resp_segs = vec![
+                RawSegment::new(
+                    "HIRMG",
+                    2,
+                    2,
+                    vec![Element::group(vec![
+                        Element::text("0010"),
+                        Element::Empty,
+                        Element::text("Nachricht entgegengenommen."),
+                    ])],
+                ),
+                RawSegment::new(
+                    "HIRMS",
+                    3,
+                    2,
+                    build_order_ok_hirms(hktan.is_some(), page.next_touchdown.as_deref()),
+                )
+                .with_reference(hkcaz.number),
+                TestBankConfig::build_hicaz_segment(
+                    4,
+                    hkcaz.number,
+                    account_elem,
+                    &req_desc,
+                    &page.booked_xmls,
+                    page.pending_xml.as_deref(),
+                ),
+            ];
+            if let Some(hktan_seg) = hktan {
+                resp_segs.push(
+                    RawSegment::new(
+                        "HITAN",
+                        5,
+                        hktan_seg.version,
+                        vec![
+                            Element::text("4"),
+                            Element::Empty,
+                            Element::Empty,
+                            Element::text("nochallenge"),
+                        ],
+                    )
+                    .with_reference(hktan_seg.number),
+                );
+            }
+            return build_response_envelope(&dialog_id, req_msg_num, &resp_segs);
+        }
+
+        // Dispatch HKKAZ (MT940/MT942 transactions)
+        if let Some(hkkaz) = business.iter().find(|s| s.code == "HKKAZ") {
+            let hktan = business.iter().find(|s| s.code == "HKTAN");
+            let req_td = hkkaz
+                .element(5)
+                .and_then(Element::as_text)
+                .filter(|s| !s.is_empty());
+
+            let page = self
+                .config
+                .mt940_pages
+                .iter()
+                .find(|p| p.expected_touchdown.as_deref() == req_td);
+
+            let Some(page) = page else {
+                let hirmg = RawSegment::new(
+                    "HIRMG",
+                    2,
+                    2,
+                    vec![Element::group(vec![
+                        Element::text("0010"),
+                        Element::Empty,
+                        Element::text("Nachricht entgegengenommen."),
+                    ])],
+                );
+                let hirms = RawSegment::new(
+                    "HIRMS",
+                    3,
+                    2,
+                    vec![Element::group(vec![
+                        Element::text("3010"),
+                        Element::Empty,
+                        Element::text("Keine Umsätze vorhanden."),
+                    ])],
+                )
+                .with_reference(hkkaz.number);
+                return build_response_envelope(&dialog_id, req_msg_num, &[hirmg, hirms]);
+            };
+
+            if page.require_9075_if_no_hktan && hktan.is_none() {
+                return build_9075_response(&dialog_id, req_msg_num, hkkaz.number);
+            }
+
+            if let Some((code, text)) = &page.fail_with_code {
+                return build_order_error_response(&dialog_id, req_msg_num, hkkaz.number, code, text);
+            }
+
+            if let Some(mode) = &page.require_tan
+                && let Some(hktan_seg) = hktan
+                && !matches!(mode, LoginScaMode::Exempt)
+            {
+                return start_order_tan_challenge(
+                    &mut state,
+                    &dialog_id,
+                    req_msg_num,
+                    hktan_seg,
+                    mode,
+                    PendingTaskOutcome::Mt940Page {
+                        version: hkkaz.version,
+                        booked_mt940: page.booked_mt940.clone(),
+                        pending_mt942: page.pending_mt942.clone(),
+                        next_touchdown: page.next_touchdown.clone(),
+                    },
+                );
+            }
+
+            let mut resp_segs = vec![
+                RawSegment::new(
+                    "HIRMG",
+                    2,
+                    2,
+                    vec![Element::group(vec![
+                        Element::text("0010"),
+                        Element::Empty,
+                        Element::text("Nachricht entgegengenommen."),
+                    ])],
+                ),
+                RawSegment::new(
+                    "HIRMS",
+                    3,
+                    2,
+                    build_order_ok_hirms(hktan.is_some(), page.next_touchdown.as_deref()),
+                )
+                .with_reference(hkkaz.number),
+                TestBankConfig::build_hikaz_segment(
+                    4,
+                    hkkaz.version,
+                    hkkaz.number,
+                    page.booked_mt940.as_deref(),
+                    page.pending_mt942.as_deref(),
+                ),
+            ];
+            if let Some(hktan_seg) = hktan {
+                resp_segs.push(
+                    RawSegment::new(
+                        "HITAN",
+                        5,
+                        hktan_seg.version,
+                        vec![
+                            Element::text("4"),
+                            Element::Empty,
+                            Element::Empty,
+                            Element::text("nochallenge"),
+                        ],
+                    )
+                    .with_reference(hktan_seg.number),
+                );
+            }
+            return build_response_envelope(&dialog_id, req_msg_num, &resp_segs);
+        }
+
         Err(TransportError::new(
             TransportErrorKind::Other,
             "testbank: unsupported request segments",
         ))
     }
+}
+
+fn build_order_ok_hirms(has_hktan: bool, next_touchdown: Option<&str>) -> Vec<Element> {
+    let mut elems = vec![Element::group(vec![
+        Element::text("0020"),
+        Element::Empty,
+        Element::text("Auftrag ausgeführt."),
+    ])];
+    if has_hktan {
+        elems.push(Element::group(vec![
+            Element::text("3076"),
+            Element::Empty,
+            Element::text("SCA nicht erforderlich."),
+        ]));
+    }
+    if let Some(td) = next_touchdown {
+        elems.push(Element::group(vec![
+            Element::text("3040"),
+            Element::Empty,
+            Element::text("Es liegen weitere Informationen vor."),
+            Element::text(td),
+        ]));
+    }
+    elems
+}
+
+fn build_9075_response(
+    dialog_id: &str,
+    req_msg_num: u32,
+    order_ref_num: u16,
+) -> Result<Vec<u8>, TransportError> {
+    let hirmg = RawSegment::new(
+        "HIRMG",
+        2,
+        2,
+        vec![Element::group(vec![
+            Element::text("9050"),
+            Element::Empty,
+            Element::text("Die Nachricht enthält Fehler."),
+        ])],
+    );
+    let hirms = RawSegment::new(
+        "HIRMS",
+        3,
+        2,
+        vec![Element::group(vec![
+            Element::text("9075"),
+            Element::Empty,
+            Element::text("Starke Kundenauthentifizierung erforderlich."),
+        ])],
+    )
+    .with_reference(order_ref_num);
+    build_response_envelope(dialog_id, req_msg_num, &[hirmg, hirms])
+}
+
+fn build_order_error_response(
+    dialog_id: &str,
+    req_msg_num: u32,
+    order_ref_num: u16,
+    code: &str,
+    text: &str,
+) -> Result<Vec<u8>, TransportError> {
+    let hirmg = RawSegment::new(
+        "HIRMG",
+        2,
+        2,
+        vec![Element::group(vec![
+            Element::text("9050"),
+            Element::Empty,
+            Element::text("Die Nachricht enthält Fehler."),
+        ])],
+    );
+    let hirms = RawSegment::new(
+        "HIRMS",
+        3,
+        2,
+        vec![Element::group(vec![
+            Element::text(code),
+            Element::Empty,
+            Element::text(text),
+        ])],
+    )
+    .with_reference(order_ref_num);
+    build_response_envelope(dialog_id, req_msg_num, &[hirmg, hirms])
+}
+
+fn start_order_tan_challenge(
+    state: &mut ServerState,
+    dialog_id: &str,
+    req_msg_num: u32,
+    hktan_seg: &RawSegment,
+    mode: &LoginScaMode,
+    outcome: PendingTaskOutcome,
+) -> Result<Vec<u8>, TransportError> {
+    let dlg = state.dialogs.get_mut(dialog_id).ok_or_else(|| {
+        TransportError::new(TransportErrorKind::Other, "testbank: dialog disappeared")
+    })?;
+    dlg.task_seq += 1;
+    let task_ref = format!("ORD-{dialog_id}-{}", dlg.task_seq);
+
+    let (code, status_text, hitan_elems, kind) = match mode {
+        LoginScaMode::ManualTan {
+            expected_tan,
+            challenge_text,
+            hhduc,
+            max_wrong_attempts,
+        } => (
+            "0030",
+            "Auftrag empfangen - bitte TAN eingeben.",
+            vec![
+                Element::text("4"),
+                Element::Empty,
+                Element::text(task_ref.as_str()),
+                Element::text(challenge_text.as_str()),
+                hhduc
+                    .as_ref()
+                    .map_or(Element::Empty, |b| Element::binary(b.clone())),
+            ],
+            PendingTaskKind::ManualTan {
+                expected_tan: expected_tan.clone(),
+                wrong_attempts: 0,
+                max_wrong_attempts: *max_wrong_attempts,
+            },
+        ),
+        LoginScaMode::DecoupledPushTan {
+            pending_polls,
+            challenge_text,
+        } => (
+            "3955",
+            "Bitte geben Sie den Auftrag in Ihrer Banking-App frei.",
+            vec![
+                Element::text("4"),
+                Element::Empty,
+                Element::text(task_ref.as_str()),
+                Element::text(challenge_text.as_str()),
+            ],
+            PendingTaskKind::Decoupled {
+                polls_seen: 0,
+                pending_polls: *pending_polls,
+            },
+        ),
+        LoginScaMode::Exempt => {
+            return Err(TransportError::new(
+                TransportErrorKind::Other,
+                "testbank: unexpected Exempt in start_order_tan_challenge",
+            ));
+        }
+    };
+
+    dlg.pending_task = Some(PendingTask {
+        task_reference: task_ref,
+        hktan_version: hktan_seg.version,
+        outcome,
+        kind,
+    });
+
+    let hirmg = RawSegment::new(
+        "HIRMG",
+        2,
+        2,
+        vec![Element::group(vec![
+            Element::text("0010"),
+            Element::Empty,
+            Element::text("Nachricht entgegengenommen."),
+        ])],
+    );
+    let hirms = RawSegment::new(
+        "HIRMS",
+        3,
+        2,
+        vec![Element::group(vec![
+            Element::text(code),
+            Element::Empty,
+            Element::text(status_text),
+        ])],
+    )
+    .with_reference(hktan_seg.number);
+    let hitan = RawSegment::new("HITAN", 4, hktan_seg.version, hitan_elems)
+        .with_reference(hktan_seg.number);
+    build_response_envelope(dialog_id, req_msg_num, &[hirmg, hirms, hitan])
 }
 
 impl Transport for TestBank {
