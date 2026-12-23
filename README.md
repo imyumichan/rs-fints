@@ -1,0 +1,260 @@
+# rs-fints
+
+[![CI](https://github.com/imyumichan/rs-fints/actions/workflows/ci.yml/badge.svg)](https://github.com/imyumichan/rs-fints/actions/workflows/ci.yml)
+[![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-blue.svg)](Cargo.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+Pure-Rust **FinTS 3.0 PIN/TAN** client library for German banks.
+
+`rs-fints` provides a sans-I/O FinTS 3.0 protocol core, a pluggable async `Transport` trait, exact `Decimal` financial parsing, zeroized secret handling, and caller-driven Strong Customer Authentication (SCA) that suspends and resumes cleanly across HTTP requests or process boundaries.
+
+---
+
+## Features
+
+- Synchronisation (`HKSYN:3` / `HISYN:4`) and BPD/UPD caching (`SessionState`)
+- Two-step TAN method negotiation (`HITANS:5–7`, `HKTAN:6–7`) and TAN media discovery (`HKTAB:4–5`)
+- Dialog initialization (`HKIDN:2`, `HKVVB:3`) with login SCA, `3076` exemptions, and `9075` auto-learning
+- SEPA account discovery and enrichment (`HKSPA:1–3` / `HISPA:1–3`)
+- Account balances (`HKSAL:5–7` / `HISAL:5–7`)
+- Booked and pending transactions via ISO 20022 `CAMT.052.001.02`–`.08` (`HKCAZ:1`) or SWIFT `MT940`/`MT942` (`HKKAZ:5–7`) with `3040` pagination, cycle detection, and partial-failure preservation
+- Cross-process dialog suspension and resumption (`Dialog::freeze` / `Dialog::thaw`)
+- Structural PII-masked trace recording and deterministic offline replay (`trace` feature)
+
+---
+
+## Prerequisites: DK FinTS Product ID
+
+German FinTS 3.0 servers require every client application to send a **Deutsche Kreditwirtschaft (DK)** registered Product ID (`ProductId`, 1–25 chars) and version (`ProductVersion`, 1–5 chars) in `HKVVB:3`. Register your application with the DK FinTS registration service before connecting to production bank endpoints.
+
+---
+
+## Installation
+
+Minimum Supported Rust Version (MSRV): **Rust 1.88** (Edition 2024).
+
+```toml
+[dependencies]
+# Default: includes pure-Rust HTTPS transport (reqwest + rustls)
+rs-fints = "0.1"
+```
+
+For a pure sans-I/O build (supplying your own `Transport`, e.g. for mobile FFI or custom runtimes):
+
+```toml
+[dependencies]
+rs-fints = { version = "0.1", default-features = false }
+```
+
+### Cargo Features
+
+| Feature | Default | Description |
+|---|---|---|
+| `http` | **Yes** | Built-in `HttpTransport` (`reqwest` + `rustls`, Base64 framing, redirect blocking, strict `https://`). |
+| `trace` | No | Enables `rs_fints::trace`: structural PII masker (`mask_fints_message`, `TraceMasker`), `RecordingTransport`, and `ReplayTransport`. |
+| `tooling` | No | Exposes low-level `protocol`, `segments`, and `wire` modules for diagnostics, custom codecs, and test harnesses. |
+
+---
+
+## Quick Start
+
+`rs-fints` never sleeps internally, reads stdin, or invokes hidden callbacks. Every job that can require Strong Customer Authentication returns `Step<T>` (`Step::Done` or `Step::NeedTan`).
+
+```rust
+use std::time::Duration;
+use rs_fints::{
+    BankClient, BankConfig, Blz, Credentials, DateRange, FetchOptions, Pin,
+    ProductId, ProductVersion, SessionState, Step, Tan, UserId, fetch_tan_media,
+    open, synchronise,
+};
+
+async fn fetch_account_data() -> rs_fints::Result<SessionState> {
+    let blz = Blz::new("12030000")?;
+    let bank = BankConfig::new(blz.clone(), "https://fints.example/fints")?;
+
+    // With the default `http` feature, `build()` uses a hardened rustls HttpTransport.
+    let client = BankClient::builder(
+        ProductId::new("MYAPP0001")?,
+        ProductVersion::new("1.0")?,
+        bank,
+    )
+    .build()?;
+
+    let creds = Credentials::new(UserId::new("alice")?, Pin::new("12345")?);
+
+    // 1. Load persisted SessionState or create a fresh one, then synchronise if needed.
+    let mut state = SessionState::new(blz, creds.user_id.clone());
+    if !state.can_skip_sync() {
+        state = synchronise(&client, &creds, &state).await?.value;
+    }
+
+    // 2. Pick a two-step TAN method (from 3920) and discover a TAN medium if required.
+    if state.tan_method.is_none() {
+        if let Some(sf) = state.allowed_security_functions.first().cloned() {
+            let needs_medium = state
+                .bpd()?
+                .and_then(|b| b.tan_method(&sf).map(|m| m.needs_tan_medium()))
+                .unwrap_or(false);
+
+            if needs_medium {
+                let (media, updated) = fetch_tan_media(&client, &creds, &state, &sf).await?.value;
+                state = updated;
+                state.tan_medium = media.first().map(|m| m.name.clone());
+            }
+            state.tan_method = Some(sf);
+        }
+    }
+
+    // 3. Open a normal dialog and drive any login SCA challenge.
+    let (mut dialog, mut open_step) = open(&client, &creds, &state).await?;
+    let opened = loop {
+        match open_step {
+            Step::Done(done) => break done.value,
+            Step::NeedTan { challenge, resume } => {
+                if challenge.decoupled {
+                    // Wait until `challenge.not_before` (if set) before polling.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    open_step = dialog.poll(resume).await?;
+                } else {
+                    // Prompt the user with `challenge.challenge_text` / `challenge.media`.
+                    let tan = Tan::new("123456")?;
+                    open_step = dialog.submit_tan(resume, &tan).await?;
+                }
+            }
+            _ => return dialog.end().await,
+        }
+    };
+
+    // 4. Query balances and transactions on the first discovered account.
+    if let Some(account) = opened.accounts.first().cloned() {
+        if let Step::Done(balance) = dialog.balance(&account).await? {
+            println!("Booked: {} {}", balance.value.booked.money.amount, balance.value.booked.money.currency);
+        }
+
+        if let Step::Done(stmt) = dialog
+            .transactions(&account, DateRange::unbounded(), FetchOptions::default())
+            .await?
+        {
+            println!(
+                "Fetched {} transactions ({:?})",
+                stmt.value.transactions.len(),
+                stmt.value.completeness
+            );
+        }
+    }
+
+    // 5. Always close cleanly with HKEND:1 and persist the returned SessionState.
+    dialog.end().await
+}
+```
+
+### Stateless / Cross-Process Resume (`freeze` / `thaw`)
+
+For web APIs, serverless functions, or mobile apps where the process cannot stay open while waiting for a user TAN or pushTAN approval:
+
+```rust
+use rs_fints::{BankClient, Credentials, Dialog, PausedDialog, PendingResume, Tan};
+
+// Request 1: freeze the open dialog when Step::NeedTan is returned.
+fn pause_for_user(dialog: Dialog) -> rs_fints::Result<String> {
+    let paused = dialog.freeze()?;
+    // SECURITY: encrypt & authenticate this JSON (AEAD bound to user/tenant ID) before storing.
+    paused.to_json()
+}
+
+// Request 2: thaw on another worker and submit the user's TAN (or poll decoupled status).
+async fn resume_after_user_input(
+    paused_json: &str,
+    client: &BankClient,
+    creds: &Credentials,
+    tan: &Tan,
+) -> rs_fints::Result<()> {
+    let paused = PausedDialog::from_json(paused_json)?;
+    let (mut dialog, pending) = Dialog::thaw(paused, client, creds)?;
+
+    if let Some(PendingResume::Transactions(resume)) = pending {
+        let _step = dialog.submit_tan(resume, tan).await?;
+    }
+    let _updated_session = dialog.end().await?;
+    Ok(())
+}
+```
+
+`Dialog::freeze` consumes `Dialog` by value (preventing FinTS message-number reuse) and drops `Credentials` (zeroizing `Pin`). `Dialog::thaw` strictly verifies format tags plus `blz`, `url`, and `user_id`.
+
+---
+
+## Supported Segments & Statement Formats
+
+| Area | FinTS Segments | Details |
+|---|---|---|
+| Dialog & Sync | `HKIDN:2`, `HKVVB:3`, `HKSYN:3`/`HISYN:4`, `HKEND:1` | Automatic BPD/UPD version tracking; UPD v0 is never persisted to disk |
+| SCA / TAN | `HKTAN:6–7`/`HITAN:6–7`, `HKTAB:4–5`/`HITAB:4–5`, `HITANS:5–7` | Manual TAN, matrix/photoTAN & chipTAN flicker (`HHD_UC`), decoupled pushTAN polling, `9941` retries, `9075` single retry + learning, `3076` exemptions |
+| Accounts | `HIUPD:6`, `HKSPA:1–3`/`HISPA:1–3` | Canonical `AccountKey` preserving subaccounts (`Unterkontomerkmal`) |
+| Balances | `HKSAL:5–7`/`HISAL:5–7` | Exact `Decimal` booked, pending, credit line, and available amounts |
+| Statements (CAMT) | `HKCAZ:1`/`HICAZ:1` | Streaming ISO 20022 `camt.052.001.02`–`.08`, batch `<TxDtls>` preservation, collision-checked `booking_id` |
+| Statements (MT940) | `HKKAZ:5–7`/`HIKAZ:5–7` | Windows-1252 `MT940`/`MT942`, cross-page chunk concatenation, DK `:86:` SEPA subtags (`EREF+`, `MREF+`, `CRED+`, `SVWZ+`, etc.) |
+
+---
+
+## Bank Profiles, Directory Lookup & Quirks
+
+- **Declarative profiles (`rs_fints::banks`):** Built-in profiles for DKB, comdirect, Consorsbank, ING-DiBa, HypoVereinsbank, Sparkassen (Finanz Informatik), Volks- und Raiffeisenbanken (Atruvia), and a conservative default. Resolved automatically via `profile_for_blz(&blz)` and overridable per `BankConfig` or `BankClientBuilder`.
+- **Bank directory (`CsvBankDirectory`):** Load either a simple 4-column `blz;bic;name;url` CSV or a DK `fints_institute.csv` export.
+- **3-stage `QuirkPipeline`:** Hook outgoing requests, raw responses, and unwrapped `HNVSD` payloads without modifying the strict wire tokenizer.
+
+---
+
+## Security & Reliability Guarantees
+
+- `#![forbid(unsafe_code)]` across the workspace
+- `#![deny(clippy::unwrap_used, clippy::expect_used)]` in all library code
+- **Zeroized secrets:** `Pin` and `Tan` wipe memory on drop, redact `Debug`/`Display`, and do not implement `serde::Serialize`
+- **Pure-Rust TLS only:** `reqwest` with `rustls-tls`; `openssl`, `openssl-sys`, and `native-tls` are denied via `deny.toml` and CI
+- **Redirect blocking:** `HttpTransport` rejects all `3xx` redirects (`TransportErrorKind::RedirectBlocked`) so PIN-bearing POST bodies are never re-sent
+- **Strict HTTPS:** non-`https://` URLs are rejected before any bytes are transmitted
+- **Exact decimal arithmetic:** all monetary values use `rust_decimal::Decimal` with zero floating-point conversion and no silently invented currencies or dates
+
+---
+
+## Documentation
+
+- **API Reference (local rustdoc preview):**
+  ```bash
+  cargo doc --no-deps --all-features --open
+  ```
+- **Developer Guides:**
+  - [Getting Started](docs/getting-started.md) — end-to-end integration walkthrough
+  - [SCA & Session Lifecycle](docs/sca-and-session-lifecycle.md) — TAN state machine, decoupled polling, `9075`/`9941` handling, and `freeze`/`thaw`
+  - [Architecture](docs/architecture.md) — 6-layer crate topology, sans-I/O boundary, wire/envelope framing, and statement parsers
+  - [Troubleshooting & Return Codes](docs/troubleshooting.md) — FinTS return-code reference, masked trace recording, and bank quirks
+- **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md)
+
+---
+
+## Development & Testing
+
+The repository includes an in-process synthetic FinTS 3.0 bank server (`crates/testbank`) for deterministic integration tests with zero external network dependencies.
+
+```bash
+# Formatting & clippy
+cargo fmt --all -- --check
+cargo clippy --no-default-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+# Rustdoc (warnings denied)
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
+# Full feature-matrix tests (unit, integration, proptest, and doctests)
+cargo test --no-default-features
+cargo test
+cargo test --no-default-features --features trace
+cargo test --workspace --all-features
+```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).

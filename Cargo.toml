@@ -9,6 +9,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "Pure-Rust FinTS 3.0 PIN/TAN client library for German banks"
+readme = "README.md"
 repository = "https://github.com/imyumichan/rs-fints"
 documentation = "https://docs.rs/rs-fints"
 keywords = ["fints", "hbci", "banking", "sepa", "camt"]
