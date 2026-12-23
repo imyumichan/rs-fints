@@ -1,0 +1,74 @@
+# Architecture of `rs-fints`
+
+`rs-fints` is organized into six strictly layered modules around a **sans-I/O protocol core**. No layer above `transport` performs sockets, TLS, timers, or filesystem I/O directly.
+
+## Layer Topology
+
+```mermaid
+flowchart TB
+    L3J["Layer 3b: High-Level Jobs & Dialog (src/jobs/)"]
+    L3P["Layer 3a: Protocol Core, BPD/UPD, Session & TAN Engine (src/protocol/)"]
+    L4["Layer 4: Exact-Decimal Statement Parsers (src/formats/)"]
+    L2["Layer 2: Typed FinTS Segment Codecs (src/segments/)"]
+    L5["Layer 5: Bank Profiles, QuirkPipeline, Return Codes & Errors (src/banks/, src/return_code.rs, src/error.rs)"]
+    L1["Layer 1: FinTS 3.0 Wire Codec & PIN/TAN Envelope (src/wire/)"]
+    L6["Layer 6: Transport, Secrets & Masked Trace Recorder (src/transport.rs, src/secret.rs, src/trace.rs)"]
+
+    L3J --> L3P
+    L3J --> L4
+    L3J --> L2
+    L3P --> L2
+    L3P --> L5
+    L3P --> L1
+    L3P --> L6
+    L2 --> L1
+    L1 --> L6
+```
+
+## Layer-by-Layer Responsibilities
+
+### Layer 1: Wire Codec & PIN/TAN Envelope (`src/wire/`)
+
+Exposed publicly only under the `tooling` feature (with `WireError` re-exported at crate root).
+
+- **Tokenizer & Serializer (`src/wire/mod.rs`):** Implements the FinTS 3.0 grammar (`'` segment terminator, `+` data element delimiter, `:` DEG component delimiter, `?` escape marker, `@<len>@<bytes>` binary payloads). Rejects invalid escapes, out-of-bounds binary lengths, and non-ISO-8859-1 outgoing characters. Automatically trims trailing empty DEs/DEGs per Formals H.1.5.
+- **Character Encoding (`src/wire/encoding.rs`):** Strict ISO-8859-1 encoding for outgoing wire segments; lossless ISO-8859-1 decoding; UTF-8-with-Windows-1252-fallback decoding (`decode_bank_text`) for bank free-text notices and MT940 payloads.
+- **PIN/TAN Envelope (`src/wire/envelope.rs`):** Frames outgoing business segments into `HNHBK:1:3` → `HNVSK:998:3` → `HNVSD:999:1` (`HNSHK:2:4`, business segments `3..=K`, `HNSHA:<K+1>:2`) → `HNHBS:<K+2>:1`, backpatching the exact 12-digit zero-padded `HNHBK` byte length. Wraps inner plaintext and outer wire buffers in `zeroize::Zeroizing<Vec<u8>>` so PIN/TAN bytes are wiped on drop.
+
+### Layer 2: Typed Segment Codecs (`src/segments/`)
+
+Exposed publicly under `tooling`; selected output types (`AccountBalance`, `BalanceEntry`, `TanMedia`, `TanProcess`, `SepaAccount`) are re-exported at crate root.
+
+- Implements encoders/decoders for dialog (`HKIDN`, `HKVVB`, `HKSYN`, `HISYN`, `HKEND`), parameter (`HIBPA`, `HIKOM`, `HIPINS`, `HITANS:5–7`, `HIUPA`, `HIUPD`, `HISPAS`, `HISALS`, `HICAZS`, `HIKAZS`, `HITABS`), TAN (`HKTAN:6–7`, `HITAN:6–7`, `HKTAB:4–5`, `HITAB:4–5`, `HHD_UC`), balance (`HKSAL:5–7`, `HISAL:5–7`), and SEPA/statement (`HKSPA`/`HISPA`, `HKCAZ:1`/`HICAZ:1`, `HKKAZ:5–7`/`HIKAZ:5–7`) segments.
+- Uses a **"parse what you can, keep the rest"** pattern (`ParsedSegment<T>`) for non-critical BPD extensions so unknown bank segments never break dialog initialization, while failing closed on malformed financial fields (balances, dates, currencies, return codes).
+
+### Layer 3: Sans-I/O Protocol Core & Caller-Facing Jobs (`src/protocol/`, `src/jobs/`)
+
+- **`BankClient` & `BankClientBuilder` (`src/protocol/mod.rs`):** Immutable configuration holding validated `ProductId`, `ProductVersion`, `BankConfig`, resolved `BankProfile`, `QuirkPipeline`, `Arc<dyn Transport>`, and injectable `Arc<dyn Clock>`.
+- **`DialogCore` (`src/protocol/mod.rs`):** Tracks `dialog_id`, monotonic `next_message_number`, `security_function`, `system_id`, and `ended` state. Runs every round-trip through the 3-stage quirk pipeline:
+  1. Stage 3 (`fix_outgoing_request`) before `Transport::exchange`
+  2. Stage 1 (`fix_raw_response`) before outer `HNHBK`/`HNVSD` unwrapping
+  3. Stage 2 (`fix_unwrapped_response`) before inner segment tokenization
+- **BPD/UPD Negotiation (`src/protocol/params.rs`):** Strict `max(offered ∩ implemented)` version negotiation returning `FinTSError::VersionMismatch` instead of guessing; per-method `HITANS` version lookup; numeric `camt.052.001.<NN>` descriptor selection preserving the bank's verbatim URN.
+- **Persistence (`src/protocol/session.rs`):** Versioned JSON (`rs-fints-session/1`, `rs-fints-paused/1`) with `#[serde(deny_unknown_fields)]` and strict UPD v0 exclusion per FinTS 3.0 Formals C.3.2.3.
+- **Caller-Facing API (`src/jobs/`):** `synchronise`, `fetch_tan_media`, `open`, `Dialog`, `Step<T>`, linear `Resume<T>`, `PendingResume`, `balance`, `fetch_sepa_accounts`, and `transactions`.
+
+### Layer 4: Exact-Decimal Financial Statement Parsers (`src/formats/`)
+
+- **CAMT.052 (`src/formats/camt052.rs`):** Namespace-agnostic streaming `quick-xml` parser supporting `camt.052.001.02` through `.08`. Rejects non-CAMT.052 roots (such as `camt.053`), preserves exact `Decimal` scale, preserves all `<TxDtls>` children in `Transaction::batch_details`, and clears any duplicate `booking_id` values via `clear_colliding_booking_ids`.
+- **MT940 / MT942 (`src/formats/mt940.rs` & `src/formats/tag86.rs`):** Windows-1252 decoded parser handling multi-block statements, `3040` cross-page chunk concatenation (so entries split mid-tag across pages parse intact), and DK structured `:86:` SEPA subtags (`EREF+`, `KREF+`, `MREF+`, `CRED+`, `DEBT+`, `COAM+`, `OAMT+`, `SVWZ+`, `ABWA+`, `ABWE+`, `PURP+`).
+
+### Layer 5: Return Codes, Error Taxonomy & Bank Quirks (`src/return_code.rs`, `src/error.rs`, `src/banks/`)
+
+- **`ResponseCodes` (`src/return_code.rs`):** Parses `HIRMG`/`HIRMS`, correlates `HIRMS` references to outgoing segment codes, classifies `0xxx`–`2xxx` as `Success`, `3xxx` as `Warning`, and `9xxx` as `Error`, and selects `primary_error()` by priority (credential errors → `9391` → specific segment `9xxx` → specific message `9xxx` → `9340` → generic `9010`/`9050`/`9800`).
+- **Declarative `BankProfile` (`src/banks/mod.rs`):** Encodes `InitMode`, `TanOverride`, `UserIdRule`, and `BookingIdSource` cleanly without hardcoding BLZ checks in protocol handlers.
+
+### Layer 6: Transport, Secrets & Masked Tracing (`src/transport.rs`, `src/secret.rs`, `src/trace.rs`)
+
+- **Object-safe `Transport`:** Accepts raw outgoing FinTS wire bytes and returns raw incoming wire bytes. `HttpTransport` (feature `http`) handles `rustls` HTTPS, Base64 encoding (into a `Zeroizing<String>`) and whitespace-tolerant Base64 decoding, strict `https://` enforcement, and `3xx` redirect blocking.
+- **Secrets (`src/secret.rs`):** `Pin` and `Tan` wrap `Zeroizing<String>`, redact `Debug`/`Display`, and omit `serde::Serialize`.
+- **Masked Trace Recorder (`src/trace.rs`, feature `trace`):** `RecordingTransport` structurally masks outer envelopes, inner PIN/TAN & business segments, CAMT.052 XML text nodes, and MT940 tags via a stateful `TraceMasker`, re-serializes `HNVSD`, and backpatches `HNHBK` lengths so the output replays deterministically through `ReplayTransport` with zero PII leakage.
+
+## Test Harness (`crates/testbank`)
+
+`crates/testbank` is an unpublished workspace crate implementing `Transport` in memory. It simulates a configurable FinTS 3.0 bank (BPD/UPD, `HITANS:5–7`, `3076` exemptions, `0030` manual TAN + `HHD_UC` media, `3955`/`3956` decoupled polling, `9075` SCA upgrades, `9941` retries, `9800` dialog aborts, and multi-page `3040` CAMT/MT940 pagination), enabling fast, deterministic integration tests across Linux, macOS, and Windows.

@@ -1,0 +1,75 @@
+# Troubleshooting & FinTS Return Codes
+
+This guide covers common FinTS 3.0 return codes, error recovery patterns, capturing PII-safe diagnostic traces, and adding custom bank profiles or wire quirks.
+
+## Common FinTS Return Codes
+
+| Code | Severity | Meaning & How `rs-fints` Handles It | Recommended Caller Action |
+|---|---|---|---|
+| `0010` / `0020` | Success | Message received / order executed. | Normal completion. |
+| `0030` | Success | Interactive TAN challenge issued (`HITAN` attached). | Prompt user using `TanChallenge` and call `Dialog::submit_tan`. |
+| `1xxx` / `2xxx` | Success | Informational update (e.g., `1040` BPD/UPD info). | Treated as success. |
+| `3010` | Warning | No entries / no TAN media available. | Handled gracefully (`fetch_tan_media` returns empty list). |
+| `3040` | Warning | More statement data available (`Aufsetzpunkt`). | Handled automatically by `Dialog::transactions` pagination up to `FetchOptions::max_pages`. |
+| `3072` | Warning | Bank changed the user's `user_id`. | `rs-fints` updates `SessionState::user_id` and records `previous_user_id`; persist the updated state. |
+| `3076` | Warning | SCA exemption granted by the bank. | `rs-fints` completes immediately with `Step::Done`. |
+| `3920` | Warning | List of allowed two-step security functions for this user. | Stored in `SessionState::allowed_security_functions`. |
+| `3955` | Warning | Decoupled pushTAN approval initiated. | `Step::NeedTan` with `challenge.decoupled == true`; call `Dialog::poll` after `not_before`. |
+| `3956` / `3957` | Warning | Decoupled approval still pending. | `Dialog::poll` returns `Step::NeedTan` again with updated `not_before` and `polls_remaining`. |
+| `9075` | Error | Order requires Strong Customer Authentication. | `rs-fints` learns the order in `SessionState::tan_required_learned` and retries once automatically (unless `9800` ended the dialog). |
+| `9391` | Error | Bank rejected cached `system_id` (`ErrorCategory::InvalidSystemId`). | Reset `state.system_id = SystemId::unassigned()` and re-run `synchronise`. |
+| `9800` | Error | Bank terminated the FinTS dialog. | `dialog.is_ended()` becomes `true`; persist `dialog.session_state()` and open a new dialog. |
+| `9910` / `9942` | Error | Invalid PIN or user credentials (`ErrorCategory::WrongPin`). | Prompt user; **do not** loop retries automatically (3 wrong PINs typically lock German bank accounts). |
+| `9930` / `9931` | Error | Account or PIN/TAN access locked (`ErrorCategory::AccountLocked`). | Stop retrying; direct user to their bank's unlock procedure. |
+| `9941` | Error | Submitted TAN was invalid. | If retryable (no `9800`/`9210`/`9931`/`9943`/`9951`), `submit_tan` returns `Step::NeedTan` with `challenge.rejected`. |
+| `9943` / `9951` | Error | TAN already used / challenge expired. | Restart the order to obtain a fresh challenge. |
+
+## Diagnosing Common Integration Issues
+
+### `FinTSError::NoBpd`
+You attempted to run `fetch_tan_media`, `open` with two-step `HKTAN`, `balance`, `fetch_sepa_accounts`, or `transactions` using a `SessionState` that has no cached BPD. Run `synchronise(&client, &creds, &state)` first and pass the returned `SessionState`.
+
+### `FinTSError::VersionMismatch`
+The bank's BPD did not advertise any segment version that intersects with the versions implemented by `rs-fints` (for example, a TAN method only offered in `HITANS:5` without `HITANS:6`/`7`). Inspect `offered` vs `implemented` on the error variant and verify the user's selected `SessionState::tan_method`.
+
+### `FinTSError::Addressing`
+The negotiated segment version requires account fields absent from `Account` (e.g., `HKSAL:7` / `HKCAZ:1` require an `iban`, while `HKSAL:5–6` / `HKKAZ:5–6` require national `blz` and `account_number`). Call `dialog.fetch_sepa_accounts()` (`HKSPA`) right after `open` to enrich `HIUPD` accounts with IBAN/BIC details.
+
+### `TransportErrorKind::RedirectBlocked` or `InsecureUrl`
+`HttpTransport` unconditionally blocks HTTP `3xx` redirects and non-`https://` URLs to prevent credential leakage. Check whether your bank moved its FinTS PIN/TAN endpoint URL in the latest DK `fints_institute.csv` directory and update `BankConfig::url` directly.
+
+### `FinTSError::ThawMismatch`
+`Dialog::thaw` detected that the `PausedDialog`'s `blz`, `url`, or `user_id` does not match the `BankClient` or `Credentials` supplied to `thaw`. Verify that your session store keys paused dialogs by user and bank identity and that `Credentials::user_id` was updated if the bank previously sent `3072`.
+
+## Recording a Masked Trace for Bug Reports
+
+Enable the `trace` feature to capture a structurally masked, replayable trace with **zero PII** (all PINs, TANs, user/system/dialog IDs, IBANs, account numbers, balances, counterparty names, and remittance texts are pseudonymized or redacted before storage):
+
+```rust
+use std::sync::Arc;
+use rs_fints::trace::RecordingTransport;
+use rs_fints::{BankClient, BankConfig, Blz, HttpTransport, ProductId, ProductVersion};
+
+fn client_with_recording(blz: Blz, url: &str) -> rs_fints::Result<(BankClient, Arc<RecordingTransport>)> {
+    let inner = Arc::new(HttpTransport::new()?);
+    let recorder = Arc::new(RecordingTransport::new(inner));
+
+    let bank = BankConfig::new(blz, url)?;
+    let client = BankClient::builder(
+        ProductId::new("MYAPP0001")?,
+        ProductVersion::new("1.0")?,
+        bank,
+    )
+    .with_transport(recorder.clone())
+    .build()?;
+
+    Ok((client, recorder))
+}
+```
+
+After reproducing the issue, call `recorder.to_json()?` to export a `"rs-fints-trace/1"` JSON file. Inspect it to double-check no unexpected bank-specific extension text leaked, then attach it to an issue or replay it offline via `ReplayTransport::from_json(&json)?`.
+
+## Handling a Bank-Specific Quirk
+
+1. **Protocol behavior differences** (direct PIN-only login, forced `HKTAN` attachment, user ID suffix rules, stable CAMT booking IDs): construct a custom `BankProfile` and pass it to `BankConfig::with_profile(...)` or `BankClientBuilder::with_profile(...)`.
+2. **Wire framing anomalies** (stray control bytes, BOM prefixes, malformed bank-specific syntax): implement the `Quirk` trait (`fix_outgoing_request`, `fix_raw_response`, `fix_unwrapped_response`), append it to `QuirkPipeline::default_tolerant().with_quirk(...)`, and pass it to `BankClientBuilder::with_quirks(...)`.
