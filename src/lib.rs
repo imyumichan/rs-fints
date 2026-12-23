@@ -15,6 +15,8 @@ pub mod formats;
 pub mod jobs;
 pub mod return_code;
 pub mod secret;
+#[cfg(feature = "trace")]
+pub mod trace;
 pub mod transport;
 pub mod types;
 
@@ -66,6 +68,11 @@ pub use segments::transactions::SepaAccount;
 #[cfg(feature = "http")]
 pub use transport::HttpTransport;
 pub use transport::{BoxFuture, Transport};
+#[cfg(feature = "trace")]
+pub use trace::{
+    MaskedExchange, MaskedTrace, RecordingTransport, ReplayTransport, TRACE_FORMAT, TraceMasker,
+    mask_fints_message,
+};
 pub use types::{
     Account, AccountCapabilities, AccountKey, Bic, Blz, Clock, Credentials, Currency, DateRange,
     Iban, Money, ProductId, ProductVersion, SecurityFunction, SystemClock, SystemId, UserId,
