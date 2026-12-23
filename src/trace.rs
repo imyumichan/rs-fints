@@ -1,10 +1,37 @@
 //! Structural FinTS 3.0 trace masker, [`RecordingTransport`], and [`ReplayTransport`].
 //!
 //! Enabled via the `trace` Cargo feature. Every recorded exchange is structurally masked
-//! before storage so no PIN, TAN, user ID, system ID, IBAN, account number, balance,
+//! **before** storage so no PIN, TAN, user ID, system ID, IBAN, account number, balance,
 //! counterparty name, or remittance text ever survives in serialized JSON or Base64 wire
 //! payloads — while keeping all FinTS envelopes, `HNHBK` lengths, CAMT.052 XML, and MT940
 //! payloads syntactically valid for deterministic offline replay.
+//!
+//! # Recording and Replaying Traces
+//!
+//! 1. Wrap a live or test [`Transport`] with [`RecordingTransport::new`].
+//! 2. Pass the wrapper to [`crate::BankClientBuilder::with_transport`] and run your dialog.
+//! 3. Export the masked JSON via [`RecordingTransport::to_json`].
+//! 4. Replay offline in tests or bug reports with [`ReplayTransport::from_json`].
+//!
+//! # Examples
+//!
+//! ```
+//! use rs_fints::trace::{MaskedTrace, ReplayTransport, TRACE_FORMAT, TraceMasker};
+//!
+//! let mut masker = TraceMasker::new();
+//! // Pseudonyms are deterministic within one TraceMasker instance:
+//! assert_eq!(masker.mask_user_id("alice"), "USER_001");
+//! assert_eq!(masker.mask_user_id("alice"), "USER_001");
+//! assert_eq!(masker.mask_system_id("0"), "0");
+//! assert_eq!(masker.mask_iban("DE89 3704 0044 0532 0130 00"), "DE00000000000000000001");
+//!
+//! let trace = MaskedTrace::new();
+//! assert_eq!(trace.format, TRACE_FORMAT);
+//! let json = trace.to_json()?;
+//! let replay = ReplayTransport::from_json(&json)?;
+//! assert_eq!(replay.remaining(), 0);
+//! # Ok::<(), rs_fints::FinTSError>(())
+//! ```
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

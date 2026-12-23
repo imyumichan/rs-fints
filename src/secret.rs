@@ -1,4 +1,27 @@
 //! Zeroized, redacted secret wrappers for banking PINs and TANs.
+//!
+//! [`Pin`] and [`Tan`] enforce three security properties at the type level:
+//! 1. **Memory wiping:** inner bytes are stored in `zeroize::Zeroizing<String>` and
+//!    overwritten when dropped.
+//! 2. **Redacted formatting:** both [`fmt::Debug`] and [`fmt::Display`] emit masked
+//!    placeholders (`Pin(****)` / `****`) so secrets never leak into logs or error reports.
+//! 3. **Non-serializable:** neither type implements `serde::Serialize`, preventing
+//!    accidental inclusion in [`crate::SessionState`] or [`crate::PausedDialog`] JSON.
+//!
+//! # Examples
+//!
+//! ```
+//! use rs_fints::{Pin, Tan};
+//!
+//! let pin = Pin::new("12345")?;
+//! let tan = Tan::new("654321")?;
+//!
+//! assert_eq!(format!("{pin:?}"), "Pin(****)");
+//! assert_eq!(format!("{pin}"), "****");
+//! assert_eq!(format!("{tan:?}"), "Tan(****)");
+//! assert!(Pin::new("").is_err());
+//! # Ok::<(), rs_fints::FinTSError>(())
+//! ```
 
 use std::fmt;
 

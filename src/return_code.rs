@@ -1,4 +1,35 @@
 //! Parsing, classification, and priority selection for FinTS `HIRMG` and `HIRMS` return codes.
+//!
+//! Every FinTS 3.0 response carries message-level status codes in `HIRMG` and optional
+//! segment-level status codes in `HIRMS`. Codes are grouped by their leading digit:
+//!
+//! - **`0xxx`–`2xxx`** ([`ReturnCodeKind::Success`]) — success or informational update
+//!   (e.g., `0010` received, `0020` executed, `0030` TAN challenge issued, `1040` BPD/UPD info).
+//! - **`3xxx`** ([`ReturnCodeKind::Warning`]) — non-fatal workflow notice (e.g., `3040`
+//!   pagination touchdown, `3072` user ID changed, `3076` SCA exemption, `3920` allowed TAN
+//!   methods, `3955`–`3957` decoupled pushTAN lifecycle). Unconsumed `3xxx` codes are returned
+//!   to callers as [`Notice`] entries on [`crate::Completed::notices`].
+//! - **`9xxx`** ([`ReturnCodeKind::Error`]) — rejection or failure. [`ResponseCodes::primary_error`]
+//!   picks the highest-priority error so specific credential or order errors are never shadowed
+//!   by generic envelope wrappers like `9050` or `9800`.
+//!
+//! # Examples
+//!
+//! ```
+//! use rs_fints::{ErrorCategory, ReturnCode, ReturnCodeKind, ReturnCodeScope};
+//!
+//! let rc = ReturnCode {
+//!     code: "9942".into(),
+//!     text: "PIN ungültig".into(),
+//!     scope: ReturnCodeScope::Message,
+//!     reference_element: None,
+//!     parameters: Vec::new(),
+//! };
+//!
+//! assert_eq!(rc.kind(), ReturnCodeKind::Error);
+//! assert!(rc.is_error());
+//! assert_eq!(rc.category(), ErrorCategory::WrongPin);
+//! ```
 
 use std::collections::HashMap;
 use std::fmt;

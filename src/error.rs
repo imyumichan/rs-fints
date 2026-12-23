@@ -1,4 +1,29 @@
 //! Structured error taxonomy for `rs-fints`.
+//!
+//! Every fallible operation in this crate returns [`Result<T>`] (`std::result::Result<T, FinTSError>`).
+//!
+//! # Handling Bank Errors
+//!
+//! When a bank responds with one or more `9xxx` return codes, `rs-fints` selects the most
+//! actionable code via FinTS priority rules (see [`crate::ResponseCodes::primary_error`]),
+//! maps it to an [`ErrorCategory`], and returns [`FinTSError::Bank`]:
+//!
+//! | [`ErrorCategory`] | Typical Codes | Recommended Caller Action |
+//! |---|---|---|
+//! | [`ErrorCategory::WrongPin`] | `9942`, `9910` | Prompt user for credentials; avoid automated retries to prevent account lockout. |
+//! | [`ErrorCategory::AccountLocked`] | `9930`, `9931` | Stop retrying; instruct user to unlock online banking with their bank. |
+//! | [`ErrorCategory::WrongTan`] | `9941` | When retryable, `Dialog::submit_tan` returns `Step::NeedTan` with `challenge.rejected`; only fatal `9941` surfaces here. |
+//! | [`ErrorCategory::TanExpired`] / [`ErrorCategory::TanAlreadyUsed`] | `9951`, `9943` | Restart the order to obtain a fresh TAN challenge. |
+//! | [`ErrorCategory::InvalidSystemId`] | `9391` | Reset `system_id` and re-run [`crate::synchronise`]. |
+//! | [`ErrorCategory::ScaRequired`] | `9075` | `rs-fints` retries once automatically and learns the requirement; if accompanied by `9800`, reopen dialog with updated [`crate::SessionState`]. |
+//! | [`ErrorCategory::Temporary`] | `9040`, `9955`, `9999` | Retry later with backoff. |
+//! | [`ErrorCategory::OutcomeUnknown`] | `9000` | Treat status as indeterminate; do not assume success or failure blindly. |
+//!
+//! # Handling Transport Errors
+//!
+//! Network, TLS, redirect, and framing errors are wrapped in [`FinTSError::Transport`]
+//! with a structured [`TransportErrorKind`] (e.g., [`TransportErrorKind::RedirectBlocked`]
+//! when a server attempts an HTTP `3xx` redirect on a PIN-bearing request).
 
 use std::fmt;
 

@@ -1,4 +1,43 @@
 //! Validated domain newtypes, account identity, credentials, and clock abstraction.
+//!
+//! All domain identifiers ([`Blz`], [`Iban`], [`Bic`], [`Currency`], [`ProductId`],
+//! [`ProductVersion`], [`SecurityFunction`], [`UserId`], [`SystemId`]) validate their
+//! invariants on construction and during `serde` deserialization, returning
+//! [`FinTSError::InvalidConfig`] on malformed input.
+//!
+//! Sensitive identifiers ([`Iban`], [`UserId`], [`SystemId`], and [`Credentials`]) redact
+//! their values in [`fmt::Debug`] output so they do not leak into logs or panic traces.
+//!
+//! # Examples
+//!
+//! ```
+//! use jiff::civil::Date;
+//! use rs_fints::{AccountKey, Bic, Blz, Currency, DateRange, Iban, Money};
+//! use rust_decimal::Decimal;
+//! use std::str::FromStr;
+//!
+//! let blz = Blz::new("12030000")?;
+//! let iban = Iban::new("de89 3704 0044 0532 0130 00")?;
+//! let bic = Bic::new("byladem1001")?;
+//! assert_eq!(iban.as_str(), "DE89370400440532013000");
+//! assert_eq!(bic.as_str(), "BYLADEM1001");
+//! assert_eq!(format!("{iban:?}"), "Iban(****)");
+//!
+//! // National account keys strip leading zeros while preserving "0".
+//! let k1 = AccountKey::national(blz.clone(), "00012345", None)?;
+//! let k2 = AccountKey::national(blz, "12345", None)?;
+//! assert_eq!(k1, k2);
+//!
+//! let money = Money::new(Decimal::from_str("42.50").unwrap(), Currency::new("eur")?);
+//! assert_eq!(money.currency.as_str(), "EUR");
+//!
+//! let range = DateRange::new(
+//!     Some(Date::constant(2026, 1, 1)),
+//!     Some(Date::constant(2026, 1, 31)),
+//! )?;
+//! assert_eq!(range.from(), Some(Date::constant(2026, 1, 1)));
+//! # Ok::<(), rs_fints::FinTSError>(())
+//! ```
 
 use std::fmt;
 

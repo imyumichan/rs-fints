@@ -1,4 +1,34 @@
 //! Pluggable async FinTS transport abstraction and optional built-in `HttpTransport`.
+//!
+//! Because `rs-fints` has a sans-I/O protocol core, all network I/O flows through the
+//! object-safe [`Transport`] trait:
+//! - With the default `http` Cargo feature enabled, `HttpTransport` provides a hardened
+//!   `reqwest` + `rustls` HTTPS client with Base64 framing and redirect blocking.
+//! - With `default-features = false`, callers can supply any custom runtime or proxy
+//!   transport (mobile native HTTP stacks, WASM fetch bridges, or in-memory test doubles).
+//!
+//! # Implementing a Custom `Transport`
+//!
+//! ```
+//! use rs_fints::{BoxFuture, Transport, TransportError, TransportErrorKind};
+//!
+//! struct FailingTransport;
+//!
+//! impl Transport for FailingTransport {
+//!     fn exchange<'a>(
+//!         &'a self,
+//!         _url: &'a str,
+//!         _fints_message: &'a [u8],
+//!     ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+//!         Box::pin(async {
+//!             Err(TransportError::new(
+//!                 TransportErrorKind::Connect,
+//!                 "offline stub",
+//!             ))
+//!         })
+//!     }
+//! }
+//! ```
 
 use std::future::Future;
 use std::pin::Pin;
@@ -51,6 +81,17 @@ mod http_impl {
     /// - Standard Base64-encodes outgoing messages with `Content-Type: text/plain` (wiping the
     ///   temporary encoded string via [`Zeroizing`]) and Base64-decodes incoming responses after
     ///   stripping ASCII whitespace.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use rs_fints::HttpTransport;
+    ///
+    /// let _default = HttpTransport::new()?;
+    /// let _custom = HttpTransport::with_timeout(Duration::from_secs(30))?;
+    /// # Ok::<(), rs_fints::TransportError>(())
+    /// ```
     #[derive(Debug, Clone)]
     pub struct HttpTransport {
         client: Client,
