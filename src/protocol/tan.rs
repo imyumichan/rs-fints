@@ -76,7 +76,7 @@ pub struct TanChallenge {
     pub task_reference: TaskReference,
     /// Human-readable bank challenge prompt, if provided.
     pub challenge_text: Option<String>,
-    /// Whether `challenge_text` uses HTML-like FinTS markup (`HITANS:5` structured challenge).
+    /// Whether `challenge_text` uses HTML-like FinTS markup (`HITANS:5`–`7` structured challenge).
     pub challenge_markup: bool,
     /// Decoded visual/optical challenge payload (`Image` or `Flicker`), if decodable.
     pub media: Option<TanMedia>,
@@ -284,7 +284,7 @@ mod tests {
         let raw = concat!(
             "HIBPA:3:3+10+280:12030000+TestBank+10+1+300'",
             "HIPINS:4:1+1+1+0+5:20:6:UID:CID:HKSAL:N:HKCAZ:J'",
-            "HITANS:5:7+1+1+0+N:N:0:921:2:pushTAN:Decoupled:1.0:App:6:1:TAN:6:N:0:J:N:N:N:N:00:2:5:30:5:2:J:J'"
+            "HITANS:5:7+1+1+0+N:N:0:921:2:pushTAN:Decoupled:1.0:App:6:1:TAN:6:N:0:J:N:N:N:N:00:2:N:5:30:5:2:J:J'"
         );
         let segs = tokenize(raw.as_bytes()).unwrap();
         Bpd::from_segments(&segs).unwrap().unwrap()

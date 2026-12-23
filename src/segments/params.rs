@@ -97,7 +97,7 @@ pub struct HitansMethod {
     pub max_tan_len: Option<u32>,
     /// Whether cancelling an active TAN order is permitted.
     pub cancel_allowed: bool,
-    /// `HITANS:5` structured challenge indicator (`None` for v6/v7).
+    /// Structured challenge indicator (`HITANS:5`–`7`).
     pub challenge_structured: Option<bool>,
     /// `HITANS:6`/`7` `Response HHD_UC required` flag (`None` for v5).
     pub response_hhd_uc_required: Option<bool>,
@@ -428,9 +428,9 @@ pub fn decode_hipins(seg: &RawSegment) -> Result<Hipins, CodecError> {
 ///
 /// Exact tuple strides per DK FinTS 3.0 PIN/TAN specification:
 /// - `v5`: stride **22** (final tuple valid if length >= 21)
-/// - `v6`: stride **20** (final tuple valid if length >= 19)
-/// - `v7`: stride **25** (final tuple valid if length >= 19; trailing optional decoupled
-///   fields 20..=24 default to `None` when omitted)
+/// - `v6`: stride **21** (final tuple valid if length >= 20)
+/// - `v7`: stride **26** (final tuple valid if length >= 20; trailing optional decoupled
+///   fields 21..=25 default to `None` when omitted)
 pub fn decode_hitans(seg: &RawSegment) -> Result<Hitans, CodecError> {
     check_code_and_version(seg, "HITANS", &[5, 6, 7])?;
 
@@ -454,8 +454,8 @@ pub fn decode_hitans(seg: &RawSegment) -> Result<Hitans, CodecError> {
 
     let (stride, min_last_len) = match seg.version {
         5 => (22usize, 21usize),
-        6 => (20usize, 19usize),
-        7 => (25usize, 19usize),
+        6 => (21usize, 20usize),
+        7 => (26usize, 20usize),
         v => {
             return Err(CodecError::UnsupportedVersion {
                 segment: "HITANS".into(),
@@ -547,16 +547,17 @@ fn parse_hitans_method(version: u16, tuple: &[Element]) -> Result<HitansMethod, 
             auto_polling_allowed: None,
         })
     } else {
-        // v6 and v7 share exact field offsets 0..=19
+        // v6 and v7 share exact field offsets 0..=20
         let cancel_allowed = parse_jn(
             req_str(tuple, 12, "HITANS", "cancel_allowed")?,
             "HITANS",
             "cancel_allowed",
         )?;
-        let response_hhd_uc_required = opt_jn(tuple, 16, "HITANS", "response_hhd_uc_required")?;
+        let challenge_structured = opt_jn(tuple, 16, "HITANS", "challenge_structured")?;
         let init_mode = req_str(tuple, 17, "HITANS", "init_mode")?.to_owned();
         let tan_medium_req = parse_tan_medium_req(req_str(tuple, 18, "HITANS", "tan_medium_req")?)?;
-        let supported_media_num = opt_u32(tuple, 19, "HITANS", "supported_media_num")?;
+        let response_hhd_uc_required = opt_jn(tuple, 19, "HITANS", "response_hhd_uc_required")?;
+        let supported_media_num = opt_u32(tuple, 20, "HITANS", "supported_media_num")?;
 
         let (
             max_polls,
@@ -566,11 +567,11 @@ fn parse_hitans_method(version: u16, tuple: &[Element]) -> Result<HitansMethod, 
             auto_polling_allowed,
         ) = if version == 7 {
             (
-                opt_u32(tuple, 20, "HITANS", "max_polls")?,
-                opt_u32(tuple, 21, "HITANS", "wait_before_first_poll")?,
-                opt_u32(tuple, 22, "HITANS", "wait_before_next_poll")?,
-                opt_jn(tuple, 23, "HITANS", "manual_confirmation_allowed")?,
-                opt_jn(tuple, 24, "HITANS", "auto_polling_allowed")?,
+                opt_u32(tuple, 21, "HITANS", "max_polls")?,
+                opt_u32(tuple, 22, "HITANS", "wait_before_first_poll")?,
+                opt_u32(tuple, 23, "HITANS", "wait_before_next_poll")?,
+                opt_jn(tuple, 24, "HITANS", "manual_confirmation_allowed")?,
+                opt_jn(tuple, 25, "HITANS", "auto_polling_allowed")?,
             )
         } else {
             (None, None, None, None, None)
@@ -586,7 +587,7 @@ fn parse_hitans_method(version: u16, tuple: &[Element]) -> Result<HitansMethod, 
             name,
             max_tan_len,
             cancel_allowed,
-            challenge_structured: None,
+            challenge_structured,
             response_hhd_uc_required,
             init_mode,
             tan_medium_req,
@@ -967,30 +968,48 @@ mod tests {
         assert_eq!(v5.methods[1].sec_func.as_str(), "920");
         assert_eq!(v5.methods[1].supported_media_num, None);
 
-        // HITANS v6: stride 20, final tuple length 19
-        let v6_tuple = "921:2:pushTAN:Decoupled:1.0:pushTAN:6:1:TAN:6:N:0:J:N:N:N:N:00:2";
-        let v6_wire = format!("HITANS:11:6+1+1+0+N:N:0:{v6_tuple}'");
+        // HITANS v6: stride 21 (first tuple full 21, second tuple trimmed 20 without supported_media_num)
+        let v6_tuple_full = "921:2:pushTAN:Decoupled:1.0:pushTAN:6:1:TAN:6:N:0:J:N:N:N:J:00:2:N:5";
+        let v6_tuple_short = "922:2:photoTAN:HHD:1.4:photoTAN:6:1:TAN:6:N:0:N:N:N:N:N:01:0:J";
+        let v6_wire = format!("HITANS:11:6+1+1+0+N:N:0:{v6_tuple_full}:{v6_tuple_short}'");
         let v6 = decode_hitans(&tokenize(v6_wire.as_bytes()).unwrap()[0]).unwrap();
-        assert_eq!(v6.methods.len(), 1);
+        assert_eq!(v6.methods.len(), 2);
         assert_eq!(v6.methods[0].sec_func.as_str(), "921");
-        assert_eq!(v6.methods[0].response_hhd_uc_required, Some(false));
+        assert!(v6.methods[0].cancel_allowed);
+        assert_eq!(v6.methods[0].challenge_structured, Some(true));
+        assert_eq!(v6.methods[0].init_mode, "00");
         assert_eq!(v6.methods[0].tan_medium_req, 2);
-        assert_eq!(v6.methods[0].supported_media_num, None);
+        assert_eq!(v6.methods[0].response_hhd_uc_required, Some(false));
+        assert_eq!(v6.methods[0].supported_media_num, Some(5));
+        assert_eq!(v6.methods[1].sec_func.as_str(), "922");
+        assert!(!v6.methods[1].cancel_allowed);
+        assert_eq!(v6.methods[1].challenge_structured, Some(false));
+        assert_eq!(v6.methods[1].init_mode, "01");
+        assert_eq!(v6.methods[1].tan_medium_req, 0);
+        assert_eq!(v6.methods[1].response_hhd_uc_required, Some(true));
+        assert_eq!(v6.methods[1].supported_media_num, None);
 
-        // HITANS v7: stride 25 (first tuple full 25, second tuple 19 with decoupled fields omitted)
-        let v7_decoupled = "940:2:DKBApp:Decoupled:1.0:DKB App:6:1:TAN:6:N:0:J:N:N:N:N:00:2:5:60:5:2:J:J";
-        let v7_non_decoupled = "922:2:photoTAN:HHD:1.4:photoTAN:6:1:TAN:6:N:0:N:N:N:N:J:00:0";
+        // HITANS v7: stride 26 (first tuple full 26, second tuple 20 with supported_media_num and decoupled fields omitted)
+        let v7_decoupled = "940:2:AppTAN:Decoupled:1.0:App Freigabe:6:1:TAN:6:N:0:J:N:N:N:J:00:2:N:5:60:5:2:J:J";
+        let v7_non_decoupled = "922:2:photoTAN:HHD:1.4:photoTAN:6:1:TAN:6:N:0:N:N:N:N:N:00:0:J";
         let v7_wire = format!("HITANS:12:7+1+1+0+N:N:0:{v7_decoupled}:{v7_non_decoupled}'");
         let v7 = decode_hitans(&tokenize(v7_wire.as_bytes()).unwrap()[0]).unwrap();
         assert_eq!(v7.methods.len(), 2);
         assert_eq!(v7.methods[0].sec_func.as_str(), "940");
+        assert_eq!(v7.methods[0].challenge_structured, Some(true));
+        assert_eq!(v7.methods[0].tan_medium_req, 2);
+        assert_eq!(v7.methods[0].response_hhd_uc_required, Some(false));
+        assert_eq!(v7.methods[0].supported_media_num, Some(5));
         assert_eq!(v7.methods[0].max_polls, Some(60));
         assert_eq!(v7.methods[0].wait_before_first_poll, Some(5));
         assert_eq!(v7.methods[0].wait_before_next_poll, Some(2));
         assert_eq!(v7.methods[0].manual_confirmation_allowed, Some(true));
         assert_eq!(v7.methods[0].auto_polling_allowed, Some(true));
         assert_eq!(v7.methods[1].sec_func.as_str(), "922");
+        assert_eq!(v7.methods[1].challenge_structured, Some(false));
+        assert_eq!(v7.methods[1].tan_medium_req, 0);
         assert_eq!(v7.methods[1].response_hhd_uc_required, Some(true));
+        assert_eq!(v7.methods[1].supported_media_num, None);
         assert_eq!(v7.methods[1].max_polls, None);
         assert_eq!(v7.methods[1].auto_polling_allowed, None);
     }

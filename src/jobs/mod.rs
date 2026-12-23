@@ -405,6 +405,9 @@ impl Dialog {
                     refreshed.raw_hhduc.clone_from(&prev.raw_hhduc);
                     refreshed.media.clone_from(&prev.media);
                 }
+                if refreshed.valid_until.is_none() {
+                    refreshed.valid_until = prev.valid_until;
+                }
                 refreshed.rejected = rejection;
                 pending.tan_mut().task_reference = refreshed.task_reference.clone();
                 pending.tan_mut().challenge = refreshed;

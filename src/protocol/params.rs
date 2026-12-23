@@ -34,7 +34,7 @@ pub struct TanMethod {
     pub max_tan_len: Option<u32>,
     /// Whether cancelling an active TAN order is permitted.
     pub cancel_allowed: bool,
-    /// `HITANS:5` structured challenge indicator.
+    /// Structured challenge indicator (`HITANS:5`–`7`).
     pub challenge_structured: Option<bool>,
     /// `HITANS:6`/`7` `Response HHD_UC required` flag.
     pub response_hhd_uc_required: Option<bool>,

@@ -503,7 +503,7 @@ impl TestBankConfig {
         let cancel_flag = if self.cancel_allowed { "J" } else { "N" };
         let max_polls_str = self.decoupled_max_polls.to_string();
 
-        // HITANS:6 (stride 20)
+        // HITANS:6 (stride 21)
         segs.push(RawSegment::new(
             "HITANS",
             alloc(next_seg_num),
@@ -516,7 +516,7 @@ impl TestBankConfig {
                     Element::text("N"),
                     Element::text("N"),
                     Element::text("0"),
-                    // Method 922: photoTAN (20 fields)
+                    // Method 922: photoTAN (21 fields)
                     Element::text("922"),
                     Element::text("2"),
                     Element::text("photoTAN"),
@@ -533,15 +533,16 @@ impl TestBankConfig {
                     Element::text("N"),
                     Element::text("N"),
                     Element::text("N"),
-                    Element::text("J"),
+                    Element::text("N"),
                     Element::text("00"),
                     Element::text("0"),
+                    Element::text("J"),
                     Element::text("0"),
                 ]),
             ],
         ));
 
-        // HITANS:7 (stride 25, decoupled pushTAN 921 + photoTAN 922)
+        // HITANS:7 (stride 26, decoupled pushTAN 921 + photoTAN 922)
         segs.push(RawSegment::new(
             "HITANS",
             alloc(next_seg_num),
@@ -554,7 +555,7 @@ impl TestBankConfig {
                     Element::text("N"),
                     Element::text("N"),
                     Element::text("0"),
-                    // Method 921: decoupled pushTAN (25 fields)
+                    // Method 921: decoupled pushTAN (26 fields)
                     Element::text("921"),
                     Element::text("2"),
                     Element::text("pushTAN"),
@@ -574,13 +575,14 @@ impl TestBankConfig {
                     Element::text("N"),
                     Element::text("00"),
                     Element::text("2"),
+                    Element::text("N"),
                     Element::text("5"),
                     Element::text(max_polls_str.as_str()),
                     Element::text("5"),
                     Element::text("2"),
                     Element::text("J"),
                     Element::text("J"),
-                    // Method 922: photoTAN (19 fields, trailing decoupled fields omitted)
+                    // Method 922: photoTAN (20 fields, trailing supported_media_num and decoupled fields omitted)
                     Element::text("922"),
                     Element::text("2"),
                     Element::text("photoTAN"),
@@ -597,9 +599,10 @@ impl TestBankConfig {
                     Element::text("N"),
                     Element::text("N"),
                     Element::text("N"),
-                    Element::text("J"),
+                    Element::text("N"),
                     Element::text("00"),
                     Element::text("0"),
+                    Element::text("J"),
                 ]),
             ],
         ));
