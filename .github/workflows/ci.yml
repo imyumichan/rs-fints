@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-docs:
+    name: Format, Clippy & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (no default features)
+        run: cargo clippy --no-default-features -- -D warnings
+
+      - name: Clippy (workspace, all targets & features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Rustdoc (no default features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --no-default-features
+
+      - name: Rustdoc (all features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
+
+      - name: Verify pure-Rust TLS (no OpenSSL / native-tls)
+        run: |
+          if cargo tree --all-features | grep -E '\b(openssl|openssl-sys|native-tls)\b'; then
+            echo "Forbidden native TLS / OpenSSL dependency detected!"
+            exit 1
+          fi
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check sans-I/O library (--no-default-features)
+        run: cargo check --no-default-features
+
+      - name: Test sans-I/O (--no-default-features)
+        run: cargo test --no-default-features
+
+      - name: Test default features (http)
+        run: cargo test
+
+      - name: Test trace feature (--no-default-features --features trace)
+        run: cargo test --no-default-features --features trace
+
+      - name: Test workspace (--all-features)
+        run: cargo test --workspace --all-features
