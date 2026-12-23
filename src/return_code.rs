@@ -13,7 +13,7 @@ use crate::wire::{Element, RawSegment};
 /// Severity class derived from the leading digit of a 4-digit FinTS return code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReturnCodeKind {
-    /// `0xxx` — informational success.
+    /// `0xxx`, `1xxx`, or `2xxx` — success or informational update (e.g., `0010`, `0020`, `1040`).
     Success,
     /// `3xxx` — warning or workflow notice (e.g., `3040`, `3076`, `3920`, `3955`).
     Warning,
@@ -51,11 +51,11 @@ pub struct ReturnCode {
 }
 
 impl ReturnCode {
-    /// Determine whether this return code is `Success` (`0xxx`), `Warning` (`3xxx`), or `Error` (`9xxx`).
+    /// Determine whether this return code is `Success` (`0xxx`–`2xxx`), `Warning` (`3xxx`), or `Error` (`9xxx`).
     #[must_use]
     pub fn kind(&self) -> ReturnCodeKind {
         match self.code.as_bytes().first() {
-            Some(b'0') => ReturnCodeKind::Success,
+            Some(b'0' | b'1' | b'2') => ReturnCodeKind::Success,
             Some(b'3') => ReturnCodeKind::Warning,
             _ => ReturnCodeKind::Error,
         }
@@ -73,7 +73,7 @@ impl ReturnCode {
         self.kind() == ReturnCodeKind::Warning
     }
 
-    /// Returns `true` if this is a `0xxx` success code.
+    /// Returns `true` if this is a `0xxx`–`2xxx` success or informational code.
     #[must_use]
     pub fn is_success(&self) -> bool {
         self.kind() == ReturnCodeKind::Success
@@ -396,7 +396,7 @@ fn parse_return_segment(
 fn is_valid_return_code(code: &str) -> bool {
     let bytes = code.as_bytes();
     bytes.len() == 4
-        && matches!(bytes[0], b'0' | b'3' | b'9')
+        && matches!(bytes[0], b'0' | b'1' | b'2' | b'3' | b'9')
         && bytes[1..].iter().all(u8::is_ascii_digit)
 }
 
@@ -465,5 +465,31 @@ mod tests {
 
         let bad = tokenize(b"HIRMG:2:2+ABCD::Invalid'").unwrap();
         assert!(ResponseCodes::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn accepts_1xxx_and_2xxx_informational_codes_as_success() {
+        let wire = b"HIRMG:2:2+0010::OK'HIRMS:3:2:3+1040::BPD nicht mehr aktuell, aktuelle Version enthalten+2010::Informational'";
+        let segs = tokenize(wire).unwrap();
+        let rc = ResponseCodes::parse(&segs).unwrap();
+
+        assert!(rc.primary_error().is_none());
+        assert!(rc.unconsumed_notices(&[]).is_empty());
+
+        for code in ["1040", "2010"] {
+            let entry = rc.find_code(code).expect("expected informational code");
+            assert_eq!(entry.kind(), ReturnCodeKind::Success);
+            assert!(entry.is_success());
+            assert!(!entry.is_warning());
+            assert!(!entry.is_error());
+        }
+
+        for invalid in [
+            b"HIRMG:2:2+5010::InvalidLeadingDigit'".as_slice(),
+            b"HIRMG:2:2+ABCD::NonDigits'".as_slice(),
+        ] {
+            let bad = tokenize(invalid).unwrap();
+            assert!(ResponseCodes::parse(&bad).is_err());
+        }
     }
 }
