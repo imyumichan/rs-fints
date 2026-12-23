@@ -128,14 +128,14 @@ fn parse_tag_header(line: &str) -> Option<(&str, &str)> {
 /// Extract the 3-letter ISO currency code from `:60F:`/`:60M:`/`:62F:`/`:62M:` (`[C|D][YYMMDD][CCC][amt]`).
 fn parse_balance_currency(body: &str) -> Option<Currency> {
     let trimmed = body.trim();
-    if trimmed.len() < 10 || !trimmed.is_char_boundary(10) {
+    let b = trimmed.as_bytes();
+    if b.len() < 10 {
         return None;
     }
-    let first = trimmed.as_bytes()[0];
-    if first != b'C' && first != b'D' {
+    if b[0] != b'C' && b[0] != b'D' {
         return None;
     }
-    if !trimmed.as_bytes()[1..7].iter().all(u8::is_ascii_digit) {
+    if !b[1..7].iter().all(u8::is_ascii_digit) || !b[7..10].iter().all(u8::is_ascii_alphabetic) {
         return None;
     }
     Currency::new(&trimmed[7..10]).ok()
@@ -156,7 +156,12 @@ fn parse_tag61(
         )));
     }
 
-    // 1. Value date YYMMDD
+    // 1. Value date YYMMDD (verify ASCII digits before slicing so multi-byte UTF-8 never panics)
+    if !b[..6].iter().all(u8::is_ascii_digit) {
+        return Err(FinTSError::Parse(format!(
+            "MT940 :61: invalid value date in '{line1}'"
+        )));
+    }
     let value_date = parse_yymmdd(&line1[..6])?;
     let mut pos = 6;
 
@@ -298,6 +303,11 @@ fn parse_yymmdd(raw: &str) -> Result<Date> {
 }
 
 fn resolve_booking_date(mmdd: &str, value_date: Date) -> Result<Date> {
+    if mmdd.len() != 4 || !mmdd.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(FinTSError::Parse(format!(
+            "MT940 invalid MMDD booking date '{mmdd}'"
+        )));
+    }
     let month: i8 = mmdd[0..2]
         .parse()
         .map_err(|_| FinTSError::Parse(format!("MT940 invalid booking month '{mmdd}'")))?;

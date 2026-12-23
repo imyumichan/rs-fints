@@ -535,15 +535,18 @@ fn finalize_entry(
 
     let mut original_amount = entry.original_amount;
     let mut fees = entry.fees;
+    let is_single = entry.details.len() == 1;
     let mut batch_details = Vec::with_capacity(entry.details.len());
 
     for d_builder in entry.details {
         let (detail, d_orig, d_fees) = d_builder.finish(cdt_dbt);
-        if original_amount.is_none() {
-            original_amount = d_orig;
-        }
-        if fees.is_none() {
-            fees = d_fees;
+        if is_single {
+            if original_amount.is_none() {
+                original_amount = d_orig;
+            }
+            if fees.is_none() {
+                fees = d_fees;
+            }
         }
         batch_details.push(detail);
     }
@@ -557,7 +560,7 @@ fn finalize_entry(
     let mut debtor_id = None;
     let mut purpose_code = None;
 
-    if batch_details.len() == 1 {
+    if is_single {
         let d = &batch_details[0];
         counterparty = d.counterparty.clone();
         remittance = d.remittance.clone();
@@ -624,7 +627,12 @@ fn parse_iso_date(raw: &str) -> Option<Date> {
         return None;
     }
     let b = s.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' {
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
     let year: i16 = s[0..4].parse().ok()?;
