@@ -73,7 +73,10 @@ mod http_impl {
                 .map_err(|err| {
                     TransportError::new(
                         TransportErrorKind::Other,
-                        format!("failed to initialize rustls HTTP client: {}", err.without_url()),
+                        format!(
+                            "failed to initialize rustls HTTP client: {}",
+                            err.without_url()
+                        ),
                     )
                 })?;
 
@@ -349,7 +352,9 @@ mod http_impl {
             let err = transport.exchange(&url, b"test").await.unwrap_err();
             assert_eq!(err.kind, TransportErrorKind::HttpStatus(503));
 
-            let raw_bad_b64 = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n***nope***".to_vec();
+            let raw_bad_b64 =
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n***nope***"
+                    .to_vec();
             let (url2, _, _) = spawn_http_stub(raw_bad_b64).await;
             let err2 = transport.exchange(&url2, b"test").await.unwrap_err();
             assert_eq!(err2.kind, TransportErrorKind::Base64Decode);

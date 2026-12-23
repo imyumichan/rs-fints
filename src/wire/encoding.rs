@@ -91,9 +91,15 @@ mod tests {
     #[test]
     fn bank_text_handles_utf8_and_latin1_and_cp1252() {
         // UTF-8 umlaut
-        assert_eq!(decode_bank_text("Auftrag ausgeführt".as_bytes()), "Auftrag ausgeführt");
+        assert_eq!(
+            decode_bank_text("Auftrag ausgeführt".as_bytes()),
+            "Auftrag ausgeführt"
+        );
         // Latin-1 umlaut (0xFC = ü)
-        assert_eq!(decode_bank_text(b"Auftrag ausgef\xFChrt"), "Auftrag ausgeführt");
+        assert_eq!(
+            decode_bank_text(b"Auftrag ausgef\xFChrt"),
+            "Auftrag ausgeführt"
+        );
         // Windows-1252 Euro sign (0x80 = €)
         assert_eq!(decode_bank_text(b"Geb\xFChr: 5 \x80"), "Gebühr: 5 €");
     }
@@ -102,6 +108,9 @@ mod tests {
     fn latin1_redecode_recovers_utf8_notice() {
         let raw_utf8 = "Ungültige PIN".as_bytes();
         let latin1_mojibake = decode_iso8859_1(raw_utf8);
-        assert_eq!(decode_iso8859_1_as_bank_text(&latin1_mojibake), "Ungültige PIN");
+        assert_eq!(
+            decode_iso8859_1_as_bank_text(&latin1_mojibake),
+            "Ungültige PIN"
+        );
     }
 }

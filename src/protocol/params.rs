@@ -270,18 +270,14 @@ impl Bpd {
                 self.hisals.iter().map(|s| s.version).collect(),
                 vec![5, 6, 7],
             ),
-            OrderKind::CamtTransactions => (
-                self.hicazs.iter().map(|s| s.version).collect(),
-                vec![1],
-            ),
+            OrderKind::CamtTransactions => {
+                (self.hicazs.iter().map(|s| s.version).collect(), vec![1])
+            }
             OrderKind::Mt940Transactions => (
                 self.hikazs.iter().map(|s| s.version).collect(),
                 vec![5, 6, 7],
             ),
-            OrderKind::TanMedia => (
-                self.hitabs.iter().map(|s| s.version).collect(),
-                vec![4, 5],
-            ),
+            OrderKind::TanMedia => (self.hitabs.iter().map(|s| s.version).collect(), vec![4, 5]),
             OrderKind::SepaAccounts => (
                 self.hispas.iter().map(|s| s.version).collect(),
                 vec![1, 2, 3],
@@ -492,9 +488,8 @@ pub fn accounts_from_upd(bpd: &Bpd, upd: &Upd) -> Vec<Account> {
             (None, None) => None,
         };
 
-        let order_allowed = |code: &str| {
-            upd.usage != 0 || entry.allowed_orders.iter().any(|o| o.code == code)
-        };
+        let order_allowed =
+            |code: &str| upd.usage != 0 || entry.allowed_orders.iter().any(|o| o.code == code);
 
         let balance = !bpd.hisals.is_empty() && order_allowed("HKSAL");
         let camt = !bpd.hicazs.is_empty() && order_allowed("HKCAZ");

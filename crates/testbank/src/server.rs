@@ -245,18 +245,18 @@ impl TestBank {
                 )
             })?
             .to_owned();
-        let sh_ctrl_ref = hnshk
-            .element(2)
-            .and_then(Element::as_text)
-            .ok_or_else(|| {
-                TransportError::new(
-                    TransportErrorKind::Other,
-                    "testbank: HNSHK missing control_ref",
-                )
-            })?;
+        let sh_ctrl_ref = hnshk.element(2).and_then(Element::as_text).ok_or_else(|| {
+            TransportError::new(
+                TransportErrorKind::Other,
+                "testbank: HNSHK missing control_ref",
+            )
+        })?;
 
         let expected_last_inner_num = u16::try_from(inner.len() + 1).map_err(|_| {
-            TransportError::new(TransportErrorKind::Other, "testbank: segment count overflow")
+            TransportError::new(
+                TransportErrorKind::Other,
+                "testbank: segment count overflow",
+            )
         })?;
         for (i, seg) in inner.iter().enumerate() {
             let expected_num = u16::try_from(i + 2).map_err(|_| {
@@ -282,15 +282,12 @@ impl TestBank {
                 "testbank: last inner segment must be HNSHA:<N>:2",
             ));
         }
-        let ha_ctrl_ref = hnsha
-            .element(0)
-            .and_then(Element::as_text)
-            .ok_or_else(|| {
-                TransportError::new(
-                    TransportErrorKind::Other,
-                    "testbank: HNSHA missing control_ref",
-                )
-            })?;
+        let ha_ctrl_ref = hnsha.element(0).and_then(Element::as_text).ok_or_else(|| {
+            TransportError::new(
+                TransportErrorKind::Other,
+                "testbank: HNSHA missing control_ref",
+            )
+        })?;
         if sh_ctrl_ref != ha_ctrl_ref {
             return Err(TransportError::new(
                 TransportErrorKind::Other,
@@ -298,9 +295,12 @@ impl TestBank {
             ));
         }
 
-        let hnhbs = outer.get(3).filter(|s| s.code == "HNHBS" && s.version == 1).ok_or_else(|| {
-            TransportError::new(TransportErrorKind::Other, "testbank: missing HNHBS")
-        })?;
+        let hnhbs = outer
+            .get(3)
+            .filter(|s| s.code == "HNHBS" && s.version == 1)
+            .ok_or_else(|| {
+                TransportError::new(TransportErrorKind::Other, "testbank: missing HNHBS")
+            })?;
         if hnhbs.number != expected_last_inner_num + 1 {
             return Err(TransportError::new(
                 TransportErrorKind::Other,
@@ -532,7 +532,10 @@ impl TestBank {
             }
 
             if self.config.upd_version == 0 || client_upd_ver != self.config.upd_version {
-                resp_segs.extend(self.config.build_upd_segments(req_user_id, &mut next_seg_num));
+                resp_segs.extend(
+                    self.config
+                        .build_upd_segments(req_user_id, &mut next_seg_num),
+                );
             }
 
             resp_segs.push(
@@ -614,7 +617,10 @@ impl TestBank {
                 resp_segs.extend(self.config.build_bpd_segments(&mut next_seg_num));
             }
             if self.config.upd_version == 0 || client_upd_ver != self.config.upd_version {
-                resp_segs.extend(self.config.build_upd_segments(req_user_id, &mut next_seg_num));
+                resp_segs.extend(
+                    self.config
+                        .build_upd_segments(req_user_id, &mut next_seg_num),
+                );
             }
 
             resp_segs.push(self.config.build_hitab_segment(
@@ -715,7 +721,12 @@ impl TestBank {
                                 "HITAN",
                                 next_seg_num,
                                 hktan_seg.version,
-                                vec![Element::text("4"), Element::Empty, Element::Empty, Element::text("nochallenge")],
+                                vec![
+                                    Element::text("4"),
+                                    Element::Empty,
+                                    Element::Empty,
+                                    Element::text("nochallenge"),
+                                ],
                             )
                             .with_reference(hktan_seg.number),
                         );
@@ -858,14 +869,8 @@ impl TestBank {
         // Dispatch follow-up HKTAN (TAN submission, decoupled poll, or cancel)
         if business.len() == 1 && business[0].code == "HKTAN" {
             let hktan = &business[0];
-            let proc = hktan
-                .element(0)
-                .and_then(Element::as_text)
-                .unwrap_or("");
-            let req_task_ref = hktan
-                .element(4)
-                .and_then(Element::as_text)
-                .unwrap_or("");
+            let proc = hktan.element(0).and_then(Element::as_text).unwrap_or("");
+            let req_task_ref = hktan.element(4).and_then(Element::as_text).unwrap_or("");
             let cancel_flag = hktan.element(6).and_then(Element::as_text);
 
             let dlg = state.dialogs.get_mut(&dialog_id).ok_or_else(|| {
@@ -1019,8 +1024,9 @@ impl TestBank {
 
                     match outcome {
                         PendingTaskOutcome::Open { user_id } => {
-                            resp_segs
-                                .extend(self.config.build_upd_segments(&user_id, &mut next_seg_num));
+                            resp_segs.extend(
+                                self.config.build_upd_segments(&user_id, &mut next_seg_num),
+                            );
                         }
                         PendingTaskOutcome::SepaAccounts { version } => {
                             resp_segs.push(self.config.build_hispa_segment(
@@ -1181,7 +1187,11 @@ impl TestBank {
                         vec![Element::text(proc), Element::Empty, Element::text(task_ref)],
                     )
                     .with_reference(hktan.number);
-                    return build_response_envelope(&dialog_id, req_msg_num, &[hirmg, hirms, hitan]);
+                    return build_response_envelope(
+                        &dialog_id,
+                        req_msg_num,
+                        &[hirmg, hirms, hitan],
+                    );
                 }
             }
         }
@@ -1216,13 +1226,8 @@ impl TestBank {
                         Element::text("Nachricht entgegengenommen."),
                     ])],
                 ),
-                RawSegment::new(
-                    "HIRMS",
-                    3,
-                    2,
-                    build_order_ok_hirms(hktan.is_some(), None),
-                )
-                .with_reference(hkspa.number),
+                RawSegment::new("HIRMS", 3, 2, build_order_ok_hirms(hktan.is_some(), None))
+                    .with_reference(hkspa.number),
                 self.config
                     .build_hispa_segment(4, hkspa.version, hkspa.number),
             ];
@@ -1281,13 +1286,8 @@ impl TestBank {
                         Element::text("Nachricht entgegengenommen."),
                     ])],
                 ),
-                RawSegment::new(
-                    "HIRMS",
-                    3,
-                    2,
-                    build_order_ok_hirms(hktan.is_some(), None),
-                )
-                .with_reference(hksal.number),
+                RawSegment::new("HIRMS", 3, 2, build_order_ok_hirms(hktan.is_some(), None))
+                    .with_reference(hksal.number),
                 self.config
                     .build_hisal_segment(4, hksal.version, hksal.number, account_elem),
             ];
@@ -1366,7 +1366,13 @@ impl TestBank {
             }
 
             if let Some((code, text)) = &page.fail_with_code {
-                return build_order_error_response(&dialog_id, req_msg_num, hkcaz.number, code, text);
+                return build_order_error_response(
+                    &dialog_id,
+                    req_msg_num,
+                    hkcaz.number,
+                    code,
+                    text,
+                );
             }
 
             if let Some(mode) = &page.require_tan
@@ -1479,7 +1485,13 @@ impl TestBank {
             }
 
             if let Some((code, text)) = &page.fail_with_code {
-                return build_order_error_response(&dialog_id, req_msg_num, hkkaz.number, code, text);
+                return build_order_error_response(
+                    &dialog_id,
+                    req_msg_num,
+                    hkkaz.number,
+                    code,
+                    text,
+                );
             }
 
             if let Some(mode) = &page.require_tan

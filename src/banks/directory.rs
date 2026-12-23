@@ -45,9 +45,9 @@ impl CsvBankDirectory {
 
         loop {
             line_bytes.clear();
-            let n = buf_reader
-                .read_until(b'\n', &mut line_bytes)
-                .map_err(|e| FinTSError::Parse(format!("failed reading bank directory CSV: {e}")))?;
+            let n = buf_reader.read_until(b'\n', &mut line_bytes).map_err(|e| {
+                FinTSError::Parse(format!("failed reading bank directory CSV: {e}"))
+            })?;
             if n == 0 {
                 break;
             }

@@ -956,7 +956,8 @@ mod tests {
     #[test]
     fn decode_hitans_v5_v6_v7_strides_and_trimmed_final_tuples() {
         // HITANS v5: stride 22, final tuple length 21 (supported_media_num omitted)
-        let v5_tuple_full = "910:2:chipTAN:HHD:1.4:chipTAN optisch:6:1:TAN:6:1:N:0:N:J:N:N:N:J:00:2:5";
+        let v5_tuple_full =
+            "910:2:chipTAN:HHD:1.4:chipTAN optisch:6:1:TAN:6:1:N:0:N:J:N:N:N:J:00:2:5";
         let v5_tuple_short = "920:2:smsTAN:::smsTAN:6:1:TAN:6:1:N:0:N:N:N:N:N:N:00:1";
         let v5_wire = format!("HITANS:10:5+1+1+0+N:N:0:{v5_tuple_full}:{v5_tuple_short}'");
         let v5 = decode_hitans(&tokenize(v5_wire.as_bytes()).unwrap()[0]).unwrap();
@@ -990,7 +991,8 @@ mod tests {
         assert_eq!(v6.methods[1].supported_media_num, None);
 
         // HITANS v7: stride 26 (first tuple full 26, second tuple 20 with supported_media_num and decoupled fields omitted)
-        let v7_decoupled = "940:2:AppTAN:Decoupled:1.0:App Freigabe:6:1:TAN:6:N:0:J:N:N:N:J:00:2:N:5:60:5:2:J:J";
+        let v7_decoupled =
+            "940:2:AppTAN:Decoupled:1.0:App Freigabe:6:1:TAN:6:N:0:J:N:N:N:J:00:2:N:5:60:5:2:J:J";
         let v7_non_decoupled = "922:2:photoTAN:HHD:1.4:photoTAN:6:1:TAN:6:N:0:N:N:N:N:N:00:0:J";
         let v7_wire = format!("HITANS:12:7+1+1+0+N:N:0:{v7_decoupled}:{v7_non_decoupled}'");
         let v7 = decode_hitans(&tokenize(v7_wire.as_bytes()).unwrap()[0]).unwrap();

@@ -373,7 +373,10 @@ async fn hkcaz_multipage_mid_tan_freeze_thaw_and_history_truncation() {
         done.value.transactions[2].amount,
         Decimal::from_str("10.00").unwrap()
     );
-    assert_eq!(done.value.transactions[3].status, TransactionStatus::Pending);
+    assert_eq!(
+        done.value.transactions[3].status,
+        TransactionStatus::Pending
+    );
     assert_eq!(
         done.value.transactions[3].report_date_fallback,
         Some(Date::constant(2026, 3, 15))
@@ -517,11 +520,7 @@ async fn hkkaz_fallback_concatenates_mt940_split_mid_tag_across_3040_pages() {
         :86:166?00LASTSCHRIFT?20EREF+SPLIT-E2E?21SVWZ+Halbierter Verwen?22dungszweck?32Test Empf\xE4nger\r\n\
         :62F:C260310EUR411,60\r\n-\r\n";
 
-    let split_at = full_mt940
-        .windows(4)
-        .position(|w| w == b"Verw")
-        .unwrap()
-        + 4;
+    let split_at = full_mt940.windows(4).position(|w| w == b"Verw").unwrap() + 4;
     let chunk1 = full_mt940[..split_at].to_vec();
     let chunk2 = full_mt940[split_at..].to_vec();
 
@@ -570,7 +569,10 @@ async fn hkkaz_fallback_concatenates_mt940_split_mid_tag_across_3040_pages() {
     let tx = &done.value.transactions[0];
     assert_eq!(tx.amount, Decimal::from_str("-88.40").unwrap());
     assert_eq!(tx.end_to_end_id.as_deref(), Some("SPLIT-E2E"));
-    assert_eq!(tx.remittance.as_deref(), Some("Halbierter Verwendungszweck"));
+    assert_eq!(
+        tx.remittance.as_deref(),
+        Some("Halbierter Verwendungszweck")
+    );
     assert_eq!(
         tx.counterparty.as_ref().and_then(|c| c.name.as_deref()),
         Some("Test Empfänger")
@@ -693,9 +695,7 @@ async fn hksal_9075_with_9800_abort_learns_tan_requirement_for_next_dialog() {
                                 == Some("9075")
                         })
                 });
-                if has_9075
-                    && let Some(hirmg) = inner.iter_mut().find(|s| s.code == "HIRMG")
-                {
+                if has_9075 && let Some(hirmg) = inner.iter_mut().find(|s| s.code == "HIRMG") {
                     hirmg.elements.push(Element::group(vec![
                         Element::text("9800"),
                         Element::Empty,
@@ -785,7 +785,10 @@ async fn decoupled_max_polls_clears_pending_job_so_dialog_is_not_wedged() {
     assert_eq!(c1.polls_remaining, Some(0));
 
     let err = dialog.poll(r1).await.unwrap_err();
-    assert!(matches!(err, FinTSError::DecoupledMaxPolls { max_polls: 1 }));
+    assert!(matches!(
+        err,
+        FinTSError::DecoupledMaxPolls { max_polls: 1 }
+    ));
 
     // Dialog must NOT remain wedged with a stale pending_job: new orders succeed.
     let Step::Done(sepa) = dialog.fetch_sepa_accounts().await.unwrap() else {
@@ -838,9 +841,7 @@ async fn submit_tan_minimal_9941_hitan_preserves_original_challenge_text_and_med
                                 == Some("9941")
                         })
                 });
-                if has_9941
-                    && let Some(task_ref) = ref_capture.lock().unwrap().clone()
-                {
+                if has_9941 && let Some(task_ref) = ref_capture.lock().unwrap().clone() {
                     let next_num = inner.last().map_or(2, |s| s.number) + 1;
                     inner.push(
                         RawSegment::new(

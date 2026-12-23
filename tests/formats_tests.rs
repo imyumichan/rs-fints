@@ -232,35 +232,71 @@ fn camt052_batch_preserves_all_three_txdtls_and_clears_colliding_booking_ids() {
     assert_eq!(batch.remittance, None);
     assert_eq!(batch.batch_details.len(), 3);
 
-    assert_eq!(batch.batch_details[0].amount, Some(Decimal::from_str("-100.00").unwrap()));
     assert_eq!(
-        batch.batch_details[0].counterparty.as_ref().and_then(|c| c.name.as_deref()),
+        batch.batch_details[0].amount,
+        Some(Decimal::from_str("-100.00").unwrap())
+    );
+    assert_eq!(
+        batch.batch_details[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
         Some("Supplier Alpha")
     );
     assert_eq!(
-        batch.batch_details[0].counterparty.as_ref().and_then(|c| c.iban.as_deref()),
+        batch.batch_details[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.iban.as_deref()),
         Some("DE00100000000000000011")
     );
-    assert_eq!(batch.batch_details[0].remittance.as_deref(), Some("Invoice 1"));
-    assert_eq!(batch.batch_details[0].end_to_end_id.as_deref(), Some("E2E-1"));
-    assert_eq!(batch.batch_details[0].bank_reference.as_deref(), Some("CHILD-REF-1"));
-
-    assert_eq!(batch.batch_details[1].amount, Some(Decimal::from_str("-125.50").unwrap()));
     assert_eq!(
-        batch.batch_details[1].counterparty.as_ref().and_then(|c| c.name.as_deref()),
+        batch.batch_details[0].remittance.as_deref(),
+        Some("Invoice 1")
+    );
+    assert_eq!(
+        batch.batch_details[0].end_to_end_id.as_deref(),
+        Some("E2E-1")
+    );
+    assert_eq!(
+        batch.batch_details[0].bank_reference.as_deref(),
+        Some("CHILD-REF-1")
+    );
+
+    assert_eq!(
+        batch.batch_details[1].amount,
+        Some(Decimal::from_str("-125.50").unwrap())
+    );
+    assert_eq!(
+        batch.batch_details[1]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
         Some("Supplier Beta")
     );
     assert_eq!(batch.batch_details[1].mandate_id.as_deref(), Some("MNDT-2"));
     assert_eq!(batch.batch_details[1].purpose_code.as_deref(), Some("SUPP"));
-    assert_eq!(batch.batch_details[1].remittance.as_deref(), Some("Invoice 2"));
+    assert_eq!(
+        batch.batch_details[1].remittance.as_deref(),
+        Some("Invoice 2")
+    );
 
-    assert_eq!(batch.batch_details[2].amount, Some(Decimal::from_str("-74.50").unwrap()));
+    assert_eq!(
+        batch.batch_details[2].amount,
+        Some(Decimal::from_str("-74.50").unwrap())
+    );
     assert_eq!(batch.batch_details[2].end_to_end_id, None); // NOTPROVIDED filtered
     assert_eq!(
-        batch.batch_details[2].counterparty.as_ref().and_then(|c| c.name.as_deref()),
+        batch.batch_details[2]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
         Some("Supplier Gamma")
     );
-    assert_eq!(batch.batch_details[2].remittance.as_deref(), Some("Invoice 3"));
+    assert_eq!(
+        batch.batch_details[2].remittance.as_deref(),
+        Some("Invoice 3")
+    );
 
     // Colliding <AcctSvcrRef> clears booking_id on both duplicates while preserving bank_reference
     assert_eq!(txns[1].booking_id, None);
@@ -385,7 +421,8 @@ fn tag86_parses_full_sepa_catalog_placeholders_and_unstructured_fallback() {
     assert_eq!(cp.name.as_deref(), Some("Dummy Landlord GmbH"));
 
     // Placeholders NOTPROVIDED and NONREF are filtered out
-    let with_placeholders = "166?20EREF+NOTPROVIDED?21KREF+nonref?22MREF+  NotProvided  ?23SVWZ+Actual text?32NONREF";
+    let with_placeholders =
+        "166?20EREF+NOTPROVIDED?21KREF+nonref?22MREF+  NotProvided  ?23SVWZ+Actual text?32NONREF";
     let p2 = parse_tag86(with_placeholders);
     assert_eq!(p2.end_to_end_id, None);
     assert_eq!(p2.customer_reference, None);

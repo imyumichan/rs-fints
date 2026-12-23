@@ -47,12 +47,7 @@ pub fn generate_control_ref() -> String {
 fn format_fints_datetime(ts: Timestamp) -> (String, String) {
     let tz = TimeZone::get("Europe/Berlin").unwrap_or(TimeZone::UTC);
     let zoned = ts.to_zoned(tz);
-    let date = format!(
-        "{:04}{:02}{:02}",
-        zoned.year(),
-        zoned.month(),
-        zoned.day()
-    );
+    let date = format!("{:04}{:02}{:02}", zoned.year(), zoned.month(), zoned.day());
     let time = format!(
         "{:02}{:02}{:02}",
         zoned.hour(),
@@ -416,7 +411,10 @@ mod tests {
         assert_eq!(inner[0].number, 2);
         assert_eq!(
             inner[0].element(0),
-            Some(&Element::group(vec![Element::text("PIN"), Element::text("1")]))
+            Some(&Element::group(vec![
+                Element::text("PIN"),
+                Element::text("1")
+            ]))
         );
         assert_eq!(inner[1].number, 3);
         assert_eq!(inner[2].number, 4);

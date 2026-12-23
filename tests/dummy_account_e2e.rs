@@ -556,7 +556,10 @@ mod http_e2e {
         };
 
         clock.advance(5);
-        let Step::NeedTan { resume: resume_2, .. } = dialog_b.poll(resume_1).await.unwrap() else {
+        let Step::NeedTan {
+            resume: resume_2, ..
+        } = dialog_b.poll(resume_1).await.unwrap()
+        else {
             panic!("expected 3956 pending on first decoupled poll");
         };
         clock.advance(2);
@@ -624,7 +627,11 @@ mod http_e2e {
         let final_state = dialog_b.end().await.unwrap();
         let final_json = final_state.to_json().unwrap();
         let restored_final = SessionState::from_json(&final_json).unwrap();
-        assert!(restored_final.tan_required_learned.contains(&"HKSAL".to_owned()));
+        assert!(
+            restored_final
+                .tan_required_learned
+                .contains(&"HKSAL".to_owned())
+        );
         assert!(bank.all_dialogs_ended());
 
         server_handle.abort();
@@ -701,8 +708,11 @@ mod http_e2e {
 
     #[tokio::test]
     async fn http_supports_ipv6_loopback_when_host_provides_ipv6() {
-        let bank = Arc::new(TestBank::new(TestBankConfig::default().with_blz("10000000")));
-        let Ok((url, server_handle)) = spawn_http_testbank(Arc::clone(&bank), "[::1]:0").await else {
+        let bank = Arc::new(TestBank::new(
+            TestBankConfig::default().with_blz("10000000"),
+        ));
+        let Ok((url, server_handle)) = spawn_http_testbank(Arc::clone(&bank), "[::1]:0").await
+        else {
             // Host environment does not have IPv6 loopback enabled; skip gracefully.
             return;
         };

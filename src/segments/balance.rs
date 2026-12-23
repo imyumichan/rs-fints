@@ -7,9 +7,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FinTSError, Result};
-use crate::segments::{
-    CodecError, deg_components, format_kti, format_ktv, opt_str, req_str,
-};
+use crate::segments::{CodecError, deg_components, format_kti, format_ktv, opt_str, req_str};
 use crate::types::{Account, AccountKey, Blz, Currency, Iban, Money};
 use crate::wire::encoding::decode_iso8859_1_as_bank_text;
 use crate::wire::{Element, RawSegment};
@@ -425,7 +423,10 @@ mod tests {
         let bal = decode_hisal(&segs[0]).unwrap();
         assert_eq!(bal.product_name.as_deref(), Some("Girokonto"));
         assert_eq!(bal.currency.as_str(), "EUR");
-        assert_eq!(bal.booked.money.amount, Decimal::from_str("1234.50").unwrap());
+        assert_eq!(
+            bal.booked.money.amount,
+            Decimal::from_str("1234.50").unwrap()
+        );
         assert_eq!(bal.booked.date, Date::constant(2026, 3, 15));
         assert_eq!(bal.booked.time, Some(Time::constant(10, 30, 0, 0)));
         assert_eq!(
@@ -441,8 +442,12 @@ mod tests {
             Decimal::from_str("1709.50").unwrap()
         );
 
-        let bad_wire = b"HISAL:4:7:3+DE89370400440532013000:BYLADEM1001+Girokonto+EUR+X:bad:EUR:20260315'";
+        let bad_wire =
+            b"HISAL:4:7:3+DE89370400440532013000:BYLADEM1001+Girokonto+EUR+X:bad:EUR:20260315'";
         let bad_segs = tokenize(bad_wire).unwrap();
-        assert!(matches!(decode_hisal(&bad_segs[0]), Err(FinTSError::Codec(_))));
+        assert!(matches!(
+            decode_hisal(&bad_segs[0]),
+            Err(FinTSError::Codec(_))
+        ));
     }
 }

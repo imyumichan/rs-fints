@@ -9,8 +9,11 @@ use rs_fints::{
 use testbank::{TestBank, TestBankConfig};
 
 fn make_client(bank: Arc<TestBank>) -> BankClient {
-    let cfg =
-        BankConfig::new(Blz::new("12030000").unwrap(), "https://testbank.invalid/fints").unwrap();
+    let cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://testbank.invalid/fints",
+    )
+    .unwrap();
     BankClient::builder(
         ProductId::new("TESTPRODUCT1").unwrap(),
         ProductVersion::new("0.1").unwrap(),

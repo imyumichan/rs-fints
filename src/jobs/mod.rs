@@ -23,8 +23,7 @@ use crate::protocol::session::{
 };
 use crate::protocol::tan::{
     TanChallenge, TaskReference, add_wait_secs, build_challenge, extract_9941_rejection,
-    is_9941_retryable, is_decoupled_pending, is_sca_exempt, is_tan_challenge,
-    should_attach_hktan,
+    is_9941_retryable, is_decoupled_pending, is_sca_exempt, is_tan_challenge, should_attach_hktan,
 };
 use crate::protocol::{BankClient, DialogCore, ExchangeResponse};
 use crate::return_code::{Notice, ResponseCodes};
@@ -685,32 +684,27 @@ impl Dialog {
             paused.accounts
         };
 
-        let pending_resume = paused.pending_job.as_ref().map(|job| match job {
-            PendingJobState::Open { tan } => PendingResume::Open(Resume::new(
-                paused.dialog_id.clone(),
-                tan.task_reference.clone(),
-            )),
-            PendingJobState::TanMedia { tan, .. } => PendingResume::TanMedia(Resume::new(
-                paused.dialog_id.clone(),
-                tan.task_reference.clone(),
-            )),
-            PendingJobState::SepaAccounts { tan, .. } => {
-                PendingResume::SepaAccounts(Resume::new(
+        let pending_resume =
+            paused.pending_job.as_ref().map(|job| match job {
+                PendingJobState::Open { tan } => PendingResume::Open(Resume::new(
                     paused.dialog_id.clone(),
                     tan.task_reference.clone(),
-                ))
-            }
-            PendingJobState::Balance { tan, .. } => PendingResume::Balance(Resume::new(
-                paused.dialog_id.clone(),
-                tan.task_reference.clone(),
-            )),
-            PendingJobState::Transactions { tan, .. } => {
-                PendingResume::Transactions(Resume::new(
+                )),
+                PendingJobState::TanMedia { tan, .. } => PendingResume::TanMedia(Resume::new(
                     paused.dialog_id.clone(),
                     tan.task_reference.clone(),
-                ))
-            }
-        });
+                )),
+                PendingJobState::SepaAccounts { tan, .. } => PendingResume::SepaAccounts(
+                    Resume::new(paused.dialog_id.clone(), tan.task_reference.clone()),
+                ),
+                PendingJobState::Balance { tan, .. } => PendingResume::Balance(Resume::new(
+                    paused.dialog_id.clone(),
+                    tan.task_reference.clone(),
+                )),
+                PendingJobState::Transactions { tan, .. } => PendingResume::Transactions(
+                    Resume::new(paused.dialog_id.clone(), tan.task_reference.clone()),
+                ),
+            });
 
         let core = DialogCore::from_paused(
             paused.dialog_id,
@@ -917,9 +911,7 @@ impl Dialog {
         if let Some(upd) = maybe_upd {
             self.upd = Some(upd);
         }
-        if params_changed
-            && let (Some(bpd), Some(upd)) = (&self.bpd, &self.upd)
-        {
+        if params_changed && let (Some(bpd), Some(upd)) = (&self.bpd, &self.upd) {
             self.accounts = accounts_from_upd(bpd, upd);
         }
         Ok(())

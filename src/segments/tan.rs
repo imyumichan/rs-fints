@@ -155,8 +155,10 @@ impl HktanRequest {
             });
         }
 
-        let requires_task_ref = matches!(self.tan_process, TanProcess::Process2 | TanProcess::ProcessS)
-            || self.cancel_order == Some(true);
+        let requires_task_ref = matches!(
+            self.tan_process,
+            TanProcess::Process2 | TanProcess::ProcessS
+        ) || self.cancel_order == Some(true);
         if requires_task_ref
             && self
                 .task_reference
@@ -569,12 +571,19 @@ fn parse_fints_datetime(comps: &[Element]) -> Result<DateTime, CodecError> {
             value: time_raw.to_owned(),
         })?;
 
-    DateTime::new(date.year(), date.month(), date.day(), hour, minute, second, 0).map_err(|_| {
-        CodecError::InvalidField {
-            segment: "HITAN".into(),
-            field: "valid_until",
-            value: format!("{date_raw}:{time_raw}"),
-        }
+    DateTime::new(
+        date.year(),
+        date.month(),
+        date.day(),
+        hour,
+        minute,
+        second,
+        0,
+    )
+    .map_err(|_| CodecError::InvalidField {
+        segment: "HITAN".into(),
+        field: "valid_until",
+        value: format!("{date_raw}:{time_raw}"),
     })
 }
 

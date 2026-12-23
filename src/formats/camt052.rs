@@ -614,10 +614,14 @@ fn parse_status(raw: &str) -> TransactionStatus {
 
 fn parse_camt_decimal(raw: &str, field: &str) -> Result<Decimal> {
     if raw.is_empty() {
-        return Err(FinTSError::Parse(format!("CAMT.052 empty decimal in {field}")));
+        return Err(FinTSError::Parse(format!(
+            "CAMT.052 empty decimal in {field}"
+        )));
     }
     Decimal::from_str(raw).map_err(|err| {
-        FinTSError::Parse(format!("CAMT.052 invalid decimal '{raw}' in {field}: {err}"))
+        FinTSError::Parse(format!(
+            "CAMT.052 invalid decimal '{raw}' in {field}: {err}"
+        ))
     })
 }
 
@@ -642,9 +646,8 @@ fn parse_iso_date(raw: &str) -> Option<Date> {
 }
 
 fn parse_iso_date_strict(raw: &str, field: &str) -> Result<Date> {
-    parse_iso_date(raw).ok_or_else(|| {
-        FinTSError::Parse(format!("CAMT.052 invalid date '{raw}' in {field}"))
-    })
+    parse_iso_date(raw)
+        .ok_or_else(|| FinTSError::Parse(format!("CAMT.052 invalid date '{raw}' in {field}")))
 }
 
 fn local_name(raw: &[u8]) -> Result<String> {
@@ -655,9 +658,8 @@ fn local_name(raw: &[u8]) -> Result<String> {
 
 fn extract_attr(e: &BytesStart<'_>, target: &str) -> Result<Option<String>> {
     for attr_res in e.attributes() {
-        let attr = attr_res.map_err(|err| {
-            FinTSError::Parse(format!("CAMT.052 malformed XML attribute: {err}"))
-        })?;
+        let attr = attr_res
+            .map_err(|err| FinTSError::Parse(format!("CAMT.052 malformed XML attribute: {err}")))?;
         let key = local_name(attr.key.as_ref())?;
         if key == target {
             let val = attr.unescape_value().map_err(|err| {
@@ -670,11 +672,7 @@ fn extract_attr(e: &BytesStart<'_>, target: &str) -> Result<Option<String>> {
 }
 
 fn is_path(stack: &[String], expected: &[&str]) -> bool {
-    stack.len() == expected.len()
-        && stack
-            .iter()
-            .zip(expected.iter())
-            .all(|(a, &b)| a == b)
+    stack.len() == expected.len() && stack.iter().zip(expected.iter()).all(|(a, &b)| a == b)
 }
 
 fn relative_after<'a>(stack: &'a [String], anchor: &str) -> Option<&'a [String]> {

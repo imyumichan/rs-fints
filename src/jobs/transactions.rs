@@ -185,16 +185,18 @@ pub(crate) async fn drive_transactions_loop(
             }
         };
 
-        let (resp, negotiated_hktan_ver) =
-            match dialog.send_order_with_9075_retry(order_code, order_seg).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    if state.pages_fetched > 0 {
-                        return finalize_transactions(dialog, state, Some(err.to_string()));
-                    }
-                    return Err(err);
+        let (resp, negotiated_hktan_ver) = match dialog
+            .send_order_with_9075_retry(order_code, order_seg)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                if state.pages_fetched > 0 {
+                    return finalize_transactions(dialog, state, Some(err.to_string()));
                 }
-            };
+                return Err(err);
+            }
+        };
 
         if let Some(bank_err) = resp.codes.to_bank_error() {
             if state.pages_fetched > 0 {
@@ -227,9 +229,7 @@ pub(crate) async fn resume_transactions_after_tan(
     match ingest_page_response(dialog, &mut state, resp)? {
         PageOutcome::Continue => drive_transactions_loop(dialog, state).await,
         PageOutcome::Done => finalize_transactions(dialog, state, None),
-        PageOutcome::PartialFailure(err_msg) => {
-            finalize_transactions(dialog, state, Some(err_msg))
-        }
+        PageOutcome::PartialFailure(err_msg) => finalize_transactions(dialog, state, Some(err_msg)),
     }
 }
 
@@ -239,9 +239,10 @@ fn ingest_page_response(
     resp: ExchangeResponse,
 ) -> Result<PageOutcome> {
     dialog.apply_response_updates(&resp.segments, &resp.codes)?;
-    state.notices.extend(resp.codes.unconsumed_notices(&[
-        "3040", "3072", "3076", "3920", "3955", "3956", "3957",
-    ]));
+    state.notices.extend(
+        resp.codes
+            .unconsumed_notices(&["3040", "3072", "3076", "3920", "3955", "3956", "3957"]),
+    );
 
     let extract_res: Result<()> = match state.format {
         StatementFormat::Camt052 => {
@@ -363,12 +364,7 @@ fn finalize_transactions(
             error,
         }
     } else if let (Some(from_date), Some(days_stored)) = (state.range.from(), state.days_stored) {
-        let today = dialog
-            .client()
-            .clock()
-            .now()
-            .to_zoned(TimeZone::UTC)
-            .date();
+        let today = dialog.client().clock().now().to_zoned(TimeZone::UTC).date();
         let horizon = today
             .checked_sub(Span::new().days(i64::from(days_stored)))
             .ok();

@@ -103,9 +103,7 @@ pub fn parse_tag86(raw: &str) -> ParsedTag86 {
                     if trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
                         cp.blz = Some(trimmed);
                     } else if (trimmed.len() == 8 || trimmed.len() == 11)
-                        && trimmed
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric())
+                        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
                     {
                         cp.bic = Some(trimmed.to_ascii_uppercase());
                     } else {
@@ -308,10 +306,7 @@ mod tests {
         assert_eq!(parsed.prima_nota.as_deref(), Some("931"));
         assert_eq!(parsed.end_to_end_id.as_deref(), Some("END2END-12345"));
         assert_eq!(parsed.mandate_id.as_deref(), Some("MANDATE-01"));
-        assert_eq!(
-            parsed.creditor_id.as_deref(),
-            Some("DE98ZZZ09999999999")
-        );
+        assert_eq!(parsed.creditor_id.as_deref(), Some("DE98ZZZ09999999999"));
         assert_eq!(
             parsed.remittance.as_deref(),
             Some("Stromabrechnung Januar 2026 Kundennummer 42")

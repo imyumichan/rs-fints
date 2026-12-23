@@ -143,12 +143,7 @@ pub struct RawSegment {
 impl RawSegment {
     /// Construct a new [`RawSegment`] without a reference segment number.
     #[must_use]
-    pub fn new(
-        code: impl Into<String>,
-        number: u16,
-        version: u16,
-        elements: Vec<Element>,
-    ) -> Self {
+    pub fn new(code: impl Into<String>, number: u16, version: u16, elements: Vec<Element>) -> Self {
         Self {
             code: code.into(),
             number,

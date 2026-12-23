@@ -112,7 +112,10 @@ fn golden_wire_bounded_binary_payloads_and_error_cases() {
         "HNVSD",
         999,
         1,
-        vec![Element::binary(Vec::new()), Element::binary(raw_payload.clone())],
+        vec![
+            Element::binary(Vec::new()),
+            Element::binary(raw_payload.clone()),
+        ],
     );
     let wire = serialize(&[seg]).unwrap();
     assert_eq!(wire, b"HNVSD:999:1+@0@+@8@\x00+:'?@\xFF\x01'");
@@ -149,7 +152,12 @@ fn golden_envelope_hnhbk_backpatching_hnhbs_numbering_and_hnsha_pin_vs_pin_tan()
     // 1. One-step PIN-only ("999") with 1 business segment -> HNSHK=2, biz=3, HNSHA=4, HNHBS=5
     let cfg_999 = dummy_envelope_config("999");
     let pin = Pin::new("p+i:n'9?8@7").unwrap();
-    let biz_one = vec![RawSegment::new("HKEND", 99, 1, vec![Element::text("DUMMY-DLG-1")])];
+    let biz_one = vec![RawSegment::new(
+        "HKEND",
+        99,
+        1,
+        vec![Element::text("DUMMY-DLG-1")],
+    )];
     let msg_999 = wrap_pin_tan(&cfg_999, &biz_one, &pin, None).unwrap();
 
     let outer_999 = tokenize(&msg_999).unwrap();
@@ -162,9 +170,18 @@ fn golden_envelope_hnhbk_backpatching_hnhbs_numbering_and_hnsha_pin_vs_pin_tan()
     assert_eq!(outer_999[3].code, "HNHBS");
     assert_eq!(outer_999[3].number, 5);
 
-    let inner_999_bytes = outer_999[2].element(0).and_then(Element::as_binary).unwrap();
+    let inner_999_bytes = outer_999[2]
+        .element(0)
+        .and_then(Element::as_binary)
+        .unwrap();
     let inner_999 = tokenize(inner_999_bytes).unwrap();
-    assert_eq!(inner_999[0].element(0), Some(&Element::group(vec![Element::text("PIN"), Element::text("1")])));
+    assert_eq!(
+        inner_999[0].element(0),
+        Some(&Element::group(vec![
+            Element::text("PIN"),
+            Element::text("1")
+        ]))
+    );
     assert_eq!(inner_999[2].code, "HNSHA");
     assert_eq!(inner_999[2].number, 4);
     // PIN-only HNSHA DE 3 must be simple Element::Text with NO trailing ':' separator
@@ -188,9 +205,18 @@ fn golden_envelope_hnhbk_backpatching_hnhbs_numbering_and_hnsha_pin_vs_pin_tan()
     assert_eq!(outer_922[3].code, "HNHBS");
     assert_eq!(outer_922[3].number, 9);
 
-    let inner_922_bytes = outer_922[2].element(0).and_then(Element::as_binary).unwrap();
+    let inner_922_bytes = outer_922[2]
+        .element(0)
+        .and_then(Element::as_binary)
+        .unwrap();
     let inner_922 = tokenize(inner_922_bytes).unwrap();
-    assert_eq!(inner_922[0].element(0), Some(&Element::group(vec![Element::text("PIN"), Element::text("2")])));
+    assert_eq!(
+        inner_922[0].element(0),
+        Some(&Element::group(vec![
+            Element::text("PIN"),
+            Element::text("2")
+        ]))
+    );
     assert_eq!(inner_922.last().unwrap().number, 8);
     assert_eq!(
         inner_922.last().unwrap().element(2),
@@ -236,27 +262,27 @@ fn golden_hkcaz_escapes_camt_urn_and_honors_kti_national_account_flag() {
 
 fn make_v5_tuple(sf: &str, name: &str, include_field_21: bool) -> Vec<Element> {
     let mut v = vec![
-        Element::text(sf),         // 0 sec_func
-        Element::text("2"),        // 1 tan_process
-        Element::text("chipTAN"),  // 2 tech_id
-        Element::text("HHD"),      // 3 zka_id
-        Element::text("1.4"),      // 4 zka_ver
-        Element::text(name),       // 5 name
-        Element::text("6"),        // 6 max_tan_len
-        Element::text("2"),        // 7 allowed_format
-        Element::text("TAN"),      // 8 text_return_val
-        Element::text("3"),        // 9 max_return_len
-        Element::text("1"),        // 10 multi_tan
-        Element::text("1"),        // 11 tan_time_dlg
-        Element::text("1"),        // 12 tan_list_num
-        Element::text("J"),        // 13 cancel_unused
-        Element::text("J"),        // 14 cancel_allowed
-        Element::text("0"),        // 15 sms_acct_req
-        Element::text("0"),        // 16 order_acct_req
-        Element::text("N"),        // 17 challenge_class_req
-        Element::text("J"),        // 18 challenge_structured
-        Element::text("00"),       // 19 init_mode
-        Element::text("2"),        // 20 tan_medium_req
+        Element::text(sf),        // 0 sec_func
+        Element::text("2"),       // 1 tan_process
+        Element::text("chipTAN"), // 2 tech_id
+        Element::text("HHD"),     // 3 zka_id
+        Element::text("1.4"),     // 4 zka_ver
+        Element::text(name),      // 5 name
+        Element::text("6"),       // 6 max_tan_len
+        Element::text("2"),       // 7 allowed_format
+        Element::text("TAN"),     // 8 text_return_val
+        Element::text("3"),       // 9 max_return_len
+        Element::text("1"),       // 10 multi_tan
+        Element::text("1"),       // 11 tan_time_dlg
+        Element::text("1"),       // 12 tan_list_num
+        Element::text("J"),       // 13 cancel_unused
+        Element::text("J"),       // 14 cancel_allowed
+        Element::text("0"),       // 15 sms_acct_req
+        Element::text("0"),       // 16 order_acct_req
+        Element::text("N"),       // 17 challenge_class_req
+        Element::text("J"),       // 18 challenge_structured
+        Element::text("00"),      // 19 init_mode
+        Element::text("2"),       // 20 tan_medium_req
     ];
     if include_field_21 {
         v.push(Element::text("5")); // 21 supported_media_num
@@ -333,7 +359,12 @@ fn golden_multi_method_fi_shaped_hitans_v5_v6_v7_with_truncated_final_tuples() {
         "HITANS",
         10,
         5,
-        vec![Element::text("1"), Element::text("1"), Element::text("0"), Element::group(v5_comps)],
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(v5_comps),
+        ],
     );
     let v5_wire = serialize(&[v5_seg]).unwrap();
     let v5 = decode_hitans(&tokenize(&v5_wire).unwrap()[0]).unwrap();
@@ -353,7 +384,12 @@ fn golden_multi_method_fi_shaped_hitans_v5_v6_v7_with_truncated_final_tuples() {
         "HITANS",
         10,
         5,
-        vec![Element::text("1"), Element::text("1"), Element::text("0"), Element::group(v5_short)],
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(v5_short),
+        ],
     );
     assert!(decode_hitans(&v5_bad).is_err());
 
@@ -365,7 +401,12 @@ fn golden_multi_method_fi_shaped_hitans_v5_v6_v7_with_truncated_final_tuples() {
         "HITANS",
         11,
         6,
-        vec![Element::text("1"), Element::text("1"), Element::text("0"), Element::group(v6_comps)],
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(v6_comps),
+        ],
     );
     let v6_wire = serialize(&[v6_seg]).unwrap();
     let v6 = decode_hitans(&tokenize(&v6_wire).unwrap()[0]).unwrap();
@@ -392,7 +433,12 @@ fn golden_multi_method_fi_shaped_hitans_v5_v6_v7_with_truncated_final_tuples() {
         "HITANS",
         11,
         6,
-        vec![Element::text("1"), Element::text("1"), Element::text("0"), Element::group(v6_short)],
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(v6_short),
+        ],
     );
     assert!(decode_hitans(&v6_bad).is_err());
 
@@ -410,7 +456,12 @@ fn golden_multi_method_fi_shaped_hitans_v5_v6_v7_with_truncated_final_tuples() {
         "HITANS",
         12,
         7,
-        vec![Element::text("1"), Element::text("1"), Element::text("0"), Element::group(v7_comps)],
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(v7_comps),
+        ],
     );
     let v7_wire = serialize(&[v7_seg]).unwrap();
     let v7 = decode_hitans(&tokenize(&v7_wire).unwrap()[0]).unwrap();
@@ -443,7 +494,12 @@ fn golden_multi_method_fi_shaped_hitans_v5_v6_v7_with_truncated_final_tuples() {
         "HITANS",
         12,
         7,
-        vec![Element::text("1"), Element::text("1"), Element::text("0"), Element::group(v7_short)],
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(v7_short),
+        ],
     );
     assert!(decode_hitans(&v7_bad).is_err());
 }
@@ -472,15 +528,20 @@ fn return_code_priority_matrix_covers_all_tiers_and_categories() {
     }
 
     // Tier 2: 9391 beats specific segment, specific message, 9340, and generics
-    let wire_t2 = b"HIRMG:2:2+9050::Msg+9040::Temp'HIRMS:3:2:3+9210::SegErr+9340::Sig+9391::BadSysId'";
+    let wire_t2 =
+        b"HIRMG:2:2+9050::Msg+9040::Temp'HIRMS:3:2:3+9210::SegErr+9340::Sig+9391::BadSysId'";
     let rc_t2 = ResponseCodes::parse(&tokenize(wire_t2).unwrap()).unwrap();
     assert_eq!(rc_t2.primary_error().unwrap().code, "9391");
-    assert_eq!(rc_t2.primary_error().unwrap().category(), ErrorCategory::InvalidSystemId);
+    assert_eq!(
+        rc_t2.primary_error().unwrap().category(),
+        ErrorCategory::InvalidSystemId
+    );
 
     // Tier 3: Specific segment 9xxx beats specific message 9xxx, 9340, and generics (and enriches order_code)
     let wire_t3 = b"HIRMG:2:2+9050::Msg+9000::Unknown'HIRMS:3:2:4+9340::Sig+9075::SCA'";
     let orders = HashMap::from([(4u16, "HKSAL".to_owned())]);
-    let rc_t3 = ResponseCodes::parse_with_request_orders(&tokenize(wire_t3).unwrap(), &orders).unwrap();
+    let rc_t3 =
+        ResponseCodes::parse_with_request_orders(&tokenize(wire_t3).unwrap(), &orders).unwrap();
     let p3 = rc_t3.primary_error().unwrap();
     assert_eq!(p3.code, "9075");
     assert_eq!(p3.category(), ErrorCategory::ScaRequired);
@@ -496,7 +557,10 @@ fn return_code_priority_matrix_covers_all_tiers_and_categories() {
     let wire_t4 = b"HIRMG:2:2+9050::Msg+9000::Unknown'HIRMS:3:2:3+9340::Sig+9010::Gen'";
     let rc_t4 = ResponseCodes::parse(&tokenize(wire_t4).unwrap()).unwrap();
     assert_eq!(rc_t4.primary_error().unwrap().code, "9000");
-    assert_eq!(rc_t4.primary_error().unwrap().category(), ErrorCategory::OutcomeUnknown);
+    assert_eq!(
+        rc_t4.primary_error().unwrap().category(),
+        ErrorCategory::OutcomeUnknown
+    );
 
     // Tier 5: 9340 beats generic 9010/9050/9800
     let wire_t5 = b"HIRMG:2:2+9050::Msg+9800::Abort'HIRMS:3:2:3+9010::Gen+9340::Sig'";
@@ -529,17 +593,19 @@ fn fail_closed_on_missing_or_malformed_hirmg_hirms_and_envelope() {
     ] {
         let segs = tokenize(bad_wire).unwrap();
         assert!(
-            matches!(ResponseCodes::parse(&segs), Err(FinTSError::InvalidResponse(_))),
+            matches!(
+                ResponseCodes::parse(&segs),
+                Err(FinTSError::InvalidResponse(_))
+            ),
             "expected InvalidResponse for {}",
             String::from_utf8_lossy(bad_wire)
         );
     }
 
     // 1xxx and 2xxx informational codes (e.g., 1040 BPD updated) parse as Success, not 3xxx notices or errors
-    let info_segs = tokenize(
-        b"HIRMG:2:2+0010::OK'HIRMS:3:2:3+1040::BPD aktualisiert+2010::Informational'",
-    )
-    .unwrap();
+    let info_segs =
+        tokenize(b"HIRMG:2:2+0010::OK'HIRMS:3:2:3+1040::BPD aktualisiert+2010::Informational'")
+            .unwrap();
     let info_rc = ResponseCodes::parse(&info_segs).unwrap();
     assert!(info_rc.primary_error().is_none());
     assert!(info_rc.unconsumed_notices(&[]).is_empty());

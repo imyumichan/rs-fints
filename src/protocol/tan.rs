@@ -159,9 +159,7 @@ pub fn build_challenge(
     now: Timestamp,
 ) -> Result<TanChallenge> {
     let raw_ref = hitan.task_reference.as_deref().ok_or_else(|| {
-        FinTSError::InvalidResponse(
-            "HITAN segment missing task_reference for TAN challenge".into(),
-        )
+        FinTSError::InvalidResponse("HITAN segment missing task_reference for TAN challenge".into())
     })?;
     let task_reference = TaskReference::new(raw_ref)?;
 
@@ -293,10 +291,8 @@ mod tests {
     #[test]
     fn should_attach_hktan_respects_pin_only_overrides_learned_hipins_and_hkidn() {
         let bpd = make_bpd();
-        let mut session = SessionState::new(
-            Blz::new("12030000").unwrap(),
-            UserId::new("alice").unwrap(),
-        );
+        let mut session =
+            SessionState::new(Blz::new("12030000").unwrap(), UserId::new("alice").unwrap());
         let pin_only = SecurityFunction::pin_only();
         let two_step = SecurityFunction::new("921").unwrap();
 

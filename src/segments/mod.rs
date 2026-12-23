@@ -252,7 +252,10 @@ mod tests {
         let bic = Bic::new("BYLADEM1001").unwrap();
 
         let ktv_seg = RawSegment::new("TEST", 3, 1, vec![format_ktv(&blz, "123456", None)]);
-        assert_eq!(serialize(&[ktv_seg]).unwrap(), b"TEST:3:1+123456::280:12030000'");
+        assert_eq!(
+            serialize(&[ktv_seg]).unwrap(),
+            b"TEST:3:1+123456::280:12030000'"
+        );
 
         let kti_no_nat = RawSegment::new(
             "TEST",

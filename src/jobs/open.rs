@@ -8,15 +8,15 @@ use crate::error::{FinTSError, OrderKind, Result};
 use crate::jobs::{Completed, Dialog, Resume, Step};
 use crate::protocol::params::{Bpd, TanMedium, Upd, accounts_from_upd};
 use crate::protocol::session::{PendingJobState, PendingTanMeta, SessionState};
-use crate::protocol::tan::{
-    build_challenge, is_sca_exempt, is_tan_challenge, should_attach_hktan,
-};
+use crate::protocol::tan::{build_challenge, is_sca_exempt, is_tan_challenge, should_attach_hktan};
 use crate::protocol::{BankClient, DialogCore, ExchangeResponse};
 use crate::return_code::ResponseCodes;
 use crate::segments::dialog::{decode_hisyn, encode_hkidn, encode_hksyn, encode_hkvvb};
 use crate::segments::tan::{HktabRequest, HktanRequest, decode_hitab, decode_hitan};
 use crate::segments::transactions::{SepaAccount, decode_hispa, encode_hkspa};
-use crate::types::{Account, AccountCapabilities, AccountKey, Credentials, SecurityFunction, SystemId};
+use crate::types::{
+    Account, AccountCapabilities, AccountKey, Credentials, SecurityFunction, SystemId,
+};
 use crate::wire::RawSegment;
 
 const BPD_SEGMENT_CODES: &[&str] = &[

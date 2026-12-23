@@ -373,12 +373,7 @@ pub fn decode_hikaz(seg: &RawSegment) -> Result<HikazResponse> {
 
 fn opt_date_elem(date: Option<Date>) -> Element {
     date.map_or(Element::Empty, |d| {
-        Element::text(format!(
-            "{:04}{:02}{:02}",
-            d.year(),
-            d.month(),
-            d.day()
-        ))
+        Element::text(format!("{:04}{:02}{:02}", d.year(), d.month(), d.day()))
     })
 }
 
@@ -467,7 +462,10 @@ mod tests {
         );
         let bytes = serialize(&[hicaz_deg]).unwrap();
         let parsed = decode_hicaz(&tokenize(&bytes).unwrap()[0]).unwrap();
-        assert_eq!(parsed.booked_xmls, vec![b"<doc1/>".to_vec(), b"<doc2/>".to_vec()]);
+        assert_eq!(
+            parsed.booked_xmls,
+            vec![b"<doc1/>".to_vec(), b"<doc2/>".to_vec()]
+        );
         assert_eq!(parsed.pending_xml, Some(b"<pend/>".to_vec()));
 
         // Single-blob DE (no DEG wrapper)
@@ -490,7 +488,8 @@ mod tests {
     #[test]
     fn encodes_hkkaz_and_decodes_hikaz() {
         let acct = sample_account();
-        let mut s6 = encode_hkkaz(6, &acct, false, DateRange::unbounded(), None, Some("TD2")).unwrap();
+        let mut s6 =
+            encode_hkkaz(6, &acct, false, DateRange::unbounded(), None, Some("TD2")).unwrap();
         s6.number = 3;
         assert_eq!(
             serialize(&[s6]).unwrap(),

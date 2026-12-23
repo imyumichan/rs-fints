@@ -17,8 +17,11 @@ use testbank::{
 };
 
 fn make_client(transport: Arc<dyn Transport>) -> BankClient {
-    let cfg =
-        BankConfig::new(Blz::new("12030000").unwrap(), "https://testbank.invalid/fints").unwrap();
+    let cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://testbank.invalid/fints",
+    )
+    .unwrap();
     BankClient::builder(
         ProductId::new("TESTPRODUCT1").unwrap(),
         ProductVersion::new("0.1").unwrap(),
@@ -131,7 +134,10 @@ async fn records_masks_and_replays_full_camt_and_mt940_flows_offline() {
     let Step::Done(live_balance) = dialog.balance(&acct).await.unwrap() else {
         panic!("unexpected TAN on HKSAL");
     };
-    assert_eq!(live_balance.value.booked.money.amount.to_string(), "1500.25");
+    assert_eq!(
+        live_balance.value.booked.money.amount.to_string(),
+        "1500.25"
+    );
 
     let Step::Done(live_camt) = dialog
         .transactions(&acct, DateRange::unbounded(), FetchOptions::default())
@@ -188,7 +194,10 @@ async fn records_masks_and_replays_full_camt_and_mt940_flows_offline() {
     ];
 
     for secret in secrets {
-        assert!(!trace_json.contains(secret), "secret leaked in JSON: {secret}");
+        assert!(
+            !trace_json.contains(secret),
+            "secret leaked in JSON: {secret}"
+        );
     }
     for (idx, ex) in trace.exchanges.iter().enumerate() {
         let req_str = String::from_utf8_lossy(&ex.request_bytes().unwrap()).into_owned();
@@ -257,14 +266,21 @@ async fn records_masks_and_replays_full_camt_and_mt940_flows_offline() {
     );
 
     let Step::Done(replay_camt) = replay_dialog
-        .transactions(&replay_acct, DateRange::unbounded(), FetchOptions::default())
+        .transactions(
+            &replay_acct,
+            DateRange::unbounded(),
+            FetchOptions::default(),
+        )
         .await
         .unwrap()
     else {
         panic!("unexpected TAN on replayed HKCAZ");
     };
     assert_eq!(replay_camt.value.transactions.len(), 1);
-    assert_eq!(replay_camt.value.transactions[0].amount.to_string(), "-10.00");
+    assert_eq!(
+        replay_camt.value.transactions[0].amount.to_string(),
+        "-10.00"
+    );
 
     let Step::Done(replay_mt940) = replay_dialog
         .transactions(&replay_acct, DateRange::unbounded(), mt940_opts)
@@ -274,7 +290,10 @@ async fn records_masks_and_replays_full_camt_and_mt940_flows_offline() {
         panic!("unexpected TAN on replayed HKKAZ");
     };
     assert_eq!(replay_mt940.value.transactions.len(), 1);
-    assert_eq!(replay_mt940.value.transactions[0].amount.to_string(), "-10.00");
+    assert_eq!(
+        replay_mt940.value.transactions[0].amount.to_string(),
+        "-10.00"
+    );
 
     replay_dialog.end().await.unwrap();
 
@@ -305,8 +324,8 @@ async fn replay_transport_rejects_segment_mismatch_and_exhaustion() {
     assert!(err.message.contains("mismatch"), "got: {}", err.message);
 
     // Consuming remaining exchange and calling once more reports exhaustion
-    let empty_replay = ReplayTransport::from_json(r#"{"format":"rs-fints-trace/1","exchanges":[]}"#)
-        .unwrap();
+    let empty_replay =
+        ReplayTransport::from_json(r#"{"format":"rs-fints-trace/1","exchanges":[]}"#).unwrap();
     let err2 = empty_replay
         .exchange("https://testbank.invalid/fints", wrong_req)
         .await
@@ -377,11 +396,7 @@ async fn records_masks_and_replays_multipage_camt_split_mt940_hitab_decoupled_pu
         :61:2603120312D654,32NMSCCANARYCUST//CANARYMTREF\r\n\
         :86:166?00LASTSCHRIFT?20SVWZ+Canary Split Narrative Middle?32Canary MT940 Counterparty\r\n\
         :62F:C260312EUR3913,57\r\n-\r\n";
-    let split_at = full_mt940
-        .windows(5)
-        .position(|w| w == b"Split")
-        .unwrap()
-        + 5;
+    let split_at = full_mt940.windows(5).position(|w| w == b"Split").unwrap() + 5;
     let mt_chunk_1 = full_mt940[..split_at].to_vec();
     let mt_chunk_2 = full_mt940[split_at..].to_vec();
 
@@ -541,7 +556,10 @@ async fn records_masks_and_replays_multipage_camt_split_mt940_hitab_decoupled_pu
     ];
 
     for canary in canaries {
-        assert!(!trace_json.contains(canary), "canary leaked in JSON: {canary}");
+        assert!(
+            !trace_json.contains(canary),
+            "canary leaked in JSON: {canary}"
+        );
     }
     for (idx, ex) in trace.exchanges.iter().enumerate() {
         let req_str = String::from_utf8_lossy(&ex.request_bytes().unwrap()).into_owned();
@@ -609,7 +627,11 @@ async fn records_masks_and_replays_multipage_camt_split_mt940_hitab_decoupled_pu
 
     let replay_acct = replay_dialog.accounts()[0].clone();
     let Step::Done(replay_camt) = replay_dialog
-        .transactions(&replay_acct, DateRange::unbounded(), FetchOptions::default())
+        .transactions(
+            &replay_acct,
+            DateRange::unbounded(),
+            FetchOptions::default(),
+        )
         .await
         .unwrap()
     else {
@@ -903,10 +925,22 @@ async fn records_and_redacts_expanded_pii_and_product_id_canaries_across_segment
         }
     }
 
-    assert!(saw_masked_product_id, "expected HKVVB product ID masked to PRODUCT_ID");
-    assert!(saw_redacted_challenge, "expected HITAN challenge masked to REDACTED CHALLENGE");
-    assert!(saw_nochallenge, "expected literal 'nochallenge' preserved in HITAN DE 4");
-    assert!(saw_preserved_hksal_order, "expected standard HIUPD allowed-order DEG HKSAL:1 preserved");
+    assert!(
+        saw_masked_product_id,
+        "expected HKVVB product ID masked to PRODUCT_ID"
+    );
+    assert!(
+        saw_redacted_challenge,
+        "expected HITAN challenge masked to REDACTED CHALLENGE"
+    );
+    assert!(
+        saw_nochallenge,
+        "expected literal 'nochallenge' preserved in HITAN DE 4"
+    );
+    assert!(
+        saw_preserved_hksal_order,
+        "expected standard HIUPD allowed-order DEG HKSAL:1 preserved"
+    );
 }
 
 proptest! {

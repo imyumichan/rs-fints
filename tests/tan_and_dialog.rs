@@ -289,7 +289,11 @@ async fn open_decoupled_pushtan_polls_with_process_s_then_approves() {
         .filter(|r| r.business_segments == vec!["HKTAN"])
         .collect();
     assert_eq!(poll_reqs.len(), 3);
-    assert!(poll_reqs.iter().all(|r| r.hktan_process.as_deref() == Some("S")));
+    assert!(
+        poll_reqs
+            .iter()
+            .all(|r| r.hktan_process.as_deref() == Some("S"))
+    );
 }
 
 #[tokio::test]
@@ -331,7 +335,10 @@ async fn decoupled_poll_enforces_max_polls_before_sending() {
 
     let count_before = bank.recorded_requests().len();
     let err = dialog.poll(r2).await.unwrap_err();
-    assert!(matches!(err, FinTSError::DecoupledMaxPolls { max_polls: 2 }));
+    assert!(matches!(
+        err,
+        FinTSError::DecoupledMaxPolls { max_polls: 2 }
+    ));
     // Must NOT have sent a wire request when max_polls was already reached!
     assert_eq!(bank.recorded_requests().len(), count_before);
 
@@ -363,7 +370,10 @@ async fn cancel_pending_tan_sends_hktan_cancel_or_reports_not_supported() {
     let Step::NeedTan { resume, .. } = step else {
         panic!("expected Step::NeedTan");
     };
-    assert_eq!(dialog.cancel(resume).await.unwrap(), CancelOutcome::Cancelled);
+    assert_eq!(
+        dialog.cancel(resume).await.unwrap(),
+        CancelOutcome::Cancelled
+    );
     dialog.end().await.unwrap();
     assert!(bank.all_dialogs_ended());
 
@@ -553,7 +563,9 @@ async fn fetch_tan_media_discovers_devices_without_medium_in_hktan_and_handles_m
 #[tokio::test]
 async fn open_applies_bank_profile_direct_pin_only_and_user_id_rule() {
     // 1. ING profile (50010517): DirectPinOnly ("999"), no HKTAN on HKIDN
-    let ing_bank = Arc::new(TestBank::new(TestBankConfig::default().with_blz("50010517")));
+    let ing_bank = Arc::new(TestBank::new(
+        TestBankConfig::default().with_blz("50010517"),
+    ));
     let clock = Arc::new(FakeClock::new(1_700_000_000));
     let ing_client = make_client(
         Arc::clone(&ing_bank),
@@ -561,7 +573,10 @@ async fn open_applies_bank_profile_direct_pin_only_and_user_id_rule() {
         "https://ing.invalid/fints",
         Arc::clone(&clock),
     );
-    let creds = Credentials::new(UserId::new("1234567890").unwrap(), Pin::new("12345").unwrap());
+    let creds = Credentials::new(
+        UserId::new("1234567890").unwrap(),
+        Pin::new("12345").unwrap(),
+    );
     let ing_state = sync_and_select(&ing_client, &creds, "50010517", "921", None).await;
     let (ing_dialog, step) = open(&ing_client, &creds, &ing_state).await.unwrap();
     assert!(matches!(step, Step::Done(_)));
@@ -575,7 +590,9 @@ async fn open_applies_bank_profile_direct_pin_only_and_user_id_rule() {
     assert_eq!(ing_open_req.security_function, "999");
 
     // 2. Consorsbank profile (70120400): appends "001" to 9/10-digit user IDs
-    let consors_bank = Arc::new(TestBank::new(TestBankConfig::default().with_blz("70120400")));
+    let consors_bank = Arc::new(TestBank::new(
+        TestBankConfig::default().with_blz("70120400"),
+    ));
     let consors_client = make_client(
         Arc::clone(&consors_bank),
         "70120400",

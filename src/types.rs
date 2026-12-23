@@ -592,11 +592,7 @@ pub enum AccountKey {
 impl AccountKey {
     /// Construct a normalized [`AccountKey::National`], stripping leading zeros from `number`
     /// while preserving `"0"`.
-    pub fn national(
-        blz: Blz,
-        number: impl AsRef<str>,
-        subaccount: Option<String>,
-    ) -> Result<Self> {
+    pub fn national(blz: Blz, number: impl AsRef<str>, subaccount: Option<String>) -> Result<Self> {
         let normalized = normalize_account_number(number.as_ref());
         if normalized.is_empty() {
             return Err(FinTSError::InvalidConfig(

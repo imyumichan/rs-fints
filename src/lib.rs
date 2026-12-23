@@ -65,14 +65,14 @@ pub use secret::{Pin, Tan};
 pub use segments::balance::{AccountBalance, BalanceEntry};
 pub use segments::tan::{TanMedia, TanProcess};
 pub use segments::transactions::SepaAccount;
-#[cfg(feature = "http")]
-pub use transport::HttpTransport;
-pub use transport::{BoxFuture, Transport};
 #[cfg(feature = "trace")]
 pub use trace::{
     MaskedExchange, MaskedTrace, RecordingTransport, ReplayTransport, TRACE_FORMAT, TraceMasker,
     mask_fints_message,
 };
+#[cfg(feature = "http")]
+pub use transport::HttpTransport;
+pub use transport::{BoxFuture, Transport};
 pub use types::{
     Account, AccountCapabilities, AccountKey, Bic, Blz, Clock, Credentials, Currency, DateRange,
     Iban, Money, ProductId, ProductVersion, SecurityFunction, SystemClock, SystemId, UserId,

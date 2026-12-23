@@ -104,9 +104,9 @@ impl MaskedExchange {
 
     /// Decode the masked response wire bytes from [`Self::response_b64`].
     pub fn response_bytes(&self) -> Result<Vec<u8>> {
-        STANDARD.decode(&self.response_b64).map_err(|err| {
-            FinTSError::StateFormat(format!("invalid response_b64 in trace: {err}"))
-        })
+        STANDARD
+            .decode(&self.response_b64)
+            .map_err(|err| FinTSError::StateFormat(format!("invalid response_b64 in trace: {err}")))
     }
 }
 
@@ -589,7 +589,9 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
                 let raw = e
                     .unescape()
                     .map_err(|err| FinTSError::Parse(format!("CAMT XML unescape error: {err}")))?;
-                if let Some(masked) = mask_xml_text_for_tag(stack.last().map(String::as_str), &raw, masker) {
+                if let Some(masked) =
+                    mask_xml_text_for_tag(stack.last().map(String::as_str), &raw, masker)
+                {
                     writer
                         .write_event(Event::Text(BytesText::new(&masked)))
                         .map_err(xml_write_err)?;
@@ -809,17 +811,18 @@ fn mask_mt940_tag61(body: &str, masker: &mut TraceMasker) -> String {
         pos += 1;
     }
 
-    let tx_type = if pos + 4 <= line.len() && line.is_char_boundary(pos) && line.is_char_boundary(pos + 4) {
-        let code = &line[pos..pos + 4];
-        pos += 4;
-        if code.bytes().all(|c| c.is_ascii_alphanumeric()) {
-            code
+    let tx_type =
+        if pos + 4 <= line.len() && line.is_char_boundary(pos) && line.is_char_boundary(pos + 4) {
+            let code = &line[pos..pos + 4];
+            pos += 4;
+            if code.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                code
+            } else {
+                "NMSC"
+            }
         } else {
             "NMSC"
-        }
-    } else {
-        "NMSC"
-    };
+        };
 
     let rest = if pos <= line.len() && line.is_char_boundary(pos) {
         &line[pos..]
@@ -1013,10 +1016,7 @@ impl ReplayTransport {
     /// Number of recorded exchanges still waiting to be replayed.
     #[must_use]
     pub fn remaining(&self) -> usize {
-        self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -1183,8 +1183,7 @@ mod tests {
             assert!(!masked_str.contains(secret), "leaked secret: {secret}");
         }
 
-        let txns =
-            parse_camt052(&masked, false, BookingIdSource::CamtEntryAcctSvcrRef).unwrap();
+        let txns = parse_camt052(&masked, false, BookingIdSource::CamtEntryAcctSvcrRef).unwrap();
         assert_eq!(txns.len(), 1);
         assert_eq!(txns[0].amount.to_string(), "-10.00");
         assert_eq!(txns[0].currency.as_ref().map(|c| c.as_str()), Some("EUR"));
