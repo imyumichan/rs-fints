@@ -130,6 +130,8 @@ pub struct Bpd {
     pub hipins: Option<Hipins>,
     /// Sorted list of all `HITANS` segment versions offered by the bank.
     pub hitans_versions: Vec<u16>,
+    /// Per-security-function sorted list of `HITANS` versions advertising each method.
+    hitans_versions_by_method: HashMap<SecurityFunction, Vec<u16>>,
     /// Two-step TAN methods offered by the bank (preferring highest `HITANS` version per code).
     pub tan_methods: Vec<TanMethod>,
     /// Decoded `HISPAS` segments.
@@ -161,6 +163,7 @@ impl Bpd {
 
         let mut hipins = None;
         let mut hitans_versions = Vec::new();
+        let mut hitans_versions_by_method: HashMap<SecurityFunction, Vec<u16>> = HashMap::new();
         let mut method_by_sf: HashMap<SecurityFunction, TanMethod> = HashMap::new();
         let mut method_order: Vec<SecurityFunction> = Vec::new();
         let mut hispas = Vec::new();
@@ -190,6 +193,10 @@ impl Bpd {
                     for raw_method in h.methods {
                         let method = TanMethod::from(raw_method);
                         let sf = method.sec_func.clone();
+                        let versions = hitans_versions_by_method.entry(sf.clone()).or_default();
+                        if !versions.contains(&method.hitans_version) {
+                            versions.push(method.hitans_version);
+                        }
                         match method_by_sf.get(&sf) {
                             Some(existing) if existing.hitans_version >= method.hitans_version => {}
                             Some(_) => {
@@ -223,6 +230,9 @@ impl Bpd {
         }
 
         hitans_versions.sort_unstable();
+        for versions in hitans_versions_by_method.values_mut() {
+            versions.sort_unstable();
+        }
         let tan_methods = method_order
             .into_iter()
             .filter_map(|sf| method_by_sf.remove(&sf))
@@ -238,6 +248,7 @@ impl Bpd {
             max_timeout: hibpa.max_timeout,
             hipins,
             hitans_versions,
+            hitans_versions_by_method,
             tan_methods,
             hispas,
             hisals,
@@ -289,6 +300,30 @@ impl Bpd {
             .ok_or(FinTSError::VersionMismatch {
                 order,
                 offered,
+                implemented,
+            })
+    }
+
+    /// Negotiate the highest `HKTAN` segment version (`6` or `7`) supported by both `rs-fints`
+    /// and the `HITANS` segments advertising `sec_func`.
+    ///
+    /// Returns [`FinTSError::VersionMismatch`] if `sec_func` exists only in `HITANS <= 5`.
+    /// Falls back to [`Self::negotiate_version`] for [`OrderKind::Tan`] only when `sec_func`
+    /// is absent from the bank's BPD.
+    pub fn negotiate_hktan_version(&self, sec_func: &SecurityFunction) -> Result<u16> {
+        let Some(offered) = self.hitans_versions_by_method.get(sec_func) else {
+            return self.negotiate_version(OrderKind::Tan);
+        };
+
+        let implemented = vec![6, 7];
+        offered
+            .iter()
+            .copied()
+            .filter(|v| implemented.contains(v))
+            .max()
+            .ok_or_else(|| FinTSError::VersionMismatch {
+                order: OrderKind::Tan,
+                offered: offered.clone(),
                 implemented,
             })
     }

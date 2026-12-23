@@ -56,11 +56,12 @@ pub async fn synchronise(
         .user_id_rule
         .apply(creds.effective_customer_id());
 
+    let (bpd_version, upd_version) = effective_param_versions(state);
     let segments = [
         encode_hkidn(client.blz(), &wire_customer_id, &SystemId::unassigned()),
         encode_hkvvb(
-            state.bpd_version,
-            state.upd_version,
+            bpd_version,
+            upd_version,
             client.product_id(),
             client.product_version(),
         ),
@@ -138,11 +139,12 @@ pub async fn open(
         .user_id_rule
         .apply(creds.effective_customer_id());
 
+    let (bpd_version, upd_version) = effective_param_versions(state);
     let mut segments = vec![
         encode_hkidn(client.blz(), &wire_customer_id, &state.system_id),
         encode_hkvvb(
-            state.bpd_version,
-            state.upd_version,
+            bpd_version,
+            upd_version,
             client.product_id(),
             client.product_version(),
         ),
@@ -157,7 +159,7 @@ pub async fn open(
     );
     let negotiated_hktan_ver = if attach_hktan {
         let bpd = cached_bpd.as_ref().ok_or(FinTSError::NoBpd)?;
-        let hktan_ver = bpd.negotiate_version(OrderKind::Tan)?;
+        let hktan_ver = bpd.negotiate_hktan_version(&sec_func)?;
         let tan_method = bpd.tan_method(&sec_func);
         let tan_medium_name = if tan_method.is_none_or(|m| m.allows_tan_medium()) {
             state.tan_medium.clone()
@@ -290,11 +292,12 @@ pub async fn fetch_tan_media(
         .user_id_rule
         .apply(creds.effective_customer_id());
 
+    let (bpd_version, upd_version) = effective_param_versions(state);
     let mut segments = vec![
         encode_hkidn(client.blz(), &wire_customer_id, &state.system_id),
         encode_hkvvb(
-            state.bpd_version,
-            state.upd_version,
+            bpd_version,
+            upd_version,
             client.product_id(),
             client.product_version(),
         ),
@@ -302,7 +305,7 @@ pub async fn fetch_tan_media(
     ];
 
     if !security_function.is_pin_only() {
-        let hktan_ver = bpd.negotiate_version(OrderKind::Tan)?;
+        let hktan_ver = bpd.negotiate_hktan_version(security_function)?;
         // Never include tan_medium_name during HKTAB discovery.
         segments.push(HktanRequest::process_4(hktan_ver, "HKTAB", None).encode()?);
     }
@@ -539,4 +542,20 @@ fn extract_upd_segments(segments: &[RawSegment]) -> Vec<RawSegment> {
         .filter(|s| matches!(s.code.as_str(), "HIUPA" | "HIUPD"))
         .cloned()
         .collect()
+}
+
+/// Only report cached BPD/UPD versions in `HKVVB` when their corresponding wire payloads exist,
+/// so the bank never skips transmitting missing parameter data.
+fn effective_param_versions(state: &SessionState) -> (u32, u32) {
+    let bpd_version = if state.bpd_wire.is_some() {
+        state.bpd_version
+    } else {
+        0
+    };
+    let upd_version = if state.upd_wire.is_some() {
+        state.upd_version
+    } else {
+        0
+    };
+    (bpd_version, upd_version)
 }

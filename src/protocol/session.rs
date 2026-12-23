@@ -380,6 +380,9 @@ pub struct PausedDialog {
     pub security_function: SecurityFunction,
     /// Latest [`SessionState`] snapshot (with UPD v0 excluded).
     pub session_state: SessionState,
+    /// Active dialog accounts (preserving `HKSPA`-enriched and dialog-only UPD v0 accounts).
+    #[serde(default)]
+    pub accounts: Vec<Account>,
     /// Optional paused job awaiting TAN submission or decoupled approval.
     pub pending_job: Option<PendingJobState>,
     /// Timestamp of the last completed message exchange on this dialog.
@@ -450,6 +453,7 @@ impl fmt::Debug for PausedDialog {
             .field("next_message_number", &self.next_message_number)
             .field("security_function", &self.security_function)
             .field("session_state", &self.session_state)
+            .field("accounts_count", &self.accounts.len())
             .field("has_pending_job", &self.pending_job.is_some())
             .field("last_activity_at", &self.last_activity_at)
             .field("expires_at", &self.expires_at)
@@ -521,6 +525,7 @@ mod tests {
             next_message_number: 2,
             security_function: SecurityFunction::new("921").unwrap(),
             session_state: session,
+            accounts: Vec::new(),
             pending_job: Some(PendingJobState::Open {
                 tan: PendingTanMeta {
                     task_reference: TaskReference::new("TASK-42").unwrap(),

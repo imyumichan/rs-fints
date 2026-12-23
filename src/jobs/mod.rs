@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 
 use jiff::Timestamp;
 
-use crate::error::{FinTSError, OrderKind, Result};
+use crate::error::{FinTSError, Result};
 use crate::formats::StatementResult;
 use crate::jobs::balance::finalize_balance_response;
 use crate::jobs::open::{
@@ -23,7 +23,7 @@ use crate::protocol::session::{
 };
 use crate::protocol::tan::{
     TanChallenge, TaskReference, add_wait_secs, build_challenge, extract_9941_rejection,
-    is_9075_retryable, is_9941_retryable, is_decoupled_pending, is_sca_exempt, is_tan_challenge,
+    is_9941_retryable, is_decoupled_pending, is_sca_exempt, is_tan_challenge,
     should_attach_hktan,
 };
 use crate::protocol::{BankClient, DialogCore, ExchangeResponse};
@@ -397,6 +397,14 @@ impl Dialog {
                 && hitan.task_reference.is_some()
             {
                 let mut refreshed = build_challenge(&hitan, &resp.codes, tan_method, now)?;
+                let prev = &pending.tan().challenge;
+                if refreshed.challenge_text.is_none() {
+                    refreshed.challenge_text.clone_from(&prev.challenge_text);
+                }
+                if refreshed.raw_hhduc.is_none() {
+                    refreshed.raw_hhduc.clone_from(&prev.raw_hhduc);
+                    refreshed.media.clone_from(&prev.media);
+                }
                 refreshed.rejected = rejection;
                 pending.tan_mut().task_reference = refreshed.task_reference.clone();
                 pending.tan_mut().challenge = refreshed;
@@ -464,6 +472,7 @@ impl Dialog {
             && let Some(max_polls) = pending.tan().max_polls
             && pending.polls_used() >= max_polls
         {
+            self.pending_job = None;
             return Err(FinTSError::DecoupledMaxPolls { max_polls });
         }
 
@@ -604,6 +613,7 @@ impl Dialog {
             next_message_number: self.core.next_message_number(),
             security_function: self.core.security_function().clone(),
             session_state,
+            accounts: self.accounts,
             pending_job: self.pending_job,
             last_activity_at: self.last_activity_at,
             expires_at,
@@ -663,9 +673,13 @@ impl Dialog {
 
         let bpd = paused.session_state.bpd()?;
         let upd = paused.session_state.upd()?;
-        let accounts = match (&bpd, &upd) {
-            (Some(b), Some(u)) => accounts_from_upd(b, u),
-            _ => Vec::new(),
+        let accounts = if paused.accounts.is_empty() {
+            match (&bpd, &upd) {
+                (Some(b), Some(u)) => accounts_from_upd(b, u),
+                _ => Vec::new(),
+            }
+        } else {
+            paused.accounts
         };
 
         let pending_resume = paused.pending_job.as_ref().map(|job| match job {
@@ -778,7 +792,7 @@ impl Dialog {
 
     fn build_hktan_for_order(&self, order_code: &str) -> Result<(RawSegment, u16)> {
         let bpd = self.bpd.as_ref().ok_or(FinTSError::NoBpd)?;
-        let hktan_ver = bpd.negotiate_version(OrderKind::Tan)?;
+        let hktan_ver = bpd.negotiate_hktan_version(self.core.security_function())?;
         let tan_method = bpd.tan_method(self.core.security_function());
         let tan_medium_name = if tan_method.is_none_or(|m| m.allows_tan_medium()) {
             self.session_state.tan_medium.clone()
@@ -816,17 +830,19 @@ impl Dialog {
         self.last_activity_at = self.client.clock().now();
 
         if !attach_hktan
-            && is_9075_retryable(&resp.codes)
+            && resp.codes.has_code("9075")
             && !self.core.security_function().is_pin_only()
         {
             self.session_state.record_tan_required(order_code);
-            let (hktan_seg, hktan_ver) = self.build_hktan_for_order(order_code)?;
-            let retry_resp = self
-                .core
-                .exchange_with_quirks(&self.client, &self.creds, &[order_seg, hktan_seg], None)
-                .await?;
-            self.last_activity_at = self.client.clock().now();
-            return Ok((retry_resp, Some(hktan_ver)));
+            if !resp.codes.has_code("9800") {
+                let (hktan_seg, hktan_ver) = self.build_hktan_for_order(order_code)?;
+                let retry_resp = self
+                    .core
+                    .exchange_with_quirks(&self.client, &self.creds, &[order_seg, hktan_seg], None)
+                    .await?;
+                self.last_activity_at = self.client.clock().now();
+                return Ok((retry_resp, Some(hktan_ver)));
+            }
         }
 
         Ok((resp, negotiated_hktan_ver))
