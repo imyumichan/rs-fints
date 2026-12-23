@@ -60,6 +60,18 @@ impl Dialog {
     ///   fails due to a bank error, transport error, cycle, or page cap.
     /// - Supports `9075` single retry + learning, `3076` exemption, and TAN pause/resume
     ///   (including `freeze`/`thaw`) on page 1 or any subsequent page.
+    ///
+    /// # Errors
+    ///
+    /// - [`FinTSError::PaginationLimitExceeded`] if `options.max_pages == 0`.
+    /// - [`FinTSError::InvalidConfig`] if `options.prefer_format` is `Some(StatementFormat::Mt942)`.
+    /// - [`FinTSError::InvalidState`] or [`FinTSError::NoBpd`] if the dialog is ended, has a
+    ///   pending TAN, or lacks BPD.
+    /// - [`FinTSError::VersionMismatch`] or [`FinTSError::UnsupportedOperation`] if no
+    ///   supported statement format/version is advertised in BPD.
+    /// - [`FinTSError::Bank`], [`FinTSError::Transport`], or [`FinTSError::Parse`] if page 1
+    ///   fails (failures on page $k > 1$ return `Ok(Step::Done(...))` with
+    ///   [`FetchCompleteness::PartialFailure`] so prior pages are not lost).
     pub async fn transactions(
         &mut self,
         account: &Account,

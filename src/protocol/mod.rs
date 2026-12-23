@@ -50,6 +50,44 @@ impl std::fmt::Debug for BankClient {
 
 impl BankClient {
     /// Start building a [`BankClient`] with validated product metadata and bank configuration.
+    ///
+    /// The builder resolves a default [`BankProfile`] via [`crate::profile_for_blz`], installs
+    /// [`QuirkPipeline::default_tolerant`], and uses [`SystemClock`]. With the default `http`
+    /// feature enabled, calling [`BankClientBuilder::build`] without
+    /// [`BankClientBuilder::with_transport`] automatically constructs a hardened `HttpTransport`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use rs_fints::{
+    ///     BankClient, BankConfig, Blz, BoxFuture, ProductId, ProductVersion, Transport,
+    ///     TransportError, TransportErrorKind,
+    /// };
+    ///
+    /// struct StubTransport;
+    /// impl Transport for StubTransport {
+    ///     fn exchange<'a>(
+    ///         &'a self,
+    ///         _url: &'a str,
+    ///         _msg: &'a [u8],
+    ///     ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+    ///         Box::pin(async { Err(TransportError::new(TransportErrorKind::Other, "stub")) })
+    ///     }
+    /// }
+    ///
+    /// let bank = BankConfig::new(Blz::new("12030000")?, "https://fints.example/fints")?;
+    /// let client = BankClient::builder(
+    ///     ProductId::new("MYAPP0001")?,
+    ///     ProductVersion::new("1.0")?,
+    ///     bank,
+    /// )
+    /// .with_transport(Arc::new(StubTransport))
+    /// .build()?;
+    ///
+    /// assert_eq!(client.profile().id, "dkb");
+    /// # Ok::<(), rs_fints::FinTSError>(())
+    /// ```
     #[must_use]
     pub fn builder(
         product_id: ProductId,

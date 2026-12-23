@@ -16,6 +16,31 @@ use crate::wire::encoding::decode_windows_1252;
 /// Decodes input bytes using Windows-1252 (`€` and German umlauts preserved), parses
 /// `:60F:`/`:60M:`, `:61:`, `:86:`, and `:62F:`/`:62M:` tags across all statement blocks
 /// in the buffer, and uses exact [`Decimal`] arithmetic throughout.
+///
+/// # Examples
+///
+/// ```
+/// use rs_fints::formats::mt940::parse_mt940;
+/// use rust_decimal::Decimal;
+/// use std::str::FromStr;
+///
+/// let mt940 = concat!(
+///     ":20:STARTUMS\r\n",
+///     ":25:12030000/1234567890\r\n",
+///     ":28C:00001/001\r\n",
+///     ":60F:C260301EUR1000,00\r\n",
+///     ":61:2603140314D42,50NMSCEREF-1//BANKREF-1\r\n",
+///     ":86:166?00SEPA-LASTSCHRIFT?20SVWZ+Monthly Rent?32ACME GMBH\r\n",
+///     ":62F:C260314EUR957,50\r\n",
+///     "-\r\n",
+/// );
+///
+/// let txns = parse_mt940(mt940.as_bytes(), false)?;
+/// assert_eq!(txns.len(), 1);
+/// assert_eq!(txns[0].amount, Decimal::from_str("-42.50").unwrap());
+/// assert_eq!(txns[0].remittance.as_deref(), Some("Monthly Rent"));
+/// # Ok::<(), rs_fints::FinTSError>(())
+/// ```
 pub fn parse_mt940(raw_bytes: &[u8], default_pending: bool) -> Result<Vec<Transaction>> {
     if raw_bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Vec::new());

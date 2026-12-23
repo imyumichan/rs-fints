@@ -32,6 +32,21 @@ pub const PAUSED_DIALOG_FORMAT: &str = "rs-fints-paused/1";
 /// - Callers persisting [`SessionState::to_json`] (especially on mobile devices or multi-tenant
 ///   backends) **must** encrypt and authenticate the serialized blob (AEAD / HMAC bound to
 ///   user/tenant identity) and never deserialize untrusted client-supplied blobs.
+///
+/// # Examples
+///
+/// ```
+/// use rs_fints::{Blz, SESSION_STATE_FORMAT, SessionState, UserId};
+///
+/// let state = SessionState::new(Blz::new("12030000")?, UserId::new("alice")?);
+/// assert_eq!(state.format, SESSION_STATE_FORMAT);
+/// assert!(!state.can_skip_sync());
+///
+/// let json = state.to_json()?;
+/// let restored = SessionState::from_json(&json)?;
+/// assert_eq!(restored, state);
+/// # Ok::<(), rs_fints::FinTSError>(())
+/// ```
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionState {

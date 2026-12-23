@@ -31,6 +31,19 @@ pub trait BankDirectory: Send + Sync {
 /// Callers can supply either a simplified 4-column CSV (`blz;bic;name;url`) or a
 /// DK `fints_institute.csv` export (where column 1 = BLZ, column 2 = name, column 5 = BIC,
 /// and the FinTS PIN/TAN HTTPS URL appears in a later column).
+///
+/// # Examples
+///
+/// ```
+/// use rs_fints::{BankDirectory, Blz, CsvBankDirectory};
+///
+/// let csv = "blz;bic;name;url\n12030000;BYLADEM1001;DKB;https://fints.dkb.example/fints\n";
+/// let dir = CsvBankDirectory::from_reader(csv.as_bytes())?;
+/// let entry = dir.lookup(&Blz::new("12030000")?).expect("entry present");
+/// assert_eq!(entry.name, "DKB");
+/// assert_eq!(entry.fints_url, "https://fints.dkb.example/fints");
+/// # Ok::<(), rs_fints::FinTSError>(())
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct CsvBankDirectory {
     entries: HashMap<Blz, BankEntry>,

@@ -1,4 +1,32 @@
 //! Staged bank quirk repair pipeline executed at the transport boundary.
+//!
+//! Real-world FinTS 3.0 servers occasionally emit non-conformant framing (such as stray
+//! leading/trailing whitespace, NUL padding, or missing final `'` terminators). Rather
+//! than polluting the strict wire tokenizer, [`QuirkPipeline`] lets callers compose
+//! focused [`Quirk`] repairs around every transport exchange.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::sync::Arc;
+//! use rs_fints::{Quirk, QuirkPipeline};
+//!
+//! struct StripBomQuirk;
+//!
+//! impl Quirk for StripBomQuirk {
+//!     fn name(&self) -> &'static str {
+//!         "strip-utf8-bom"
+//!     }
+//!
+//!     fn fix_raw_response(&self, raw: Vec<u8>) -> Vec<u8> {
+//!         raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw).to_vec()
+//!     }
+//! }
+//!
+//! let pipeline = QuirkPipeline::default_tolerant().with_quirk(Arc::new(StripBomQuirk));
+//! let repaired = pipeline.apply_raw_response(b"\xEF\xBB\xBFHNHBK:1:3+000000000010+300+0+1".to_vec());
+//! assert_eq!(repaired, b"HNHBK:1:3+000000000010+300+0+1'");
+//! ```
 
 use std::sync::Arc;
 

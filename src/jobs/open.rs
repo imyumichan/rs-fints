@@ -37,6 +37,14 @@ pub struct Opened {
 /// Updates `system_id`, BPD, UPD (omitting UPD v0 wire data per Formals C.3.2.3),
 /// `3920` allowed security functions, and `3072` changed user ID, and always terminates
 /// the sync dialog with `HKEND:1`.
+///
+/// # Errors
+///
+/// - [`FinTSError::InvalidConfig`] if `state.blz` does not match `client.blz()`.
+/// - [`FinTSError::Transport`] if the underlying [`crate::Transport`] fails.
+/// - [`FinTSError::Bank`] if the bank rejects synchronisation with a `9xxx` return code
+///   (the temporary dialog is still closed with a best-effort `HKEND:1`).
+/// - [`FinTSError::InvalidResponse`] or [`FinTSError::Codec`] if the response is malformed.
 pub async fn synchronise(
     client: &BankClient,
     creds: &Credentials,

@@ -54,6 +54,23 @@ pub struct ParsedTag86 {
 ///
 /// Line breaks (`\r`, `\n`) are stripped directly without inserting spaces because MT940
 /// wraps 65-character lines and 27-character `:86:` subfields mid-word.
+///
+/// # Examples
+///
+/// ```
+/// use rs_fints::formats::tag86::parse_tag86;
+///
+/// let parsed = parse_tag86(
+///     "166?00SEPA-UEBERWEISUNG?20EREF+INV-2026-01?21SVWZ+Invoice 42?32Example GmbH",
+/// );
+/// assert_eq!(parsed.gvc.as_deref(), Some("166"));
+/// assert_eq!(parsed.end_to_end_id.as_deref(), Some("INV-2026-01"));
+/// assert_eq!(parsed.remittance.as_deref(), Some("Invoice 42"));
+/// assert_eq!(
+///     parsed.counterparty.as_ref().and_then(|c| c.name.as_deref()),
+///     Some("Example GmbH"),
+/// );
+/// ```
 #[must_use]
 pub fn parse_tag86(raw: &str) -> ParsedTag86 {
     let cleaned: String = raw.chars().filter(|&c| c != '\r' && c != '\n').collect();

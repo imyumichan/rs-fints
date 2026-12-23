@@ -1,4 +1,38 @@
 //! Data-driven bank configuration, declarative bank profiles, directory lookup, and quirks.
+//!
+//! Instead of scattering `if blz == ...` branches across protocol logic, `rs-fints` captures
+//! bank-specific differences declaratively in [`BankProfile`] (resolved automatically via
+//! [`profile_for_blz`] or overridden via [`BankConfig::with_profile`] /
+//! [`crate::BankClientBuilder::with_profile`]) and wire-level framing fixes in
+//! [`quirks::QuirkPipeline`].
+//!
+//! # Built-In Bank Profiles
+//!
+//! | Profile | BLZ / Heuristic | Notable Behavior |
+//! |---|---|---|
+//! | [`dkb`] (`"dkb"`) | `12030000` | Populates `Transaction::booking_id` from CAMT `<Ntry><AcctSvcrRef>` (collision-guarded). |
+//! | [`comdirect`] (`"comdirect"`) | `20041111`–`20041177` | Standard FinTS 3.0 two-step init. |
+//! | [`consorsbank`] (`"consorsbank"`) | `70120400`, `76030080` | Appends `"001"` to 9–10 digit user IDs; always attaches `HKTAN` for `HKSAL`/`HKKAZ`. |
+//! | [`ing`] (`"ing"`) | `50010517` | Uses [`InitMode::DirectPinOnly`] (`"999"`) and never attaches `HKTAN` to `HKIDN`. |
+//! | [`hvb`] (`"hvb"`) | `70020270`, `71120078` | Standard FinTS 3.0 two-step init. |
+//! | [`sparkasse_fi`] (`"sparkasse-fi"`) | 4th BLZ digit `5` | Standard Finanz Informatik profile. |
+//! | [`volksbank_atruvia`] (`"volksbank-atruvia"`) | 4th BLZ digit `6` or `9` | Standard Atruvia profile. |
+//! | [`default_profile`] (`"default"`) | Fallback | Conservative FinTS 3.0 defaults. |
+//!
+//! # Examples
+//!
+//! ```
+//! use rs_fints::{BankConfig, Blz, InitMode, profile_for_blz};
+//!
+//! let ing_blz = Blz::new("50010517")?;
+//! let ing_profile = profile_for_blz(&ing_blz);
+//! assert_eq!(ing_profile.id, "ing");
+//! assert!(matches!(ing_profile.init_mode, InitMode::DirectPinOnly { .. }));
+//!
+//! let cfg = BankConfig::new(Blz::new("12030000")?, "https://fints.dkb.example/fints")?;
+//! assert_eq!(cfg.effective_profile().id, "dkb");
+//! # Ok::<(), rs_fints::FinTSError>(())
+//! ```
 
 pub mod directory;
 pub mod quirks;

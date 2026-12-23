@@ -137,12 +137,43 @@ struct EntryBuilder {
 
 /// Parse an ISO 20022 `camt.052.001.02`–`.08` XML document into normalized [`Transaction`] records.
 ///
-/// Guarantees:
+/// # Guarantees
+///
 /// - Rejects non-CAMT.052 documents (such as `camt.053` `<BkToCstmrStmt>`) with [`FinTSError::Parse`].
 /// - Preserves exact [`Decimal`] scale with zero floating-point conversion.
 /// - Never invents a default currency or copies `<Rpt><CreDtTm>` into `booking_date`.
 /// - Preserves every `<TxDtls>` child inside [`Transaction::batch_details`].
 /// - Clears any colliding `booking_id` values within the statement.
+///
+/// # Examples
+///
+/// ```
+/// use rs_fints::BookingIdSource;
+/// use rs_fints::formats::camt052::parse_camt052;
+/// use rust_decimal::Decimal;
+/// use std::str::FromStr;
+///
+/// let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+/// <Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+///   <BkToCstmrAcctRpt>
+///     <Rpt>
+///       <Ntry>
+///         <Amt Ccy="EUR">19.95</Amt>
+///         <CdtDbtInd>DBIT</CdtDbtInd>
+///         <Sts><Cd>BOOK</Cd></Sts>
+///         <BookgDt><Dt>2026-03-14</Dt></BookgDt>
+///         <AcctSvcrRef>REF-001</AcctSvcrRef>
+///       </Ntry>
+///     </Rpt>
+///   </BkToCstmrAcctRpt>
+/// </Document>"#;
+///
+/// let txns = parse_camt052(xml, false, BookingIdSource::CamtEntryAcctSvcrRef)?;
+/// assert_eq!(txns.len(), 1);
+/// assert_eq!(txns[0].amount, Decimal::from_str("-19.95").unwrap());
+/// assert_eq!(txns[0].booking_id.as_deref(), Some("REF-001"));
+/// # Ok::<(), rs_fints::FinTSError>(())
+/// ```
 pub fn parse_camt052(
     xml: &[u8],
     default_pending: bool,

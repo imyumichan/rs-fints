@@ -1,4 +1,25 @@
 //! High-level caller-facing FinTS banking operations, [`Dialog`], and caller-driven [`Step`].
+//!
+//! # Caller-Driven SCA Design
+//!
+//! Every job that can trigger Strong Customer Authentication ([`open`],
+//! [`Dialog::fetch_sepa_accounts`], [`Dialog::balance`], [`Dialog::transactions`]) returns
+//! [`Step<T>`]:
+//! - [`Step::Done`] — the job finished (including automatic `3076` exemptions and single
+//!   `9075` retries).
+//! - [`Step::NeedTan`] — the bank issued a TAN or decoupled pushTAN [`TanChallenge`] along
+//!   with a linear [`Resume<T>`] token bound to the active dialog ID and task reference.
+//!
+//! Callers retain full control over scheduling, UI prompting, and process boundaries:
+//! - For manual TANs (`!challenge.decoupled`), collect the TAN and call [`Dialog::submit_tan`].
+//! - For decoupled pushTAN (`challenge.decoupled`), wait until `challenge.not_before` (if set)
+//!   and call [`Dialog::poll`].
+//! - To abort a pending challenge, call [`Dialog::cancel`].
+//! - To suspend across HTTP requests or process restarts, call [`Dialog::freeze`] to get a
+//!   serializable [`PausedDialog`] (never containing PIN/TAN), then restore later with
+//!   [`Dialog::thaw`] and match on [`PendingResume`].
+//! - Always finish with [`Dialog::end`] so the bank receives `HKEND:1` and you capture the
+//!   latest [`SessionState`] for persistence.
 
 pub mod balance;
 pub mod open;

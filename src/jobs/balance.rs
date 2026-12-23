@@ -17,6 +17,15 @@ impl Dialog {
     ///   retry + learning on `9075`, completes immediately on `3076` exemption, or pauses
     ///   with [`Step::NeedTan`] on `0030`/`3955` (supporting `submit_tan`, `poll`, `cancel`,
     ///   and `freeze`/`thaw`).
+    ///
+    /// # Errors
+    ///
+    /// - [`FinTSError::InvalidState`] if the dialog has ended or already has a pending TAN.
+    /// - [`FinTSError::NoBpd`] if no BPD is available on the dialog.
+    /// - [`FinTSError::VersionMismatch`] if the bank does not advertise `HISALS` v5–7.
+    /// - [`FinTSError::Addressing`] if `account` lacks the IBAN (for v7) or BLZ + account
+    ///   number (for v5/v6) required by the negotiated version.
+    /// - [`FinTSError::Bank`] or [`FinTSError::Transport`] on bank rejection or I/O failure.
     pub async fn balance(&mut self, account: &Account) -> Result<Step<AccountBalance>> {
         let (hksal_version, include_national) = {
             let bpd = self.ensure_ready_for_order()?;
