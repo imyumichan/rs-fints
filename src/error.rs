@@ -5,6 +5,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::return_code::ReturnCode;
+use crate::wire::WireError;
+
 /// Convenience result alias for `rs-fints` operations.
 pub type Result<T> = std::result::Result<T, FinTSError>;
 
@@ -126,12 +129,36 @@ impl TransportError {
     }
 }
 
+/// Bank-returned error bundle selected from `HIRMG`/`HIRMS` return codes.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("bank error ({category:?}): {primary}")]
+pub struct BankError {
+    /// Highest-priority `9xxx` error selected from the bank response.
+    pub primary: ReturnCode,
+    /// High-level semantic error category derived from `primary`.
+    pub category: ErrorCategory,
+    /// Complete list of all return codes (`0xxx`/`3xxx`/`9xxx`) in the response.
+    pub all_codes: Vec<ReturnCode>,
+}
+
+impl BankError {
+    /// Return all codes reported by the bank in the failing response.
+    #[must_use]
+    pub fn all_codes(&self) -> &[ReturnCode] {
+        &self.all_codes
+    }
+}
+
 /// Top-level error type for all `rs-fints` operations.
 #[derive(Debug, Error)]
 pub enum FinTSError {
     /// Caller supplied invalid configuration or input parameters.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+
+    /// Low-level FinTS 3.0 wire syntax error.
+    #[error("wire codec error: {0}")]
+    Wire(#[from] WireError),
 
     /// Bank returned a malformed or incomplete FinTS response.
     #[error("invalid bank response: {0}")]
@@ -157,6 +184,10 @@ pub enum FinTSError {
         /// Segment versions implemented by `rs-fints`.
         implemented: Vec<u16>,
     },
+
+    /// Bank rejected the message or order with one or more `9xxx` return codes.
+    #[error(transparent)]
+    Bank(Box<BankError>),
 
     /// Transport-layer failure while exchanging FinTS messages.
     #[error("transport error: {0}")]

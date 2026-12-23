@@ -10,12 +10,23 @@
 #![warn(missing_docs)]
 
 pub mod error;
+pub mod return_code;
 pub mod secret;
 pub mod types;
 
-pub use error::{ErrorCategory, FinTSError, OrderKind, Result, TransportError, TransportErrorKind};
+#[cfg(feature = "tooling")]
+pub mod wire;
+#[cfg(not(feature = "tooling"))]
+#[allow(dead_code)]
+pub(crate) mod wire;
+
+pub use error::{
+    BankError, ErrorCategory, FinTSError, OrderKind, Result, TransportError, TransportErrorKind,
+};
+pub use return_code::{Notice, ResponseCodes, ReturnCode, ReturnCodeKind, ReturnCodeScope};
 pub use secret::{Pin, Tan};
 pub use types::{
     Account, AccountCapabilities, AccountKey, Bic, Blz, Clock, Credentials, Currency, DateRange,
     Iban, Money, ProductId, ProductVersion, SecurityFunction, SystemClock, SystemId, UserId,
 };
+pub use wire::WireError;
