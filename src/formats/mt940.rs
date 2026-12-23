@@ -15,7 +15,7 @@ use crate::wire::encoding::decode_windows_1252;
 ///
 /// Decodes input bytes using Windows-1252 (`€` and German umlauts preserved), parses
 /// `:60F:`/`:60M:`, `:61:`, `:86:`, and `:62F:`/`:62M:` tags across all statement blocks
-/// in the buffer, and uses exact [`Decimal`] arithmetic throughout.
+/// in the buffer, and uses exact `Decimal` arithmetic throughout.
 ///
 /// # Examples
 ///

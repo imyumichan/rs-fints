@@ -79,7 +79,7 @@ mod http_impl {
     ///   any bytes, unless [`Self::allow_insecure_loopback_for_tests`] is explicitly enabled
     ///   and the URL targets `127.0.0.1`, `[::1]`, or `localhost`.
     /// - Standard Base64-encodes outgoing messages with `Content-Type: text/plain` (wiping the
-    ///   temporary encoded string via [`Zeroizing`]) and Base64-decodes incoming responses after
+    ///   temporary encoded string via `Zeroizing`) and Base64-decodes incoming responses after
     ///   stripping ASCII whitespace.
     ///
     /// # Examples

@@ -140,7 +140,7 @@ struct EntryBuilder {
 /// # Guarantees
 ///
 /// - Rejects non-CAMT.052 documents (such as `camt.053` `<BkToCstmrStmt>`) with [`FinTSError::Parse`].
-/// - Preserves exact [`Decimal`] scale with zero floating-point conversion.
+/// - Preserves exact `Decimal` scale with zero floating-point conversion.
 /// - Never invents a default currency or copies `<Rpt><CreDtTm>` into `booking_date`.
 /// - Preserves every `<TxDtls>` child inside [`Transaction::batch_details`].
 /// - Clears any colliding `booking_id` values within the statement.

@@ -1,6 +1,6 @@
 //! Exact-decimal financial statement parsers (`CAMT.052`, `MT940`/`MT942`, and DK SEPA `:86:`).
 //!
-//! All monetary amounts are parsed strictly into [`rust_decimal::Decimal`] with zero floating-point
+//! All monetary amounts are parsed strictly into `rust_decimal::Decimal` with zero floating-point
 //! conversion, missing currencies remain `None`, missing dates remain `None`, unknown statuses are
 //! preserved as [`TransactionStatus::Unknown`], and multi-`<TxDtls>` batch CAMT entries preserve
 //! every child detail in [`Transaction::batch_details`].

@@ -68,7 +68,7 @@ fn format_fints_datetime(ts: Timestamp) -> (String, String) {
 ///   - `HNSHA:<K+1>:2` (`<pin>` with no trailing `:` when `tan` is `None`, else `<pin>:<tan>`)
 /// - `HNHBS:<K+2>:1` (outer trailer; segment number equals `last_inner_seg_num + 1`)
 ///
-/// Both the inner plaintext buffer and returned outer buffer are wrapped in [`Zeroizing`]
+/// Both the inner plaintext buffer and returned outer buffer are wrapped in `Zeroizing`
 /// so PIN/TAN bytes are wiped on drop.
 pub fn wrap_pin_tan(
     config: &EnvelopeConfig,

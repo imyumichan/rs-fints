@@ -412,7 +412,7 @@ pub fn serialize(segments: &[RawSegment]) -> Result<Vec<u8>, WireError> {
     Ok(out)
 }
 
-/// Serialize a slice of [`RawSegment`]s into a [`Zeroizing`] buffer (for secret payloads).
+/// Serialize a slice of [`RawSegment`]s into a `Zeroizing` buffer (for secret payloads).
 pub fn serialize_zeroizing(segments: &[RawSegment]) -> Result<Zeroizing<Vec<u8>>, WireError> {
     let mut out = Zeroizing::new(Vec::new());
     for seg in segments {
