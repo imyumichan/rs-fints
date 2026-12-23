@@ -3,21 +3,90 @@
 //! and `HKKAZ` MT940 fallback + mid-tag chunk concatenation.
 
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
 use jiff::civil::Date;
+use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
-    BankClient, BankConfig, Blz, Clock, Credentials, DateRange, Dialog, FetchCompleteness,
-    FetchOptions, FinTSError, PausedDialog, PendingResume, Pin, ProductId, ProductVersion,
-    SecurityFunction, SessionState, StatementFormat, Step, Tan, TransactionStatus, UserId, open,
-    synchronise,
+    BankClient, BankConfig, Blz, BoxFuture, Clock, Credentials, DateRange, Dialog,
+    FetchCompleteness, FetchOptions, FinTSError, PausedDialog, PendingResume, Pin, ProductId,
+    ProductVersion, SecurityFunction, SessionState, StatementFormat, Step, Tan, TanMedia,
+    TransactionStatus, Transport, TransportError, UserId, open, synchronise,
 };
 use rust_decimal::Decimal;
 use testbank::{
     LoginScaMode, TestBank, TestBankConfig, TestCamtPage, TestMt940Page, TestSepaAccountFixture,
+    build_matrix_hhduc,
 };
+
+struct TransformTransport<F> {
+    inner: Arc<TestBank>,
+    transform: F,
+}
+
+impl<F> Transport for TransformTransport<F>
+where
+    F: Fn(&[u8], Vec<u8>) -> Vec<u8> + Send + Sync,
+{
+    fn exchange<'a>(
+        &'a self,
+        url: &'a str,
+        fints_message: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        let req = fints_message.to_vec();
+        Box::pin(async move {
+            let resp = self.inner.exchange(url, &req).await?;
+            Ok((self.transform)(&req, resp))
+        })
+    }
+}
+
+fn rewrite_response_inner_segments(raw: &[u8], f: impl FnOnce(&mut Vec<RawSegment>)) -> Vec<u8> {
+    let mut outer = tokenize(raw).unwrap();
+    let mut last_inner_num = 2u16;
+    if let Some(hnvsd) = outer.iter_mut().find(|s| s.code == "HNVSD")
+        && let Some(Element::Binary(inner_bytes)) = hnvsd.elements.get_mut(0)
+    {
+        let mut inner = tokenize(inner_bytes).unwrap();
+        f(&mut inner);
+        last_inner_num = inner.last().map_or(2, |s| s.number);
+        *inner_bytes = serialize(&inner).unwrap();
+    }
+    if let Some(hnhbk) = outer.first_mut()
+        && hnhbk.code == "HNHBK"
+        && let Some(len_elem) = hnhbk.elements.get_mut(0)
+    {
+        *len_elem = Element::text("000000000000");
+    }
+    if let Some(hnhbs) = outer.last_mut()
+        && hnhbs.code == "HNHBS"
+    {
+        hnhbs.number = last_inner_num + 1;
+    }
+    let mut out = serialize(&outer).unwrap();
+    let len_str = format!("{:012}", out.len());
+    out[10..22].copy_from_slice(len_str.as_bytes());
+    out
+}
+
+fn make_client_with_transport(transport: Arc<dyn Transport>, clock: Arc<FakeClock>) -> BankClient {
+    let cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://testbank.invalid/fints",
+    )
+    .unwrap();
+    BankClient::builder(
+        ProductId::new("TESTPRODUCT1").unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        cfg,
+    )
+    .with_transport(transport)
+    .with_clock(clock)
+    .build()
+    .unwrap()
+}
 
 struct FakeClock(AtomicI64);
 
@@ -507,6 +576,346 @@ async fn hkkaz_fallback_concatenates_mt940_split_mid_tag_across_3040_pages() {
         Some("Test Empfänger")
     );
 
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn freeze_thaw_retains_hkspa_enriched_and_sepa_only_accounts() {
+    let cfg = TestBankConfig::default().with_sepa_accounts(vec![
+        TestSepaAccountFixture {
+            sepa_usable: true,
+            iban: Some("DE89370400440532013000".into()),
+            bic: Some("BYLADEM1001".into()),
+            account_number: Some("0012345678".into()),
+            subaccount: Some("00".into()),
+            blz: Some("12030000".into()),
+        },
+        TestSepaAccountFixture {
+            sepa_usable: true,
+            iban: Some("DE02120300000000202051".into()),
+            bic: Some("BYLADEM1001".into()),
+            account_number: Some("0000202051".into()),
+            subaccount: None,
+            blz: Some("12030000".into()),
+        },
+    ]);
+
+    let bank = Arc::new(TestBank::new(cfg));
+    let clock = Arc::new(FakeClock::new(1_773_576_000));
+    let client = make_client(Arc::clone(&bank), clock);
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (mut dialog, _) = open_ready_dialog(&client, &creds, "921").await;
+    assert_eq!(dialog.accounts().len(), 1);
+    assert!(dialog.accounts()[0].bic.is_none());
+
+    let Step::Done(_) = dialog.fetch_sepa_accounts().await.unwrap() else {
+        panic!("expected Step::Done from HKSPA");
+    };
+    assert_eq!(dialog.accounts().len(), 2);
+
+    let paused = dialog.freeze().unwrap();
+    let json = paused.to_json().unwrap();
+    let restored = PausedDialog::from_json(&json).unwrap();
+    let (thawed, pending) = Dialog::thaw(restored, &client, &creds).unwrap();
+    assert!(pending.is_none());
+
+    assert_eq!(thawed.accounts().len(), 2);
+    assert_eq!(
+        thawed.accounts()[0].bic.as_ref().map(|b| b.as_str()),
+        Some("BYLADEM1001")
+    );
+    assert_eq!(
+        thawed.accounts()[1].iban.as_ref().map(|i| i.as_str()),
+        Some("DE02120300000000202051")
+    );
+    assert_eq!(
+        thawed.accounts()[1].bic.as_ref().map(|b| b.as_str()),
+        Some("BYLADEM1001")
+    );
+
+    thawed.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn freeze_thaw_retains_upd_v0_accounts_without_persisting_upd_wire_and_redacts_debug() {
+    let bank = Arc::new(TestBank::new(TestBankConfig::default().with_upd_version(0)));
+    let clock = Arc::new(FakeClock::new(1_773_576_000));
+    let client = make_client(Arc::clone(&bank), clock);
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (dialog, _) = open_ready_dialog(&client, &creds, "921").await;
+    assert!(dialog.session_state().upd_wire.is_none());
+    assert_eq!(dialog.accounts().len(), 1);
+
+    let paused = dialog.freeze().unwrap();
+    assert!(paused.session_state.upd_wire.is_none());
+
+    // PausedDialog Debug output must redact account PII and only expose accounts_count.
+    let debug_output = format!("{paused:?}");
+    assert!(debug_output.contains("accounts_count: 1"));
+    assert!(!debug_output.contains("DE89370400440532013000"));
+    assert!(!debug_output.contains("0012345678"));
+    assert!(!debug_output.contains("Test Owner"));
+
+    let json = paused.to_json().unwrap();
+    let restored = PausedDialog::from_json(&json).unwrap();
+    let (thawed, pending) = Dialog::thaw(restored, &client, &creds).unwrap();
+    assert!(pending.is_none());
+    assert!(thawed.session_state().upd_wire.is_none());
+    assert_eq!(thawed.accounts().len(), 1);
+    assert_eq!(
+        thawed.accounts()[0].iban.as_ref().map(|i| i.as_str()),
+        Some("DE89370400440532013000")
+    );
+
+    thawed.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn hksal_9075_with_9800_abort_learns_tan_requirement_for_next_dialog() {
+    let bank = Arc::new(TestBank::new(
+        TestBankConfig::default().with_hksal_9075(true),
+    ));
+    let transport = Arc::new(TransformTransport {
+        inner: Arc::clone(&bank),
+        transform: |_req: &[u8], resp: Vec<u8>| {
+            rewrite_response_inner_segments(&resp, |inner| {
+                let has_9075 = inner.iter().any(|seg| {
+                    seg.code == "HIRMS"
+                        && seg.elements.iter().any(|e| {
+                            e.as_group()
+                                .and_then(|g| g.first())
+                                .and_then(Element::as_text)
+                                == Some("9075")
+                        })
+                });
+                if has_9075
+                    && let Some(hirmg) = inner.iter_mut().find(|s| s.code == "HIRMG")
+                {
+                    hirmg.elements.push(Element::group(vec![
+                        Element::text("9800"),
+                        Element::Empty,
+                        Element::text("Dialog abgebrochen."),
+                    ]));
+                }
+            })
+        },
+    });
+    let clock = Arc::new(FakeClock::new(1_773_576_000));
+    let client = make_client_with_transport(transport, clock);
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (mut dialog1, _) = open_ready_dialog(&client, &creds, "921").await;
+    let acct = dialog1.accounts()[0].clone();
+
+    let err = dialog1.balance(&acct).await.unwrap_err();
+    assert!(matches!(err, FinTSError::Bank(_)));
+    assert!(dialog1.is_ended());
+    assert!(
+        dialog1
+            .session_state()
+            .tan_required_learned
+            .contains(&"HKSAL".to_owned()),
+        "9075 must still be learned when paired with 9800 dialog abort"
+    );
+    // Must not attempt a retry on the aborted dialog.
+    let hksal_count_after_abort = bank
+        .recorded_requests()
+        .iter()
+        .filter(|r| r.business_segments.iter().any(|s| s == "HKSAL"))
+        .count();
+    assert_eq!(hksal_count_after_abort, 1);
+
+    // Next dialog opened with the updated SessionState attaches HKTAN immediately.
+    let learned_state = dialog1.session_state().clone();
+    let (mut dialog2, step2) = open(&client, &creds, &learned_state).await.unwrap();
+    let Step::Done(_) = step2 else {
+        panic!("expected Step::Done on second dialog open");
+    };
+    let reqs_before = bank.recorded_requests().len();
+    let Step::Done(bal) = dialog2.balance(&acct).await.unwrap() else {
+        panic!("expected Step::Done on learned HKSAL");
+    };
+    assert_eq!(
+        bal.value.booked.money.amount,
+        Decimal::from_str("1500.25").unwrap()
+    );
+    let reqs_after = bank.recorded_requests();
+    assert_eq!(reqs_after.len(), reqs_before + 1);
+    assert_eq!(
+        reqs_after.last().unwrap().business_segments,
+        vec!["HKSAL", "HKTAN"]
+    );
+
+    dialog2.end().await.unwrap();
+}
+
+#[tokio::test]
+async fn decoupled_max_polls_clears_pending_job_so_dialog_is_not_wedged() {
+    let bank = Arc::new(TestBank::new(
+        TestBankConfig::default()
+            .with_decoupled_max_polls(1)
+            .with_hksal_9075(true)
+            .with_hksal_tan(LoginScaMode::DecoupledPushTan {
+                pending_polls: 5,
+                challenge_text: "Approve balance in app".into(),
+            }),
+    ));
+    let clock = Arc::new(FakeClock::new(1_773_576_000));
+    let client = make_client(Arc::clone(&bank), clock);
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (mut dialog, _) = open_ready_dialog(&client, &creds, "921").await;
+    let acct = dialog.accounts()[0].clone();
+
+    let Step::NeedTan { resume: r0, .. } = dialog.balance(&acct).await.unwrap() else {
+        panic!("expected Step::NeedTan for decoupled HKSAL");
+    };
+    let Step::NeedTan {
+        challenge: c1,
+        resume: r1,
+    } = dialog.poll(r0).await.unwrap()
+    else {
+        panic!("expected 3956 pending on poll 1");
+    };
+    assert_eq!(c1.polls_remaining, Some(0));
+
+    let err = dialog.poll(r1).await.unwrap_err();
+    assert!(matches!(err, FinTSError::DecoupledMaxPolls { max_polls: 1 }));
+
+    // Dialog must NOT remain wedged with a stale pending_job: new orders succeed.
+    let Step::Done(sepa) = dialog.fetch_sepa_accounts().await.unwrap() else {
+        panic!("expected Step::Done for follow-up order after DecoupledMaxPolls");
+    };
+    assert_eq!(sepa.value.len(), 1);
+
+    let paused = dialog.freeze().unwrap();
+    assert!(paused.pending_job.is_none());
+    let (thawed, pending) = Dialog::thaw(paused, &client, &creds).unwrap();
+    assert!(pending.is_none());
+    thawed.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn submit_tan_minimal_9941_hitan_preserves_original_challenge_text_and_media() {
+    let png_bytes = b"\x89PNG\r\n\x1a\nMINIMAL9941".to_vec();
+    let hhduc = build_matrix_hhduc("image/png", &png_bytes);
+
+    let bank = Arc::new(TestBank::new(TestBankConfig::default().with_login_sca(
+        LoginScaMode::ManualTan {
+            expected_tan: "654321".into(),
+            challenge_text: "Bitte photoTAN scannen".into(),
+            hhduc: Some(hhduc.clone()),
+            max_wrong_attempts: 3,
+        },
+    )));
+    let last_task_ref: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let ref_capture = Arc::clone(&last_task_ref);
+
+    let transport = Arc::new(TransformTransport {
+        inner: Arc::clone(&bank),
+        transform: move |_req: &[u8], resp: Vec<u8>| {
+            rewrite_response_inner_segments(&resp, |inner| {
+                // Capture task_reference from initial 0030 HITAN.
+                if let Some(hitan) = inner.iter().find(|s| s.code == "HITAN")
+                    && let Some(task_ref) = hitan.element(2).and_then(Element::as_text)
+                {
+                    *ref_capture.lock().unwrap() = Some(task_ref.to_owned());
+                }
+
+                // On 9941, append a minimal HITAN carrying only task_reference (no challenge_text or HHD_UC).
+                let has_9941 = inner.iter().any(|seg| {
+                    seg.code == "HIRMS"
+                        && seg.elements.iter().any(|e| {
+                            e.as_group()
+                                .and_then(|g| g.first())
+                                .and_then(Element::as_text)
+                                == Some("9941")
+                        })
+                });
+                if has_9941
+                    && let Some(task_ref) = ref_capture.lock().unwrap().clone()
+                {
+                    let next_num = inner.last().map_or(2, |s| s.number) + 1;
+                    inner.push(
+                        RawSegment::new(
+                            "HITAN",
+                            next_num,
+                            7,
+                            vec![Element::text("2"), Element::Empty, Element::text(task_ref)],
+                        )
+                        .with_reference(3),
+                    );
+                }
+            })
+        },
+    });
+
+    let clock = Arc::new(FakeClock::new(1_773_576_000));
+    let client = make_client_with_transport(transport, clock);
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let initial = SessionState::new(Blz::new("12030000").unwrap(), creds.user_id.clone());
+    let mut state = synchronise(&client, &creds, &initial).await.unwrap().value;
+    state.tan_method = Some(SecurityFunction::new("922").unwrap());
+
+    let (mut dialog, step) = open(&client, &creds, &state).await.unwrap();
+    let Step::NeedTan { challenge, resume } = step else {
+        panic!("expected Step::NeedTan");
+    };
+    assert_eq!(
+        challenge.challenge_text.as_deref(),
+        Some("Bitte photoTAN scannen")
+    );
+    assert_eq!(
+        challenge.media,
+        Some(TanMedia::Image {
+            mime_type: "image/png".into(),
+            data: png_bytes.clone(),
+        })
+    );
+
+    // Wrong TAN -> 9941 with minimal HITAN must preserve original challenge_text, media, and raw_hhduc.
+    let Step::NeedTan {
+        challenge: retry_challenge,
+        resume: retry_resume,
+    } = dialog
+        .submit_tan(resume, &Tan::new("000000").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected retryable Step::NeedTan on 9941");
+    };
+    assert_eq!(
+        retry_challenge.rejected.as_ref().map(|r| r.code.as_str()),
+        Some("9941")
+    );
+    assert_eq!(
+        retry_challenge.challenge_text.as_deref(),
+        Some("Bitte photoTAN scannen")
+    );
+    assert_eq!(
+        retry_challenge.media,
+        Some(TanMedia::Image {
+            mime_type: "image/png".into(),
+            data: png_bytes,
+        })
+    );
+    assert_eq!(retry_challenge.raw_hhduc, Some(hhduc));
+
+    // Submitting the valid TAN completes the dialog cleanly.
+    let Step::Done(opened) = dialog
+        .submit_tan(retry_resume, &Tan::new("654321").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done after valid TAN");
+    };
+    assert_eq!(opened.value.accounts.len(), 1);
     dialog.end().await.unwrap();
     assert!(bank.all_dialogs_ended());
 }

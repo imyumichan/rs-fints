@@ -4,10 +4,11 @@
 use std::sync::Arc;
 
 use proptest::prelude::*;
+use rs_fints::wire::{Element, serialize, tokenize};
 use rs_fints::{
-    BankClient, BankConfig, Blz, Credentials, DateRange, FetchOptions, Pin, ProductId,
+    BankClient, BankConfig, Blz, BoxFuture, Credentials, DateRange, FetchOptions, Pin, ProductId,
     ProductVersion, RecordingTransport, ReplayTransport, SecurityFunction, SessionState,
-    StatementFormat, Step, Tan, TraceMasker, Transport, UserId, fetch_tan_media,
+    StatementFormat, Step, Tan, TraceMasker, Transport, TransportError, UserId, fetch_tan_media,
     mask_fints_message, open, synchronise,
 };
 use testbank::{
@@ -629,6 +630,283 @@ async fn records_masks_and_replays_multipage_camt_split_mt940_hitab_decoupled_pu
 
     replay_dialog.end().await.unwrap();
     assert_eq!(replay.remaining(), 0);
+}
+
+struct CanaryEnrichingTransport {
+    inner: Arc<TestBank>,
+}
+
+impl Transport for CanaryEnrichingTransport {
+    fn exchange<'a>(
+        &'a self,
+        url: &'a str,
+        fints_message: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        let req = fints_message.to_vec();
+        Box::pin(async move {
+            let raw = self.inner.exchange(url, &req).await?;
+            let mut outer = tokenize(&raw).unwrap();
+
+            // Inject HNHBK DE 5 (Bezugsnachricht: <ref_dialog_id>:<ref_msg_num>) with canary ref dialog ID.
+            if let Some(hnhbk) = outer.first_mut()
+                && hnhbk.code == "HNHBK"
+            {
+                if let Some(len_elem) = hnhbk.elements.get_mut(0) {
+                    *len_elem = Element::text("000000000000");
+                }
+                while hnhbk.elements.len() < 4 {
+                    hnhbk.elements.push(Element::Empty);
+                }
+                hnhbk.elements.push(Element::group(vec![
+                    Element::text("CANARY_REF_DLG_999"),
+                    Element::text("1"),
+                ]));
+            }
+
+            if let Some(hnvsd) = outer.iter_mut().find(|s| s.code == "HNVSD")
+                && let Some(Element::Binary(inner_bytes)) = hnvsd.elements.get_mut(0)
+            {
+                let mut inner = tokenize(inner_bytes).unwrap();
+                for seg in &mut inner {
+                    match seg.code.as_str() {
+                        "HIUPD" => {
+                            // Ensure DE 9 (index 8) carries a monetary account limit canary.
+                            while seg.elements.len() <= 8 {
+                                seg.elements.push(Element::Empty);
+                            }
+                            seg.elements[8] = Element::group(vec![
+                                Element::text("E"),
+                                Element::text("98765,43"),
+                                Element::text("EUR"),
+                            ]);
+                            // Attach a per-order monetary limit on the first allowed-order DEG.
+                            if let Some(Element::Group(comps)) = seg.elements.get_mut(9) {
+                                comps.push(Element::text("E"));
+                                comps.push(Element::text("54321,00"));
+                                comps.push(Element::text("EUR"));
+                            }
+                            // Append trailing bank-specific custom extension text.
+                            seg.elements.push(Element::text("CANARY_HIUPD_EXT_SECRET"));
+                        }
+                        "HITAB" => {
+                            // Enrich first TAN medium DEG with card [3], list [8], masked mobile [10],
+                            // unmasked mobile [11], and SMS account IBAN [12].
+                            if let Some(Element::Group(comps)) = seg.elements.get_mut(1) {
+                                while comps.len() < 13 {
+                                    comps.push(Element::Empty);
+                                }
+                                comps[3] = Element::text("CANARY-CARD-4444");
+                                comps[8] = Element::text("CANARY-LIST-5555");
+                                comps[10] = Element::text("+49***7788");
+                                comps[11] = Element::text("+491716655443");
+                                comps[12] = Element::text("DE44500105175407324931");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                *inner_bytes = serialize(&inner).unwrap();
+            }
+
+            let mut out = serialize(&outer).unwrap();
+            let len_str = format!("{:012}", out.len());
+            out[10..22].copy_from_slice(len_str.as_bytes());
+            Ok(out)
+        })
+    }
+}
+
+#[tokio::test]
+async fn records_and_redacts_expanded_pii_and_product_id_canaries_across_segments_and_camt() {
+    let canary_product_id = "CANARYPROD99";
+    let canary_camt_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <Acct><Id><IBAN>DE89370400440532013000</IBAN></Id><Ccy>EUR</Ccy></Acct>
+      <Ntry>
+        <NtryRef>CANARY_NTRY_REF_01</NtryRef>
+        <Amt Ccy="EUR">199.95</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2026-03-14</Dt></BookgDt>
+        <AddtlNtryInf>CANARY_ADDTL_NTRY_INF</AddtlNtryInf>
+        <NtryDtls>
+          <TxDtls>
+            <Chrgs>
+              <TtlChrgsAndTaxAmt Ccy="EUR">47.89</TtlChrgsAndTaxAmt>
+            </Chrgs>
+            <RltdPties>
+              <Cdtr>
+                <Pty>
+                  <Nm>Canary Merchant AG</Nm>
+                  <PstlAdr>
+                    <StrtNm>Canarystrasse 42</StrtNm>
+                    <PstCd>80999</PstCd>
+                    <TwnNm>Canaryhausen</TwnNm>
+                  </PstlAdr>
+                </Pty>
+              </Cdtr>
+            </RltdPties>
+            <RmtInf>
+              <Strd>
+                <CdtrRefInf><Ref>CANARY_STRUCT_REF_02</Ref></CdtrRefInf>
+                <AddtlRmtInf>CANARY_ADDTL_RMT_INF</AddtlRmtInf>
+              </Strd>
+            </RmtInf>
+            <AddtlTxInf>CANARY_ADDTL_TX_INF</AddtlTxInf>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#
+        .to_vec();
+
+    let cfg = TestBankConfig {
+        login_sca: LoginScaMode::ManualTan {
+            expected_tan: "778899".into(),
+            challenge_text: "Approve DE75512108001245126199 via +4917611223344".into(),
+            hhduc: None,
+            max_wrong_attempts: 3,
+        },
+        camt_pages: vec![TestCamtPage {
+            booked_xmls: vec![canary_camt_xml],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let bank = Arc::new(TestBank::new(cfg));
+    let enriched = Arc::new(CanaryEnrichingTransport { inner: bank });
+    let recorder = Arc::new(RecordingTransport::new(enriched));
+
+    let bank_cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://testbank.invalid/fints",
+    )
+    .unwrap();
+    let client = BankClient::builder(
+        ProductId::new(canary_product_id).unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        bank_cfg,
+    )
+    .with_transport(Arc::clone(&recorder) as Arc<dyn Transport>)
+    .build()
+    .unwrap();
+
+    let uid = UserId::new("alice").unwrap();
+    let creds = Credentials::new(uid.clone(), Pin::new("12345").unwrap());
+    let initial = SessionState::new(Blz::new("12030000").unwrap(), uid);
+
+    let sync_state = synchronise(&client, &creds, &initial).await.unwrap().value;
+    let sf = SecurityFunction::new("922").unwrap();
+    let (_media, mut state) = fetch_tan_media(&client, &creds, &sync_state, &sf)
+        .await
+        .unwrap()
+        .value;
+    state.tan_method = Some(sf);
+
+    let (mut dialog, open_step) = open(&client, &creds, &state).await.unwrap();
+    let Step::NeedTan { resume, .. } = open_step else {
+        panic!("expected manual TAN challenge");
+    };
+    let Step::Done(_) = dialog
+        .submit_tan(resume, &Tan::new("778899").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected login completion");
+    };
+
+    // HKCAZ returns both CAMT.052 with all 9 new canary tags AND HITAN DE 4 = "nochallenge".
+    let acct = dialog.accounts()[0].clone();
+    let Step::Done(camt) = dialog
+        .transactions(&acct, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done on HKCAZ");
+    };
+    assert_eq!(camt.value.transactions.len(), 1);
+    dialog.end().await.unwrap();
+
+    let trace_json = recorder.to_json().unwrap();
+    let trace = recorder.trace();
+
+    let canaries = [
+        // HNHBK DE 5 reference dialog ID
+        "CANARY_REF_DLG_999",
+        // HKVVB DE 4 Product ID
+        canary_product_id,
+        // HITAB card [3], TAN list [8], masked mobile [10], unmasked mobile [11], SMS IBAN [12]
+        "CANARY-CARD-4444",
+        "CANARY-LIST-5555",
+        "+49***7788",
+        "+491716655443",
+        "DE44500105175407324931",
+        // HIUPD DE 9 account limit, per-order limit, trailing extension
+        "98765,43",
+        "54321,00",
+        "CANARY_HIUPD_EXT_SECRET",
+        // HITAN DE 4 challenge text PII
+        "DE75512108001245126199",
+        "+4917611223344",
+        // CAMT.052 narrative, charge, reference, and postal address tags
+        "CANARY_ADDTL_NTRY_INF",
+        "CANARY_ADDTL_TX_INF",
+        "47.89",
+        "CANARY_NTRY_REF_01",
+        "CANARY_STRUCT_REF_02",
+        "CANARY_ADDTL_RMT_INF",
+        "Canarystrasse 42",
+        "80999",
+        "Canaryhausen",
+    ];
+
+    for canary in canaries {
+        assert!(
+            !trace_json.contains(canary),
+            "canary leaked in trace JSON: {canary}"
+        );
+    }
+
+    let mut saw_nochallenge = false;
+    let mut saw_redacted_challenge = false;
+    let mut saw_masked_product_id = false;
+    let mut saw_preserved_hksal_order = false;
+
+    for (idx, ex) in trace.exchanges.iter().enumerate() {
+        let req_str = String::from_utf8_lossy(&ex.request_bytes().unwrap()).into_owned();
+        let resp_str = String::from_utf8_lossy(&ex.response_bytes().unwrap()).into_owned();
+        for canary in canaries {
+            assert!(
+                !req_str.contains(canary),
+                "canary leaked in exchange[{idx}].request: {canary}"
+            );
+            assert!(
+                !resp_str.contains(canary),
+                "canary leaked in exchange[{idx}].response: {canary}"
+            );
+        }
+        if req_str.contains("+PRODUCT_ID+") {
+            saw_masked_product_id = true;
+        }
+        if resp_str.contains("nochallenge") {
+            saw_nochallenge = true;
+        }
+        if resp_str.contains("REDACTED CHALLENGE") {
+            saw_redacted_challenge = true;
+        }
+        if resp_str.contains("HKSAL:1") {
+            saw_preserved_hksal_order = true;
+        }
+    }
+
+    assert!(saw_masked_product_id, "expected HKVVB product ID masked to PRODUCT_ID");
+    assert!(saw_redacted_challenge, "expected HITAN challenge masked to REDACTED CHALLENGE");
+    assert!(saw_nochallenge, "expected literal 'nochallenge' preserved in HITAN DE 4");
+    assert!(saw_preserved_hksal_order, "expected standard HIUPD allowed-order DEG HKSAL:1 preserved");
 }
 
 proptest! {

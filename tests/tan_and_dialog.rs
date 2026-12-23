@@ -1,15 +1,16 @@
 //! End-to-end integration tests for Wave 2 (M2): TAN engine, `Step<T>`, `HKTAB`,
 //! `Dialog` lifecycle, decoupled polling, `9941` retries, cancellation, and `freeze`/`thaw`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
+use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
-    BankClient, BankConfig, Blz, CancelOutcome, Clock, Credentials, Dialog, ErrorCategory,
-    FinTSError, OrderKind, PausedDialog, PendingResume, Pin, ProductId, ProductVersion,
-    SecurityFunction, SessionState, Step, Tan, TanMedia, UserId, fetch_tan_media, open,
-    synchronise,
+    BankClient, BankConfig, Blz, BoxFuture, CancelOutcome, Clock, Credentials, Dialog,
+    ErrorCategory, FinTSError, OrderKind, PausedDialog, PendingResume, Pin, ProductId,
+    ProductVersion, SecurityFunction, SessionState, Step, Tan, TanMedia, Transport, TransportError,
+    UserId, fetch_tan_media, open, synchronise,
 };
 use testbank::{LoginScaMode, TestBank, TestBankConfig, build_matrix_hhduc};
 
@@ -595,4 +596,355 @@ async fn open_applies_bank_profile_direct_pin_only_and_user_id_rule() {
         consors_open_req.hkidn_customer_id.as_deref(),
         Some("1234567890001")
     );
+}
+
+#[derive(Debug, Clone)]
+struct WireCapture {
+    hktan_version: Option<u16>,
+    hkvvb_versions: Option<(String, String)>,
+}
+
+struct InspectingTransport<F> {
+    inner: Arc<TestBank>,
+    captures: Arc<Mutex<Vec<WireCapture>>>,
+    rewrite_response: F,
+}
+
+impl<F> Transport for InspectingTransport<F>
+where
+    F: Fn(Vec<u8>) -> Vec<u8> + Send + Sync,
+{
+    fn exchange<'a>(
+        &'a self,
+        url: &'a str,
+        fints_message: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        let req = fints_message.to_vec();
+        let outer = tokenize(&req).unwrap();
+        let mut hktan_version = None;
+        let mut hkvvb_versions = None;
+        if let Some(hnvsd) = outer.iter().find(|s| s.code == "HNVSD")
+            && let Some(Element::Binary(inner_bytes)) = hnvsd.element(0)
+        {
+            let inner = tokenize(inner_bytes).unwrap();
+            if let Some(hktan) = inner.iter().find(|s| s.code == "HKTAN") {
+                hktan_version = Some(hktan.version);
+            }
+            if let Some(hkvvb) = inner.iter().find(|s| s.code == "HKVVB") {
+                let bpd = hkvvb
+                    .element(0)
+                    .and_then(Element::as_text)
+                    .unwrap_or("")
+                    .to_owned();
+                let upd = hkvvb
+                    .element(1)
+                    .and_then(Element::as_text)
+                    .unwrap_or("")
+                    .to_owned();
+                hkvvb_versions = Some((bpd, upd));
+            }
+        }
+        self.captures.lock().unwrap().push(WireCapture {
+            hktan_version,
+            hkvvb_versions,
+        });
+
+        Box::pin(async move {
+            let resp = self.inner.exchange(url, &req).await?;
+            Ok((self.rewrite_response)(resp))
+        })
+    }
+}
+
+fn build_mixed_hitans_segments() -> Vec<RawSegment> {
+    // HITANS:5 (stride 22) advertising method 901 only
+    let hitans_5 = RawSegment::new(
+        "HITANS",
+        0,
+        5,
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(vec![
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("0"),
+                // Method 901 (22 fields)
+                Element::text("901"),
+                Element::text("2"),
+                Element::text("iTAN"),
+                Element::Empty,
+                Element::Empty,
+                Element::text("Legacy v5 TAN"),
+                Element::text("6"),
+                Element::text("1"),
+                Element::text("TAN"),
+                Element::text("6"),
+                Element::text("1"),
+                Element::text("N"),
+                Element::text("0"),
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("0"),
+                Element::text("0"),
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("00"),
+                Element::text("0"),
+                Element::text("0"),
+            ]),
+        ],
+    );
+
+    // HITANS:6 (stride 20) advertising method 902 only
+    let hitans_6 = RawSegment::new(
+        "HITANS",
+        0,
+        6,
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(vec![
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("0"),
+                // Method 902 (20 fields)
+                Element::text("902"),
+                Element::text("2"),
+                Element::text("chipTAN"),
+                Element::text("HHD"),
+                Element::text("1.4"),
+                Element::text("chipTAN v6"),
+                Element::text("6"),
+                Element::text("1"),
+                Element::text("TAN"),
+                Element::text("6"),
+                Element::text("N"),
+                Element::text("0"),
+                Element::text("J"),
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("J"),
+                Element::text("00"),
+                Element::text("0"),
+                Element::text("0"),
+            ]),
+        ],
+    );
+
+    // HITANS:7 (stride 25) advertising method 903 only
+    let hitans_7 = RawSegment::new(
+        "HITANS",
+        0,
+        7,
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(vec![
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("0"),
+                // Method 903 (25 fields)
+                Element::text("903"),
+                Element::text("2"),
+                Element::text("pushTAN"),
+                Element::text("Decoupled"),
+                Element::text("1.0"),
+                Element::text("Decoupled v7"),
+                Element::text("6"),
+                Element::text("1"),
+                Element::text("TAN"),
+                Element::text("6"),
+                Element::text("N"),
+                Element::text("0"),
+                Element::text("J"),
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("N"),
+                Element::text("00"),
+                Element::text("0"),
+                Element::text("5"),
+                Element::text("30"),
+                Element::text("5"),
+                Element::text("2"),
+                Element::text("J"),
+                Element::text("J"),
+            ]),
+        ],
+    );
+
+    vec![hitans_5, hitans_6, hitans_7]
+}
+
+fn replace_bpd_hitans(raw: Vec<u8>) -> Vec<u8> {
+    let mut outer = tokenize(&raw).unwrap();
+    let mut last_inner_num = 2u16;
+    for seg in &mut outer {
+        if seg.code == "HNVSD"
+            && let Some(Element::Binary(inner_bytes)) = seg.elements.get_mut(0)
+        {
+            let mut inner = tokenize(inner_bytes).unwrap();
+            if inner.iter().any(|s| s.code == "HIBPA") {
+                inner.retain(|s| s.code != "HITANS");
+                if let Some(pos) = inner.iter().position(|s| s.code == "HIPINS") {
+                    for (offset, seg) in build_mixed_hitans_segments().into_iter().enumerate() {
+                        inner.insert(pos + 1 + offset, seg);
+                    }
+                }
+                for (i, seg) in inner.iter_mut().enumerate() {
+                    seg.number = u16::try_from(i + 2).unwrap();
+                }
+            }
+            last_inner_num = inner.last().map_or(2, |s| s.number);
+            *inner_bytes = serialize(&inner).unwrap();
+        }
+    }
+    if let Some(hnhbk) = outer.first_mut()
+        && hnhbk.code == "HNHBK"
+        && let Some(len_elem) = hnhbk.elements.get_mut(0)
+    {
+        *len_elem = Element::text("000000000000");
+    }
+    if let Some(hnhbs) = outer.last_mut()
+        && hnhbs.code == "HNHBS"
+    {
+        hnhbs.number = last_inner_num + 1;
+    }
+    let mut out = serialize(&outer).unwrap();
+    let len_str = format!("{:012}", out.len());
+    out[10..22].copy_from_slice(len_str.as_bytes());
+    out
+}
+
+#[tokio::test]
+async fn mixed_hitans_v5_v6_v7_negotiates_per_method_hktan_version() {
+    let cfg = TestBankConfig {
+        allowed_security_functions: vec!["901".into(), "902".into(), "903".into()],
+        ..Default::default()
+    };
+    let bank = Arc::new(TestBank::new(cfg));
+    let captures = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(InspectingTransport {
+        inner: Arc::clone(&bank),
+        captures: Arc::clone(&captures),
+        rewrite_response: replace_bpd_hitans,
+    });
+
+    let bank_cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://testbank.invalid/fints",
+    )
+    .unwrap();
+    let client = BankClient::builder(
+        ProductId::new("TESTPRODUCT1").unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        bank_cfg,
+    )
+    .with_transport(transport)
+    .with_clock(Arc::new(FakeClock::new(1_700_000_000)))
+    .build()
+    .unwrap();
+
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let initial = SessionState::new(Blz::new("12030000").unwrap(), creds.user_id.clone());
+    let synced = synchronise(&client, &creds, &initial).await.unwrap().value;
+
+    let bpd = synced.bpd().unwrap().unwrap();
+    assert_eq!(bpd.hitans_versions, vec![5, 6, 7]);
+
+    // 1. Selecting 902 (HITANS:6 only) must negotiate HKTAN:6, NOT HKTAN:7!
+    captures.lock().unwrap().clear();
+    let mut state_902 = synced.clone();
+    state_902.tan_method = Some(SecurityFunction::new("902").unwrap());
+    let (dlg_902, step_902) = open(&client, &creds, &state_902).await.unwrap();
+    assert!(matches!(step_902, Step::Done(_)));
+    assert_eq!(captures.lock().unwrap()[0].hktan_version, Some(6));
+    dlg_902.end().await.unwrap();
+
+    // 2. Selecting 903 (HITANS:7 only) must negotiate HKTAN:7.
+    captures.lock().unwrap().clear();
+    let mut state_903 = synced.clone();
+    state_903.tan_method = Some(SecurityFunction::new("903").unwrap());
+    let (dlg_903, step_903) = open(&client, &creds, &state_903).await.unwrap();
+    assert!(matches!(step_903, Step::Done(_)));
+    assert_eq!(captures.lock().unwrap()[0].hktan_version, Some(7));
+    dlg_903.end().await.unwrap();
+
+    // 3. Selecting 901 (HITANS:5 only) must fail with VersionMismatch before sending on the wire.
+    captures.lock().unwrap().clear();
+    let mut state_901 = synced.clone();
+    state_901.tan_method = Some(SecurityFunction::new("901").unwrap());
+    let err = open(&client, &creds, &state_901).await.unwrap_err();
+    assert!(matches!(
+        err,
+        FinTSError::VersionMismatch {
+            order: OrderKind::Tan,
+            ref offered,
+            ref implemented,
+        } if offered == &[5] && implemented == &[6, 7]
+    ));
+    assert!(captures.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn synchronise_sends_zero_hkvvb_versions_when_wire_caches_are_none() {
+    let bank = Arc::new(TestBank::new(TestBankConfig::default()));
+    let captures = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(InspectingTransport {
+        inner: Arc::clone(&bank),
+        captures: Arc::clone(&captures),
+        rewrite_response: |resp| resp,
+    });
+
+    let bank_cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://testbank.invalid/fints",
+    )
+    .unwrap();
+    let client = BankClient::builder(
+        ProductId::new("TESTPRODUCT1").unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        bank_cfg,
+    )
+    .with_transport(transport)
+    .with_clock(Arc::new(FakeClock::new(1_700_000_000)))
+    .build()
+    .unwrap();
+
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    // 1. Both bpd_wire and upd_wire are None even though versions > 0 -> HKVVB must send (0, 0).
+    let mut stale = SessionState::new(Blz::new("12030000").unwrap(), creds.user_id.clone());
+    stale.bpd_version = 24;
+    stale.upd_version = 7;
+    stale.bpd_wire = None;
+    stale.upd_wire = None;
+
+    let synced = synchronise(&client, &creds, &stale).await.unwrap().value;
+    assert_eq!(
+        captures.lock().unwrap()[0].hkvvb_versions,
+        Some(("0".to_owned(), "0".to_owned()))
+    );
+    assert!(synced.bpd_wire.is_some());
+    assert!(synced.upd_wire.is_some());
+
+    // 2. bpd_wire present (v24), upd_wire None (v7) -> HKVVB must send (24, 0).
+    captures.lock().unwrap().clear();
+    let mut half_cached = synced.clone();
+    half_cached.upd_wire = None;
+    let resynced = synchronise(&client, &creds, &half_cached)
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(
+        captures.lock().unwrap()[0].hkvvb_versions,
+        Some(("24".to_owned(), "0".to_owned()))
+    );
+    assert!(resynced.upd_wire.is_some());
+    assert!(bank.all_dialogs_ended());
 }

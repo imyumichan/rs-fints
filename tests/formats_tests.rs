@@ -402,6 +402,132 @@ fn tag86_parses_full_sepa_catalog_placeholders_and_unstructured_fallback() {
     );
 }
 
+#[test]
+fn utf8_boundary_regressions_in_mt940_and_camt052_do_not_panic() {
+    // Regression: \x80 decodes to 3-byte UTF-8 '€' in Windows-1252; byte index 6 splits '€'.
+    let mt940_res = parse_mt940(b":61:a\x80\x80\x80\x80", false);
+    assert!(matches!(mt940_res, Err(FinTSError::Parse(_))));
+
+    // Regression: multi-byte UTF-8 in :60F: currency slice must not panic either.
+    let mt940_bal = parse_mt940(
+        b":60F:C260301\x800,00\r\n:61:260314C10,00NMSCNONREF\r\n-\r\n",
+        false,
+    )
+    .unwrap();
+    assert_eq!(mt940_bal.len(), 1);
+    assert_eq!(mt940_bal[0].currency, None);
+
+    // Regression: "2026-03-1€" has len >= 10 with '-' at 4 and 7; byte index 10 splits '€'.
+    let camt_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <Ntry>
+        <Amt Ccy="EUR">10.00</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2026-03-1€</Dt></BookgDt>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#;
+    let camt_res = parse_camt052(camt_xml.as_bytes(), false, BookingIdSource::None);
+    assert!(matches!(camt_res, Err(FinTSError::Parse(_))));
+}
+
+#[test]
+fn camt052_multi_txdtls_does_not_promote_child_original_amount_or_fees() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <Ntry>
+        <Amt Ccy="EUR">200.00</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <NtryDtls>
+          <TxDtls>
+            <Amt Ccy="EUR">120.00</Amt>
+            <AmtDtls>
+              <InstdAmt><Amt Ccy="USD">130.00</Amt></InstdAmt>
+            </AmtDtls>
+            <Chrgs>
+              <TtlChrgsAndTaxAmt Ccy="EUR">1.50</TtlChrgsAndTaxAmt>
+            </Chrgs>
+          </TxDtls>
+          <TxDtls>
+            <Amt Ccy="EUR">80.00</Amt>
+            <AmtDtls>
+              <InstdAmt><Amt Ccy="GBP">70.00</Amt></InstdAmt>
+            </AmtDtls>
+            <Chrgs>
+              <TtlChrgsAndTaxAmt Ccy="EUR">2.25</TtlChrgsAndTaxAmt>
+            </Chrgs>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+      <Ntry>
+        <Amt Ccy="EUR">50.00</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <NtryDtls>
+          <TxDtls>
+            <Amt Ccy="EUR">50.00</Amt>
+            <AmtDtls>
+              <InstdAmt><Amt Ccy="USD">55.00</Amt></InstdAmt>
+            </AmtDtls>
+            <Chrgs>
+              <TtlChrgsAndTaxAmt Ccy="EUR">0.75</TtlChrgsAndTaxAmt>
+            </Chrgs>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#;
+
+    let txns = parse_camt052(xml, false, BookingIdSource::None).unwrap();
+    assert_eq!(txns.len(), 2);
+
+    // Multi-<TxDtls> batch must NOT promote child original_amount or fees onto parent Transaction.
+    let batch = &txns[0];
+    assert_eq!(batch.batch_details.len(), 2);
+    assert_eq!(batch.original_amount, None);
+    assert_eq!(batch.fees, None);
+
+    // Single-<TxDtls> entry continues to promote child original_amount and fees.
+    let single = &txns[1];
+    assert_eq!(single.batch_details.len(), 1);
+    assert_eq!(
+        single.original_amount,
+        Some(Money::new(
+            Decimal::from_str("55.00").unwrap(),
+            Currency::new("USD").unwrap(),
+        ))
+    );
+    assert_eq!(
+        single.fees,
+        Some(Money::new(
+            Decimal::from_str("0.75").unwrap(),
+            Currency::new("EUR").unwrap(),
+        ))
+    );
+}
+
+fn xml_escape_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\0' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -421,5 +547,65 @@ proptest! {
     fn fuzz_parse_tag86_never_panics_on_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..512)) {
         let text = String::from_utf8_lossy(&data);
         let _ = parse_tag86(&text);
+    }
+
+    #[test]
+    fn fuzz_mt940_structured_tag61_and_balance_never_panics(
+        bal_payload in proptest::collection::vec(any::<u8>(), 0..64),
+        tag61_payload in proptest::collection::vec(any::<u8>(), 0..128),
+        tag61_utf8 in any::<String>(),
+    ) {
+        // Raw bytes (exercises Windows-1252 0x80..=0x9F multi-byte UTF-8 expansion)
+        let mut msg = Vec::with_capacity(64 + bal_payload.len() + tag61_payload.len());
+        msg.extend_from_slice(b":20:FUZZ\r\n:60F:");
+        msg.extend_from_slice(&bal_payload);
+        msg.extend_from_slice(b"\r\n:61:");
+        msg.extend_from_slice(&tag61_payload);
+        msg.extend_from_slice(b"\r\n-\r\n");
+        let _ = parse_mt940(&msg, false);
+        let _ = parse_mt940(&msg, true);
+
+        // Arbitrary UTF-8 string bytes inside :61:
+        let mut msg_utf8 = Vec::with_capacity(32 + tag61_utf8.len());
+        msg_utf8.extend_from_slice(b":61:");
+        msg_utf8.extend_from_slice(tag61_utf8.as_bytes());
+        let _ = parse_mt940(&msg_utf8, false);
+    }
+
+    #[test]
+    fn fuzz_camt052_structured_tags_never_panics(
+        bookg_dt in any::<String>(),
+        val_dt in any::<String>(),
+        amt in any::<String>(),
+        sts in any::<String>(),
+    ) {
+        let b_esc = xml_escape_text(&bookg_dt);
+        let v_esc = xml_escape_text(&val_dt);
+        let a_esc = xml_escape_text(&amt);
+        let s_esc = xml_escape_text(&sts);
+
+        let xml_v8 = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <Ntry>
+        <Amt Ccy="EUR">{a_esc}</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+        <Sts><Cd>{s_esc}</Cd></Sts>
+        <BookgDt><Dt>{b_esc}</Dt></BookgDt>
+        <ValDt><Dt>{v_esc}</Dt></ValDt>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#
+        );
+        let _ = parse_camt052(xml_v8.as_bytes(), false, BookingIdSource::CamtEntryAcctSvcrRef);
+
+        // Also exercise v02 flat <Sts> and unescaped UTF-8 payloads inside tags
+        let xml_v2 = format!(
+            r#"<Document><BkToCstmrAcctRpt><Rpt><Ntry><Amt Ccy="EUR">{amt}</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts>{sts}</Sts><BookgDt><Dt>{bookg_dt}</Dt></BookgDt><ValDt><Dt>{val_dt}</Dt></ValDt></Ntry></Rpt></BkToCstmrAcctRpt></Document>"#
+        );
+        let _ = parse_camt052(xml_v2.as_bytes(), true, BookingIdSource::None);
     }
 }
