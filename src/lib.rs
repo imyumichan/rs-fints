@@ -63,6 +63,8 @@ pub use secret::{Pin, Tan};
 pub use segments::balance::{AccountBalance, BalanceEntry};
 pub use segments::tan::{TanMedia, TanProcess};
 pub use segments::transactions::SepaAccount;
+#[cfg(feature = "http")]
+pub use transport::HttpTransport;
 pub use transport::{BoxFuture, Transport};
 pub use types::{
     Account, AccountCapabilities, AccountKey, Bic, Blz, Clock, Credentials, Currency, DateRange,

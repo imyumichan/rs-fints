@@ -162,13 +162,25 @@ impl BankClientBuilder {
         self
     }
 
-    /// Build the [`BankClient`], returning [`FinTSError::InvalidConfig`] if no transport was set.
+    /// Build the [`BankClient`].
+    ///
+    /// When the `http` feature is enabled and no custom transport was configured via
+    /// [`Self::with_transport`], defaults to a fresh `HttpTransport`. When `http` is
+    /// disabled and no transport was supplied, returns [`FinTSError::InvalidConfig`].
     pub fn build(self) -> Result<BankClient> {
-        let transport = self.transport.ok_or_else(|| {
-            FinTSError::InvalidConfig(
-                "BankClient requires a Transport (call with_transport)".into(),
-            )
-        })?;
+        let transport: Arc<dyn Transport> = match self.transport {
+            Some(t) => t,
+            None => {
+                #[cfg(feature = "http")]
+                {
+                    Arc::new(crate::transport::HttpTransport::new()?)
+                }
+                #[cfg(not(feature = "http"))]
+                {
+                    return Err(FinTSError::InvalidConfig("no transport configured".into()));
+                }
+            }
+        };
 
         Ok(BankClient {
             product_id: self.product_id,
@@ -374,5 +386,34 @@ impl DialogCore {
             .await;
         self.ended = true;
         res.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_builder() -> BankClientBuilder {
+        let bank =
+            BankConfig::new(Blz::new("12030000").unwrap(), "https://bank.example/fints").unwrap();
+        BankClient::builder(
+            ProductId::new("TESTPROD1").unwrap(),
+            ProductVersion::new("0.1").unwrap(),
+            bank,
+        )
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn builder_defaults_to_http_transport_when_feature_enabled() {
+        let client = sample_builder().build().unwrap();
+        assert_eq!(client.url(), "https://bank.example/fints");
+    }
+
+    #[cfg(not(feature = "http"))]
+    #[test]
+    fn builder_returns_invalid_config_without_transport_when_http_disabled() {
+        let err = sample_builder().build().unwrap_err();
+        assert!(matches!(err, FinTSError::InvalidConfig(_)));
     }
 }
