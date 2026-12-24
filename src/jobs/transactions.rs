@@ -218,7 +218,15 @@ pub(crate) async fn drive_transactions_loop(
         }
 
         if is_tan_challenge(&resp.codes) && !is_sca_exempt(&resp.codes) {
-            let tan = dialog.build_pending_tan_meta(&resp, negotiated_hktan_ver)?;
+            let tan = match dialog.build_pending_tan_meta(&resp, negotiated_hktan_ver) {
+                Ok(tan) => tan,
+                Err(err) => {
+                    if state.pages_fetched > 0 {
+                        return finalize_transactions(dialog, state, Some(err.to_string()));
+                    }
+                    return Err(err);
+                }
+            };
             let pending = PendingJobState::Transactions { tan, state };
             return Ok(dialog.set_pending_job(pending));
         }
@@ -250,7 +258,12 @@ fn ingest_page_response(
     state: &mut PendingTransactionsState,
     resp: ExchangeResponse,
 ) -> Result<PageOutcome> {
-    dialog.apply_response_updates(&resp.segments, &resp.codes)?;
+    if let Err(err) = dialog.apply_response_updates(&resp.segments, &resp.codes) {
+        if state.pages_fetched > 0 {
+            return Ok(PageOutcome::PartialFailure(err.to_string()));
+        }
+        return Err(err);
+    }
     state.notices.extend(
         resp.codes
             .unconsumed_notices(&["3040", "3072", "3076", "3920", "3955", "3956", "3957"]),
@@ -309,6 +322,11 @@ fn ingest_page_response(
     state.pages_fetched += 1;
 
     let Some(next_td) = resp.codes.touchdown_point() else {
+        if resp.codes.has_code("3040") {
+            return Ok(PageOutcome::PartialFailure(
+                "bank returned 3040 without a touchdown token".into(),
+            ));
+        }
         return Ok(PageOutcome::Done);
     };
 

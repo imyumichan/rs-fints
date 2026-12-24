@@ -111,6 +111,8 @@ pub struct TestCamtPage {
     pub fail_with_code: Option<(String, String)>,
     /// Emit a single `9075` SCA-required response when `HKTAN` is absent on this page.
     pub require_9075_if_no_hktan: bool,
+    /// Reject requests missing a valid `HKTAN:4` for `HKCAZ` with return code `9370`.
+    pub reject_missing_hktan_with_9370: bool,
 }
 
 /// Single synthetic MT940/MT942 statement page returned by `HIKAZ:5–7`.
@@ -130,6 +132,8 @@ pub struct TestMt940Page {
     pub fail_with_code: Option<(String, String)>,
     /// Emit a single `9075` SCA-required response when `HKTAN` is absent on this page.
     pub require_9075_if_no_hktan: bool,
+    /// Reject requests missing a valid `HKTAN:4` for `HKKAZ` with return code `9370`.
+    pub reject_missing_hktan_with_9370: bool,
 }
 
 /// Synthetic SCA challenge behavior used by [`crate::DummyBank`] on normal dialog `open()`.
@@ -227,6 +231,8 @@ pub struct DummyBankConfig {
     pub camt_pages: Vec<TestCamtPage>,
     /// Synthetic MT940/MT942 pages served by `HKKAZ:5–7`.
     pub mt940_pages: Vec<TestMt940Page>,
+    /// `(order_code, tan_required)` entries emitted in `HIPINS:1` (`"J"` / `"N"`).
+    pub hipins_tan_required: Vec<(String, bool)>,
 }
 
 impl Default for DummyBankConfig {
@@ -293,6 +299,12 @@ impl Default for DummyBankConfig {
             hksal_require_tan: None,
             camt_pages: Vec::new(),
             mt940_pages: Vec::new(),
+            hipins_tan_required: vec![
+                ("HKSAL".into(), false),
+                ("HKCAZ".into(), true),
+                ("HKKAZ".into(), false),
+                ("HKTAB".into(), false),
+            ],
         }
     }
 }
@@ -428,6 +440,26 @@ impl DummyBankConfig {
         self
     }
 
+    /// Configure whether `HIPINS:1` marks `order_code` as requiring TAN (`"J"`) or not (`"N"`).
+    #[must_use]
+    pub fn with_hipins_tan_required(
+        mut self,
+        order_code: impl Into<String>,
+        required: bool,
+    ) -> Self {
+        let order_code = order_code.into();
+        if let Some((_, existing)) = self
+            .hipins_tan_required
+            .iter_mut()
+            .find(|(code, _)| code == &order_code)
+        {
+            *existing = required;
+        } else {
+            self.hipins_tan_required.push((order_code, required));
+        }
+        self
+    }
+
     /// Build the BPD segments for this bank configuration starting at `next_seg_num`.
     pub fn build_bpd_segments(&self, next_seg_num: &mut u16) -> Vec<RawSegment> {
         let mut segs = Vec::new();
@@ -474,6 +506,17 @@ impl DummyBankConfig {
         ));
 
         // HIPINS:1
+        let mut hipins_group = vec![
+            Element::text("5"),
+            Element::text("20"),
+            Element::text("6"),
+            Element::text("Anmeldename"),
+            Element::text("Kunden-ID"),
+        ];
+        for (order_code, required) in &self.hipins_tan_required {
+            hipins_group.push(Element::text(order_code.as_str()));
+            hipins_group.push(Element::text(if *required { "J" } else { "N" }));
+        }
         segs.push(RawSegment::new(
             "HIPINS",
             alloc(next_seg_num),
@@ -482,21 +525,7 @@ impl DummyBankConfig {
                 Element::text("1"),
                 Element::text("1"),
                 Element::text("0"),
-                Element::group(vec![
-                    Element::text("5"),
-                    Element::text("20"),
-                    Element::text("6"),
-                    Element::text("Anmeldename"),
-                    Element::text("Kunden-ID"),
-                    Element::text("HKSAL"),
-                    Element::text("N"),
-                    Element::text("HKCAZ"),
-                    Element::text("J"),
-                    Element::text("HKKAZ"),
-                    Element::text("N"),
-                    Element::text("HKTAB"),
-                    Element::text("N"),
-                ]),
+                Element::group(hipins_group),
             ],
         ));
 

@@ -29,6 +29,8 @@ pub struct RecordedRequest {
     pub hktan_medium: Option<String>,
     /// Submitted TAN extracted from `HNSHA` DE 3 (`<pin>:<tan>`), if present.
     pub submitted_tan: Option<String>,
+    /// Touchdown token (`Aufsetzpunkt`) from `HKCAZ` DE 7 or `HKKAZ` DE 6, if present.
+    pub touchdown: Option<String>,
 }
 
 #[derive(Debug)]
@@ -311,6 +313,24 @@ impl DummyBank {
                 ),
             ));
         }
+        let hnhbs_msg_num: u32 = hnhbs
+            .element(0)
+            .and_then(Element::as_text)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                TransportError::new(
+                    TransportErrorKind::Other,
+                    "dummybank: missing or invalid HNHBS message_number",
+                )
+            })?;
+        if hnhbs_msg_num != req_msg_num {
+            return Err(TransportError::new(
+                TransportErrorKind::Other,
+                format!(
+                    "dummybank: HNHBS message_number {hnhbs_msg_num} != HNHBK message_number {req_msg_num}"
+                ),
+            ));
+        }
 
         let business = &inner[1..inner.len() - 1];
         let business_codes: Vec<String> = business.iter().map(|s| s.code.clone()).collect();
@@ -343,6 +363,16 @@ impl DummyBank {
         let hktan_medium = hktan_seg_opt
             .and_then(|s| s.element(10))
             .and_then(Element::as_text)
+            .map(str::to_owned);
+        let touchdown = business
+            .iter()
+            .find_map(|s| match s.code.as_str() {
+                "HKCAZ" => s.element(6),
+                "HKKAZ" => s.element(5),
+                _ => None,
+            })
+            .and_then(Element::as_text)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
         let mut state = self.state.lock().map_err(|_| {
@@ -404,6 +434,7 @@ impl DummyBank {
             hktan_order_code,
             hktan_medium,
             submitted_tan: submitted_tan.clone(),
+            touchdown,
         });
 
         // Verify PIN
@@ -1361,7 +1392,17 @@ impl DummyBank {
                 return build_response_envelope(&dialog_id, req_msg_num, &[hirmg, hirms]);
             };
 
-            if page.require_9075_if_no_hktan && hktan.is_none() {
+            if page.reject_missing_hktan_with_9370 && !has_valid_hktan4(hktan, "HKCAZ") {
+                return build_order_error_response(
+                    &dialog_id,
+                    req_msg_num,
+                    hkcaz.number,
+                    "9370",
+                    "Auftrag ohne gültiges HKTAN:4 nicht zulässig.",
+                );
+            }
+
+            if page.require_9075_if_no_hktan && !has_valid_hktan4(hktan, "HKCAZ") {
                 return build_9075_response(&dialog_id, req_msg_num, hkcaz.number);
             }
 
@@ -1395,50 +1436,23 @@ impl DummyBank {
                 );
             }
 
-            let mut resp_segs = vec![
-                RawSegment::new(
-                    "HIRMG",
-                    2,
-                    2,
-                    vec![Element::group(vec![
-                        Element::text("0010"),
-                        Element::Empty,
-                        Element::text("Nachricht entgegengenommen."),
-                    ])],
-                ),
-                RawSegment::new(
-                    "HIRMS",
-                    3,
-                    2,
-                    build_order_ok_hirms(hktan.is_some(), page.next_touchdown.as_deref()),
-                )
-                .with_reference(hkcaz.number),
-                DummyBankConfig::build_hicaz_segment(
-                    4,
-                    hkcaz.number,
-                    account_elem,
-                    &req_desc,
-                    &page.booked_xmls,
-                    page.pending_xml.as_deref(),
-                ),
-            ];
-            if let Some(hktan_seg) = hktan {
-                resp_segs.push(
-                    RawSegment::new(
-                        "HITAN",
-                        5,
-                        hktan_seg.version,
-                        vec![
-                            Element::text("4"),
-                            Element::Empty,
-                            Element::Empty,
-                            Element::text("nochallenge"),
-                        ],
+            return build_statement_ok_response(
+                &dialog_id,
+                req_msg_num,
+                hkcaz.number,
+                hktan,
+                page.next_touchdown.as_deref(),
+                |seg_num| {
+                    DummyBankConfig::build_hicaz_segment(
+                        seg_num,
+                        hkcaz.number,
+                        account_elem,
+                        &req_desc,
+                        &page.booked_xmls,
+                        page.pending_xml.as_deref(),
                     )
-                    .with_reference(hktan_seg.number),
-                );
-            }
-            return build_response_envelope(&dialog_id, req_msg_num, &resp_segs);
+                },
+            );
         }
 
         // Dispatch HKKAZ (MT940/MT942 transactions)
@@ -1480,7 +1494,17 @@ impl DummyBank {
                 return build_response_envelope(&dialog_id, req_msg_num, &[hirmg, hirms]);
             };
 
-            if page.require_9075_if_no_hktan && hktan.is_none() {
+            if page.reject_missing_hktan_with_9370 && !has_valid_hktan4(hktan, "HKKAZ") {
+                return build_order_error_response(
+                    &dialog_id,
+                    req_msg_num,
+                    hkkaz.number,
+                    "9370",
+                    "Auftrag ohne gültiges HKTAN:4 nicht zulässig.",
+                );
+            }
+
+            if page.require_9075_if_no_hktan && !has_valid_hktan4(hktan, "HKKAZ") {
                 return build_9075_response(&dialog_id, req_msg_num, hkkaz.number);
             }
 
@@ -1513,49 +1537,22 @@ impl DummyBank {
                 );
             }
 
-            let mut resp_segs = vec![
-                RawSegment::new(
-                    "HIRMG",
-                    2,
-                    2,
-                    vec![Element::group(vec![
-                        Element::text("0010"),
-                        Element::Empty,
-                        Element::text("Nachricht entgegengenommen."),
-                    ])],
-                ),
-                RawSegment::new(
-                    "HIRMS",
-                    3,
-                    2,
-                    build_order_ok_hirms(hktan.is_some(), page.next_touchdown.as_deref()),
-                )
-                .with_reference(hkkaz.number),
-                DummyBankConfig::build_hikaz_segment(
-                    4,
-                    hkkaz.version,
-                    hkkaz.number,
-                    page.booked_mt940.as_deref(),
-                    page.pending_mt942.as_deref(),
-                ),
-            ];
-            if let Some(hktan_seg) = hktan {
-                resp_segs.push(
-                    RawSegment::new(
-                        "HITAN",
-                        5,
-                        hktan_seg.version,
-                        vec![
-                            Element::text("4"),
-                            Element::Empty,
-                            Element::Empty,
-                            Element::text("nochallenge"),
-                        ],
+            return build_statement_ok_response(
+                &dialog_id,
+                req_msg_num,
+                hkkaz.number,
+                hktan,
+                page.next_touchdown.as_deref(),
+                |seg_num| {
+                    DummyBankConfig::build_hikaz_segment(
+                        seg_num,
+                        hkkaz.version,
+                        hkkaz.number,
+                        page.booked_mt940.as_deref(),
+                        page.pending_mt942.as_deref(),
                     )
-                    .with_reference(hktan_seg.number),
-                );
-            }
-            return build_response_envelope(&dialog_id, req_msg_num, &resp_segs);
+                },
+            );
         }
 
         Err(TransportError::new(
@@ -1563,6 +1560,86 @@ impl DummyBank {
             "dummybank: unsupported request segments",
         ))
     }
+}
+
+fn has_valid_hktan4(hktan: Option<&RawSegment>, order_code: &str) -> bool {
+    let Some(seg) = hktan else {
+        return false;
+    };
+    seg.element(0).and_then(Element::as_text) == Some("4")
+        && seg.element(1).and_then(Element::as_text) == Some(order_code)
+}
+
+fn build_statement_ok_response(
+    dialog_id: &str,
+    req_msg_num: u32,
+    order_ref_num: u16,
+    hktan: Option<&RawSegment>,
+    next_touchdown: Option<&str>,
+    build_data_seg: impl FnOnce(u16) -> RawSegment,
+) -> Result<Vec<u8>, TransportError> {
+    let mut next_seg_num: u16 = 2;
+    let mut resp_segs = vec![RawSegment::new(
+        "HIRMG",
+        next_seg_num,
+        2,
+        vec![Element::group(vec![
+            Element::text("0010"),
+            Element::Empty,
+            Element::text("Nachricht entgegengenommen."),
+        ])],
+    )];
+    next_seg_num += 1;
+
+    resp_segs.push(
+        RawSegment::new(
+            "HIRMS",
+            next_seg_num,
+            2,
+            build_order_ok_hirms(false, next_touchdown),
+        )
+        .with_reference(order_ref_num),
+    );
+    next_seg_num += 1;
+
+    if let Some(hktan_seg) = hktan {
+        resp_segs.push(
+            RawSegment::new(
+                "HIRMS",
+                next_seg_num,
+                2,
+                vec![Element::group(vec![
+                    Element::text("3076"),
+                    Element::Empty,
+                    Element::text("SCA nicht erforderlich."),
+                ])],
+            )
+            .with_reference(hktan_seg.number),
+        );
+        next_seg_num += 1;
+    }
+
+    resp_segs.push(build_data_seg(next_seg_num));
+    next_seg_num += 1;
+
+    if let Some(hktan_seg) = hktan {
+        resp_segs.push(
+            RawSegment::new(
+                "HITAN",
+                next_seg_num,
+                hktan_seg.version,
+                vec![
+                    Element::text("4"),
+                    Element::Empty,
+                    Element::Empty,
+                    Element::text("nochallenge"),
+                ],
+            )
+            .with_reference(hktan_seg.number),
+        );
+    }
+
+    build_response_envelope(dialog_id, req_msg_num, &resp_segs)
 }
 
 fn build_order_ok_hirms(has_hktan: bool, next_touchdown: Option<&str>) -> Vec<Element> {
