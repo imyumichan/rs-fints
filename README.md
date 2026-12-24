@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/imyumichan/rs-fints/actions/workflows/ci.yml/badge.svg)](https://github.com/imyumichan/rs-fints/actions/workflows/ci.yml)
 [![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-blue.svg)](Cargo.toml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#license)
 
 Pure-Rust **FinTS 3.0 PIN/TAN** client library for German banks.
 
@@ -257,4 +257,13 @@ cargo test --workspace --all-features
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT License ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in `rs-fints` by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

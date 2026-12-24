@@ -3,7 +3,7 @@ name = "dummybank"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 publish = false
 description = "In-process synthetic FinTS 3.0 bank server for rs-fints integration testing"
 

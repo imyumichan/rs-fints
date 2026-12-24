@@ -86,3 +86,9 @@ cargo test --workspace --all-features
 - Keep one logical change per commit.
 - Use an imperative, capitalized subject line under 100 characters with no trailing period (e.g., `Add HITANS v7 decoupled polling timeout check`).
 - Add a concise bulleted body (`- ...`, lines ≤ 80 chars) when explaining *why* or summarizing multi-file changes.
+
+## License
+
+`rs-fints` is dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in `rs-fints` by you, as defined in Section 5 of the Apache License, Version 2.0, shall be dual-licensed as above, without any additional terms or conditions.
