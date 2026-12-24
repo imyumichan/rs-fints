@@ -258,7 +258,8 @@ pub(crate) mod wire;
 pub use banks::directory::{BankDirectory, BankEntry, CsvBankDirectory};
 pub use banks::quirks::{Quirk, QuirkPipeline};
 pub use banks::{
-    BankConfig, BankProfile, BookingIdSource, InitMode, TanOverride, UserIdRule, profile_for_blz,
+    BankConfig, BankProfile, BookingIdSource, InitMode, ProfileMaturity, TanOverride, UserIdRule,
+    profile_for_blz,
 };
 pub use error::{
     BankError, ErrorCategory, FinTSError, OrderKind, Result, TransportError, TransportErrorKind,

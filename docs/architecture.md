@@ -61,7 +61,7 @@ Exposed publicly under `tooling`; selected output types (`AccountBalance`, `Bala
 ### Layer 5: Return Codes, Error Taxonomy & Bank Quirks (`src/return_code.rs`, `src/error.rs`, `src/banks/`)
 
 - **`ResponseCodes` (`src/return_code.rs`):** Parses `HIRMG`/`HIRMS`, correlates `HIRMS` references to outgoing segment codes, classifies `0xxx`–`2xxx` as `Success`, `3xxx` as `Warning`, and `9xxx` as `Error`, and selects `primary_error()` by priority (credential errors → `9391` → specific segment `9xxx` → specific message `9xxx` → `9340` → generic `9010`/`9050`/`9800`).
-- **Declarative `BankProfile` (`src/banks/mod.rs`):** Encodes `InitMode`, `TanOverride`, `UserIdRule`, and `BookingIdSource` cleanly without hardcoding BLZ checks in protocol handlers.
+- **Declarative `BankProfile` (`src/banks/mod.rs`):** Encodes `ProfileMaturity`, `InitMode`, `TanOverride`, `UserIdRule`, and `BookingIdSource` cleanly without hardcoding BLZ checks in protocol handlers.
 
 ### Layer 6: Transport, Secrets & Masked Tracing (`src/transport.rs`, `src/secret.rs`, `src/trace.rs`)
 

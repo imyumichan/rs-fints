@@ -50,7 +50,7 @@ fn build_client_from_csv(csv_bytes: &[u8], raw_blz: &str) -> rs_fints::Result<Ba
 }
 ```
 
-`BankClient::builder` automatically resolves a declarative `BankProfile` via `profile_for_blz(&blz)` and installs `QuirkPipeline::default_tolerant()`. You can override either with `.with_profile(...)`, `.with_quirks(...)`, `.with_transport(...)`, or `.with_clock(...)`.
+`BankClient::builder` automatically resolves a declarative `BankProfile` via `profile_for_blz(&blz)` and installs `QuirkPipeline::default_tolerant()`. All built-in profiles are currently `ProfileMaturity::Provisional` (with exact BLZ matches plus heuristic 4th-digit BLZ matching for Sparkassen and Volks-/Raiffeisenbanken) and can be inspected via `client.profile().maturity`. You can override either with `.with_profile(...)`, `.with_quirks(...)`, `.with_transport(...)`, or `.with_clock(...)`.
 
 ## 4. Synchronising Once (`synchronise`)
 

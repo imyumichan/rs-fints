@@ -35,11 +35,11 @@ For every dialog init or business order, `rs-fints` decides whether to attach `H
 
 1. **PIN-only (`"999"`):** never attaches `HKTAN`.
 2. **Dialog init (`HKIDN`):**
-   - `InitMode::DirectPinOnly` (e.g., ING-DiBa) → never attaches `HKTAN`.
+   - `InitMode::DirectPinOnly` (e.g., ING-DiBa's provisional built-in default) → never attaches `HKTAN`.
    - Explicit `BankProfile::tan_overrides` for `"HKIDN"` → honored.
    - Otherwise → attaches `HKTAN:4` whenever BPD advertises `HKTAN >= 6`.
 3. **Business orders (`HKSAL`, `HKCAZ`, `HKKAZ`, `HKSPA`, `HKTAB`):**
-   1. `BankProfile::tan_overrides` (e.g., Consorsbank forces `HKTAN` on `HKSAL`/`HKKAZ`).
+   1. `BankProfile::tan_overrides` (e.g., Consorsbank's provisional built-in default forces `HKTAN` on `HKSAL`/`HKKAZ`).
    2. `SessionState::tan_required_learned` (order codes learned from prior `9075` responses).
    3. `Bpd::tan_required_by_hipins(order_code)` from the bank's `HIPINS:1` segment.
 

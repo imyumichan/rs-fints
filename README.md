@@ -199,7 +199,7 @@ async fn resume_after_user_input(
 
 ## Bank Profiles, Directory Lookup & Quirks
 
-- **Declarative profiles (`rs_fints::banks`):** Built-in profiles for DKB, comdirect, Consorsbank, ING-DiBa, HypoVereinsbank, Sparkassen (Finanz Informatik), Volks- und Raiffeisenbanken (Atruvia), and a conservative default. Resolved automatically via `profile_for_blz(&blz)` and overridable per `BankConfig` or `BankClientBuilder`.
+- **Declarative profiles (`rs_fints::banks`):** Built-in profiles for DKB, comdirect, Consorsbank, ING-DiBa, HypoVereinsbank, Sparkassen (Finanz Informatik), Volks- und Raiffeisenbanken (Atruvia), and a conservative default, each carrying an explicit `ProfileMaturity` (currently `Provisional` pending masked live-trace verification). Resolved automatically via `profile_for_blz(&blz)` (exact BLZ list plus heuristic 4th-digit matching) and overridable per `BankConfig` or `BankClientBuilder`.
 - **Bank directory (`CsvBankDirectory`):** Load either a simple 4-column `blz;bic;name;url` CSV or a DK `fints_institute.csv` export.
 - **3-stage `QuirkPipeline`:** Hook outgoing requests, raw responses, and unwrapped `HNVSD` payloads without modifying the strict wire tokenizer.
 

@@ -14,10 +14,11 @@ use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
-    BankClient, BankConfig, Blz, BoxFuture, Clock, Credentials, DateRange, Dialog,
-    FetchCompleteness, FetchOptions, FinTSError, PausedDialog, PendingResume, Pin, ProductId,
-    ProductVersion, SecurityFunction, SessionState, StatementFormat, Step, Tan, TanMedia,
-    TransactionStatus, Transport, TransportError, UserId, open, synchronise,
+    BankClient, BankConfig, BankProfile, Blz, BookingIdSource, BoxFuture, Clock, Credentials,
+    DateRange, Dialog, FetchCompleteness, FetchOptions, FinTSError, PausedDialog, PendingResume,
+    Pin, ProductId, ProductVersion, ProfileMaturity, SecurityFunction, SessionState,
+    StatementFormat, Step, Tan, TanMedia, TransactionStatus, Transport, TransportError, UserId,
+    open, synchronise,
 };
 use rust_decimal::Decimal;
 
@@ -360,9 +361,10 @@ async fn hkcaz_multipage_mid_tan_freeze_thaw_and_history_truncation() {
         done.value.transactions[0].amount,
         Decimal::from_str("100.00").unwrap()
     );
-    // DKB profile populates booking_id on Booked CAMT entries
+    // Provisional DKB profile defaults to BookingIdSource::None while preserving <AcctSvcrRef> in bank_reference
+    assert_eq!(done.value.transactions[0].booking_id, None);
     assert_eq!(
-        done.value.transactions[0].booking_id.as_deref(),
+        done.value.transactions[0].bank_reference.as_deref(),
         Some("REF-P1")
     );
     assert_eq!(
@@ -922,6 +924,98 @@ async fn submit_tan_minimal_9941_hitan_preserves_original_challenge_text_and_med
         panic!("expected Step::Done after valid TAN");
     };
     assert_eq!(opened.value.accounts.len(), 1);
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn explicit_booking_id_opt_in_populates_unique_booked_camt_entries_only() {
+    let pending_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <CreDtTm>2026-03-15T11:00:00Z</CreDtTm>
+      <Acct><Ccy>EUR</Ccy></Acct>
+      <Ntry>
+        <Amt Ccy="EUR">19.99</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>PDNG</Cd></Sts>
+        <AcctSvcrRef>PEND-REF</AcctSvcrRef>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#
+        .to_vec();
+
+    let cfg = DummyBankConfig::default().with_camt_pages(vec![TestCamtPage {
+        expected_touchdown: None,
+        booked_xmls: vec![
+            sample_camt_xml("UNIQUE-REF", "100.00", "CRDT", "Payer 1"),
+            sample_camt_xml("DUP-REF", "25.00", "DBIT", "Merchant A"),
+            sample_camt_xml("DUP-REF", "30.00", "DBIT", "Merchant B"),
+        ],
+        pending_xml: Some(pending_xml),
+        next_touchdown: None,
+        ..TestCamtPage::default()
+    }]);
+
+    let bank = Arc::new(DummyBank::new(cfg));
+    let bank_transport = Arc::clone(&bank);
+    let clock = Arc::new(FakeClock::new(1_773_576_000));
+    let bank_cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://dummybank.invalid/fints",
+    )
+    .unwrap()
+    .with_profile(BankProfile {
+        booking_id_source: BookingIdSource::CamtEntryAcctSvcrRef,
+        ..rs_fints::banks::dkb()
+    });
+    let client = BankClient::builder(
+        ProductId::new("TESTPRODUCT1").unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        bank_cfg,
+    )
+    .with_transport(bank_transport)
+    .with_clock(clock)
+    .build()
+    .unwrap();
+
+    assert_eq!(client.profile().maturity, ProfileMaturity::Provisional);
+
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let (mut dialog, _) = open_ready_dialog(&client, &creds, "921").await;
+    let acct = dialog.accounts()[0].clone();
+
+    let Step::Done(done) = dialog
+        .transactions(&acct, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done from HKCAZ");
+    };
+
+    assert_eq!(done.value.transactions.len(), 4);
+
+    // Unique booked entry: booking_id populated and bank_reference preserved
+    let unique = &done.value.transactions[0];
+    assert_eq!(unique.status, TransactionStatus::Booked);
+    assert_eq!(unique.booking_id.as_deref(), Some("UNIQUE-REF"));
+    assert_eq!(unique.bank_reference.as_deref(), Some("UNIQUE-REF"));
+
+    // Same-statement colliding booked entries: booking_id cleared, bank_reference preserved
+    for colliding in &done.value.transactions[1..=2] {
+        assert_eq!(colliding.status, TransactionStatus::Booked);
+        assert_eq!(colliding.booking_id, None);
+        assert_eq!(colliding.bank_reference.as_deref(), Some("DUP-REF"));
+    }
+
+    // Pending entry: booking_id left None even when <AcctSvcrRef> is present
+    let pending = &done.value.transactions[3];
+    assert_eq!(pending.status, TransactionStatus::Pending);
+    assert_eq!(pending.booking_id, None);
+    assert_eq!(pending.bank_reference.as_deref(), Some("PEND-REF"));
+
     dialog.end().await.unwrap();
     assert!(bank.all_dialogs_ended());
 }

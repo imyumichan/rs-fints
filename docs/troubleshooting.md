@@ -71,5 +71,25 @@ After reproducing the issue, call `recorder.to_json()?` to export a `"rs-fints-t
 
 ## Handling a Bank-Specific Quirk
 
-1. **Protocol behavior differences** (direct PIN-only login, forced `HKTAN` attachment, user ID suffix rules, stable CAMT booking IDs): construct a custom `BankProfile` and pass it to `BankConfig::with_profile(...)` or `BankClientBuilder::with_profile(...)`.
+All built-in `BankProfile` presets currently carry `ProfileMaturity::Provisional` until verified against consented masked live-bank replay traces in CI, and all built-in profiles default to `BookingIdSource::None` so `Transaction::booking_id` is never populated without a verified stability guarantee (note that `Transaction::bank_reference` still preserves CAMT `<AcctSvcrRef>` and MT940 `:61:` references).
+
+1. **Protocol behavior differences** (direct PIN-only login, forced `HKTAN` attachment, user ID suffix rules, stable CAMT booking IDs): override the resolved profile with `BankConfig::with_profile(...)` or `BankClientBuilder::with_profile(...)`. For example, to fall back to conservative defaults on a provisional profile (such as `ing()` or `consorsbank()`), pass `default_profile()`; or opt into CAMT `<AcctSvcrRef>` booking IDs once verified for a bank:
+
+   ```rust
+   use rs_fints::banks::default_profile;
+   use rs_fints::{BankConfig, BankProfile, Blz, BookingIdSource};
+
+   // Fall back to standard FinTS 3.0 defaults instead of a provisional bank-specific override:
+   let standard_cfg = BankConfig::new(Blz::new("50010517")?, "https://fints.example/fints")?
+       .with_profile(default_profile());
+
+   // Or opt into CAMT <AcctSvcrRef> as booking_id on a bank whose reference uniqueness you verified:
+   let custom_cfg = BankConfig::new(Blz::new("12030000")?, "https://fints.example/fints")?
+       .with_profile(BankProfile {
+           id: "dkb-custom",
+           booking_id_source: BookingIdSource::CamtEntryAcctSvcrRef,
+           ..default_profile()
+       });
+   ```
+
 2. **Wire framing anomalies** (stray control bytes, BOM prefixes, malformed bank-specific syntax): implement the `Quirk` trait (`fix_outgoing_request`, `fix_raw_response`, `fix_unwrapped_response`), append it to `QuirkPipeline::default_tolerant().with_quirk(...)`, and pass it to `BankClientBuilder::with_quirks(...)`.
