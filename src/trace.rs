@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use quick_xml::events::{BytesText, Event};
+use quick_xml::events::{BytesDecl, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use serde::{Deserialize, Serialize};
 
@@ -591,26 +591,70 @@ fn backpatch_hnhbk_length(outer: &mut [u8]) -> Result<()> {
 /// Mask sensitive XML text nodes inside a CAMT.052 document while preserving XML structure,
 /// attributes (including currency `Ccy`), namespaces, and entry counts.
 fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
-    let mut reader = Reader::from_reader(xml);
+    let decoded = crate::formats::camt052::decode_xml_to_utf8(xml)?;
+    let mut reader = Reader::from_str(decoded.as_ref());
     reader.config_mut().trim_text(false);
 
-    let mut writer = Writer::new(Vec::with_capacity(xml.len()));
-    let mut buf = Vec::new();
+    let mut writer = Writer::new(Vec::with_capacity(decoded.len()));
     let mut stack: Vec<String> = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
+            Ok(Event::Decl(decl)) => {
+                let is_non_utf8 = match decl.encoding() {
+                    Some(Ok(enc)) => !enc.eq_ignore_ascii_case(b"utf-8"),
+                    Some(Err(err)) => {
+                        return Err(FinTSError::Parse(format!(
+                            "failed to parse CAMT XML declaration encoding during trace masking: {err}"
+                        )));
+                    }
+                    None => false,
+                };
+                if is_non_utf8 {
+                    let version_bytes = decl.version().map_err(|err| {
+                        FinTSError::Parse(format!(
+                            "failed to parse CAMT XML declaration version during trace masking: {err}"
+                        ))
+                    })?;
+                    let version = std::str::from_utf8(&version_bytes).map_err(|err| {
+                        FinTSError::Parse(format!(
+                            "CAMT XML declaration version is not valid UTF-8: {err}"
+                        ))
+                    })?;
+                    let standalone_bytes = match decl.standalone() {
+                        Some(Ok(val)) => Some(val),
+                        Some(Err(err)) => {
+                            return Err(FinTSError::Parse(format!(
+                                "failed to parse CAMT XML declaration standalone during trace masking: {err}"
+                            )));
+                        }
+                        None => None,
+                    };
+                    let standalone = match standalone_bytes.as_deref() {
+                        Some(bytes) => Some(std::str::from_utf8(bytes).map_err(|err| {
+                            FinTSError::Parse(format!(
+                                "CAMT XML declaration standalone is not valid UTF-8: {err}"
+                            ))
+                        })?),
+                        None => None,
+                    };
+                    let rewritten = BytesDecl::new(version, Some("UTF-8"), standalone);
+                    writer
+                        .write_event(Event::Decl(rewritten))
+                        .map_err(xml_write_err)?;
+                } else {
+                    writer
+                        .write_event(Event::Decl(decl))
+                        .map_err(xml_write_err)?;
+                }
+            }
             Ok(Event::Start(e)) => {
                 stack.push(local_xml_name(e.name().as_ref()));
-                writer
-                    .write_event(Event::Start(e.into_owned()))
-                    .map_err(xml_write_err)?;
+                writer.write_event(Event::Start(e)).map_err(xml_write_err)?;
             }
             Ok(Event::End(e)) => {
                 stack.pop();
-                writer
-                    .write_event(Event::End(e.into_owned()))
-                    .map_err(xml_write_err)?;
+                writer.write_event(Event::End(e)).map_err(xml_write_err)?;
             }
             Ok(Event::Text(e)) => {
                 let raw = e
@@ -623,9 +667,7 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
                         .write_event(Event::Text(BytesText::new(&masked)))
                         .map_err(xml_write_err)?;
                 } else {
-                    writer
-                        .write_event(Event::Text(e.into_owned()))
-                        .map_err(xml_write_err)?;
+                    writer.write_event(Event::Text(e)).map_err(xml_write_err)?;
                 }
             }
             Ok(Event::CData(e)) => {
@@ -637,16 +679,12 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
                         .write_event(Event::Text(BytesText::new(&masked)))
                         .map_err(xml_write_err)?;
                 } else {
-                    writer
-                        .write_event(Event::CData(e.into_owned()))
-                        .map_err(xml_write_err)?;
+                    writer.write_event(Event::CData(e)).map_err(xml_write_err)?;
                 }
             }
             Ok(Event::Eof) => break,
             Ok(other) => {
-                writer
-                    .write_event(other.into_owned())
-                    .map_err(xml_write_err)?;
+                writer.write_event(other).map_err(xml_write_err)?;
             }
             Err(err) => {
                 return Err(FinTSError::Parse(format!(
@@ -654,7 +692,6 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
                 )));
             }
         }
-        buf.clear();
     }
 
     Ok(writer.into_inner())

@@ -1,7 +1,9 @@
 //! Streaming, namespace-agnostic ISO 20022 `camt.052.001.02`–`.08` XML statement parser.
 
+use std::borrow::Cow;
 use std::str::FromStr;
 
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use jiff::civil::Date;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -139,6 +141,7 @@ struct EntryBuilder {
 ///
 /// # Guarantees
 ///
+/// - Detects BOMs and `<?xml ... encoding="..."?>` declarations (including ISO-8859-1, Windows-1252, ISO-8859-15, and UTF-16LE/BE), transcoding strictly to UTF-8 and failing closed on unsupported, conflicting, malformed, or unmappable encodings.
 /// - Rejects non-CAMT.052 documents (such as `camt.053` `<BkToCstmrStmt>`) with [`FinTSError::Parse`].
 /// - Preserves exact `Decimal` scale with zero floating-point conversion.
 /// - Never invents a default currency or copies `<Rpt><CreDtTm>` into `booking_date`.
@@ -179,14 +182,14 @@ pub fn parse_camt052(
     default_pending: bool,
     booking_id_source: BookingIdSource,
 ) -> Result<Vec<Transaction>> {
-    if xml.iter().all(u8::is_ascii_whitespace) {
+    let decoded = decode_xml_to_utf8(xml)?;
+    if decoded.bytes().all(|b| b.is_ascii_whitespace()) {
         return Err(FinTSError::Parse("CAMT.052 XML payload is empty".into()));
     }
 
-    let mut reader = Reader::from_reader(xml);
+    let mut reader = Reader::from_str(decoded.as_ref());
     reader.config_mut().trim_text(false);
 
-    let mut buf = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     let mut text_buf = String::new();
     let mut current_ccy_attr: Option<String> = None;
@@ -203,7 +206,7 @@ pub fn parse_camt052(
     let mut transactions: Vec<Transaction> = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let local = local_name(e.name().as_ref())?;
                 validate_root(&stack, &local, &mut saw_root_doc, &mut saw_acct_rpt)?;
@@ -313,7 +316,6 @@ pub fn parse_camt052(
             }
             _ => {}
         }
-        buf.clear();
     }
 
     if !saw_root_doc || !saw_acct_rpt {
@@ -324,6 +326,205 @@ pub fn parse_camt052(
 
     clear_colliding_booking_ids(&mut transactions);
     Ok(transactions)
+}
+
+/// Decode raw CAMT.052 XML bytes to UTF-8, honoring BOMs and `<?xml ... encoding="..."?>`
+/// declarations and failing closed on unsupported, conflicting, malformed, or unmappable inputs.
+pub(crate) fn decode_xml_to_utf8(xml: &[u8]) -> Result<Cow<'_, str>> {
+    // Check 4-byte UTF-32 BOMs before 2-byte UTF-16LE (`FF FE`), which shares the prefix.
+    if xml.starts_with(b"\xFF\xFE\x00\x00") || xml.starts_with(b"\x00\x00\xFE\xFF") {
+        return Err(FinTSError::Parse(
+            "CAMT.052 XML uses unsupported UTF-32 encoding".into(),
+        ));
+    }
+
+    if let Some(rest) = xml.strip_prefix(b"\xFF\xFE") {
+        return decode_utf16(rest, UTF_16LE);
+    }
+    if let Some(rest) = xml.strip_prefix(b"\xFE\xFF") {
+        return decode_utf16(rest, UTF_16BE);
+    }
+    if xml.starts_with(b"\x3C\x00\x3F\x00") {
+        return decode_utf16(xml, UTF_16LE);
+    }
+    if xml.starts_with(b"\x00\x3C\x00\x3F") {
+        return decode_utf16(xml, UTF_16BE);
+    }
+
+    if let Some(rest) = xml.strip_prefix(b"\xEF\xBB\xBF") {
+        if let Some(label) = parse_xml_decl_encoding(rest)? {
+            let declared =
+                Encoding::for_label_no_replacement(label.as_bytes()).ok_or_else(|| {
+                    FinTSError::Parse(format!(
+                        "CAMT.052 XML declares unsupported encoding '{label}'"
+                    ))
+                })?;
+            if declared != UTF_8 {
+                return Err(FinTSError::Parse(format!(
+                    "CAMT.052 XML declared encoding '{label}' conflicts with UTF-8 BOM"
+                )));
+            }
+        }
+        let decoded = std::str::from_utf8(rest).map_err(|err| {
+            FinTSError::Parse(format!("CAMT.052 XML contains invalid UTF-8: {err}"))
+        })?;
+        return Ok(Cow::Borrowed(decoded));
+    }
+
+    let encoding = match parse_xml_decl_encoding(xml)? {
+        None => UTF_8,
+        Some(label) => {
+            let enc = Encoding::for_label_no_replacement(label.as_bytes()).ok_or_else(|| {
+                FinTSError::Parse(format!(
+                    "CAMT.052 XML declares unsupported encoding '{label}'"
+                ))
+            })?;
+            if enc == UTF_16LE || enc == UTF_16BE {
+                return Err(FinTSError::Parse(format!(
+                    "CAMT.052 XML declares '{label}' in an 8-bit XML declaration"
+                )));
+            }
+            enc
+        }
+    };
+
+    if encoding == UTF_8 {
+        let decoded = std::str::from_utf8(xml).map_err(|err| {
+            FinTSError::Parse(format!("CAMT.052 XML contains invalid UTF-8: {err}"))
+        })?;
+        return Ok(Cow::Borrowed(decoded));
+    }
+
+    encoding
+        .decode_without_bom_handling_and_without_replacement(xml)
+        .ok_or_else(|| {
+            FinTSError::Parse(format!(
+                "CAMT.052 XML contains unmappable bytes for declared encoding '{}'",
+                encoding.name()
+            ))
+        })
+}
+
+fn decode_utf16<'a>(bytes: &'a [u8], encoding: &'static Encoding) -> Result<Cow<'a, str>> {
+    let decoded = encoding
+        .decode_without_bom_handling_and_without_replacement(bytes)
+        .ok_or_else(|| {
+            FinTSError::Parse(format!(
+                "CAMT.052 XML contains invalid {} byte sequence",
+                encoding.name()
+            ))
+        })?;
+    validate_utf16_decl(decoded.as_ref(), encoding)?;
+    Ok(decoded)
+}
+
+fn validate_utf16_decl(decoded: &str, actual: &'static Encoding) -> Result<()> {
+    let Some(label) = parse_xml_decl_encoding(decoded.as_bytes())? else {
+        return Ok(());
+    };
+    if label.trim().eq_ignore_ascii_case("utf-16") {
+        return Ok(());
+    }
+    let declared = Encoding::for_label_no_replacement(label.as_bytes()).ok_or_else(|| {
+        FinTSError::Parse(format!(
+            "CAMT.052 XML declares unsupported encoding '{label}'"
+        ))
+    })?;
+    if declared != actual {
+        return Err(FinTSError::Parse(format!(
+            "CAMT.052 XML declared encoding '{label}' conflicts with detected {} encoding",
+            actual.name()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_xml_decl_encoding(xml: &[u8]) -> Result<Option<String>> {
+    let trimmed = xml.trim_ascii_start();
+    if !trimmed.starts_with(b"<?xml") {
+        return Ok(None);
+    }
+
+    match trimmed.get(5) {
+        None => {
+            return Err(FinTSError::Parse(
+                "CAMT.052 XML has unclosed XML declaration".into(),
+            ));
+        }
+        Some(&b) if b.is_ascii_whitespace() || b == b'?' => {}
+        Some(_) => {
+            // Processing instruction such as `<?xml-stylesheet ...?>`, not an XML declaration.
+            return Ok(None);
+        }
+    }
+
+    let after_open = trimmed
+        .strip_prefix(b"<?")
+        .ok_or_else(|| FinTSError::Parse("CAMT.052 XML has malformed XML declaration".into()))?;
+    let end_pos = after_open
+        .windows(2)
+        .position(|w| w == b"?>")
+        .ok_or_else(|| FinTSError::Parse("CAMT.052 XML has unclosed XML declaration".into()))?;
+    let decl_bytes = after_open
+        .get(..end_pos)
+        .ok_or_else(|| FinTSError::Parse("CAMT.052 XML has malformed XML declaration".into()))?;
+
+    if !decl_bytes.is_ascii() {
+        return Err(FinTSError::Parse(
+            "CAMT.052 XML declaration contains non-ASCII bytes".into(),
+        ));
+    }
+    if decl_bytes
+        .iter()
+        .any(|&b| matches!(b, b'<' | b'>' | b'?' | b'/'))
+    {
+        return Err(FinTSError::Parse(
+            "CAMT.052 XML declaration contains invalid syntax".into(),
+        ));
+    }
+
+    let decl_str = std::str::from_utf8(decl_bytes).map_err(|err| {
+        FinTSError::Parse(format!(
+            "CAMT.052 XML declaration is not valid ASCII: {err}"
+        ))
+    })?;
+
+    let mut has_version = false;
+    let mut encoding: Option<String> = None;
+
+    for attr_res in BytesStart::from_content(decl_str, 3).attributes() {
+        let attr = attr_res.map_err(|err| {
+            FinTSError::Parse(format!("CAMT.052 malformed XML declaration: {err}"))
+        })?;
+        match attr.key.as_ref() {
+            b"version" => {
+                has_version = true;
+            }
+            b"encoding" => {
+                let val = std::str::from_utf8(attr.value.as_ref()).map_err(|err| {
+                    FinTSError::Parse(format!(
+                        "CAMT.052 XML declaration encoding is not valid ASCII: {err}"
+                    ))
+                })?;
+                encoding = Some(val.to_owned());
+            }
+            b"standalone" => {}
+            other => {
+                let name = String::from_utf8_lossy(other);
+                return Err(FinTSError::Parse(format!(
+                    "CAMT.052 XML declaration contains unsupported attribute '{name}'"
+                )));
+            }
+        }
+    }
+
+    if !has_version {
+        return Err(FinTSError::Parse(
+            "CAMT.052 XML declaration missing required 'version' attribute".into(),
+        ));
+    }
+
+    Ok(encoding)
 }
 
 fn validate_root(

@@ -551,6 +551,476 @@ fn camt052_multi_txdtls_does_not_promote_child_original_amount_or_fees() {
     );
 }
 
+fn build_camt052_body_bytes(nm: &[u8], ustrd: &[u8], cdata: &[u8], addtl: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        br#"<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <Ntry>
+        <Amt Ccy="EUR">42.50</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2026-03-14</Dt></BookgDt>
+        <AddtlNtryInf>"#,
+    );
+    body.extend_from_slice(addtl);
+    body.extend_from_slice(
+        br#"</AddtlNtryInf>
+        <NtryDtls>
+          <TxDtls>
+            <RltdPties>
+              <Cdtr><Pty><Nm>"#,
+    );
+    body.extend_from_slice(nm);
+    body.extend_from_slice(
+        br#"</Nm></Pty></Cdtr>
+            </RltdPties>
+            <RmtInf>
+              <Ustrd>"#,
+    );
+    body.extend_from_slice(ustrd);
+    body.extend_from_slice(b"</Ustrd>\n              <Ustrd><![CDATA[");
+    body.extend_from_slice(cdata);
+    body.extend_from_slice(
+        br#"]]></Ustrd>
+            </RmtInf>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#,
+    );
+    body
+}
+
+fn encode_utf16_le(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+fn encode_utf16_be(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_be_bytes).collect()
+}
+
+#[test]
+fn camt052_decodes_windows1252_aliases_with_umlauts_euro_and_cdata() {
+    // Windows-1252 / ISO-8859-1 (WHATWG) bytes:
+    // ä=0xE4, ö=0xF6, ü=0xFC, Ä=0xC4, Ö=0xD6, Ü=0xDC, ß=0xDF, €=0x80
+    let body = build_camt052_body_bytes(
+        b"B\xE4ckerei M\xFCller &amp; S\xF6hne \xC4\xD6\xDC\xDF \x80",
+        b"\xDCberweisung f\xFCr B\xFCroger\xE4te 42,50 \x80",
+        b"CDATA Gr\xF6\xDFe \xC4rger \xD6l \xDCbung \xDF \x80",
+        b"R\xFCck\xFCberweisung \xC4\xD6\xDC\xE4\xF6\xFC\xDF \x80",
+    );
+
+    let decls: &[&[u8]] = &[
+        br#"<?xml version="1.0" encoding="ISO-8859-1"?>"#,
+        br#"<?xml version='1.0' encoding='iso-8859-1'?>"#,
+        br#"<?xml version="1.0" encoding="Latin1"?>"#,
+        br#"<?xml version="1.0" encoding="Windows-1252"?>"#,
+        br#"<?xml version="1.0" encoding="CP1252"?>"#,
+    ];
+
+    for decl in decls {
+        let mut xml = Vec::with_capacity(decl.len() + 1 + body.len());
+        xml.extend_from_slice(decl);
+        xml.push(b'\n');
+        xml.extend_from_slice(&body);
+
+        let txns = parse_camt052(&xml, false, BookingIdSource::None)
+            .unwrap_or_else(|e| panic!("failed for decl {}: {e}", String::from_utf8_lossy(decl)));
+        assert_eq!(txns.len(), 1);
+        let tx = &txns[0];
+        assert_eq!(
+            tx.counterparty.as_ref().and_then(|c| c.name.as_deref()),
+            Some("Bäckerei Müller & Söhne ÄÖÜß €")
+        );
+        assert_eq!(
+            tx.remittance.as_deref(),
+            Some("Überweisung für Bürogeräte 42,50 € CDATA Größe Ärger Öl Übung ß €")
+        );
+        assert_eq!(
+            tx.posting_text.as_deref(),
+            Some("Rücküberweisung ÄÖÜäöüß €")
+        );
+    }
+}
+
+#[test]
+fn camt052_decodes_iso8859_15_euro_sign_0xa4() {
+    // In ISO-8859-15, 0xA4 is '€' (unlike Windows-1252 where 0xA4 is '¤').
+    let body = build_camt052_body_bytes(
+        b"K\xE4sehaus M\xFCller \xA4",
+        b"Betrag 42,50 \xA4 f\xFCr \xD6l",
+        b"CDATA \xC4\xD6\xDC\xDF \xA4",
+        b"Gutschrift \xA4",
+    );
+    let mut xml = br#"<?xml version="1.0" encoding="ISO-8859-15"?>"#.to_vec();
+    xml.push(b'\n');
+    xml.extend_from_slice(&body);
+
+    let txns = parse_camt052(&xml, false, BookingIdSource::None).unwrap();
+    assert_eq!(txns.len(), 1);
+    let tx = &txns[0];
+    assert_eq!(
+        tx.counterparty.as_ref().and_then(|c| c.name.as_deref()),
+        Some("Käsehaus Müller €")
+    );
+    assert_eq!(
+        tx.remittance.as_deref(),
+        Some("Betrag 42,50 € für Öl CDATA ÄÖÜß €")
+    );
+    assert_eq!(tx.posting_text.as_deref(), Some("Gutschrift €"));
+}
+
+#[test]
+fn camt052_handles_declaration_whitespace_standalone_and_non_decl_pi() {
+    // Leading ASCII whitespace (\r\n  ), spaces around '=', and standalone="yes"
+    let body_latin1 = build_camt052_body_bytes(
+        b"M\xFCller GmbH",
+        b"F\xFCr B\xFCro",
+        b"CDATA \xDF",
+        b"\xDCberweisung",
+    );
+    let mut xml_ws =
+        b"\r\n  <?xml version = \"1.0\" encoding = \"ISO-8859-1\" standalone = \"yes\" ?>\n"
+            .to_vec();
+    xml_ws.extend_from_slice(&body_latin1);
+
+    let txns = parse_camt052(&xml_ws, false, BookingIdSource::None).unwrap();
+    assert_eq!(txns.len(), 1);
+    assert_eq!(
+        txns[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Müller GmbH")
+    );
+    assert_eq!(txns[0].posting_text.as_deref(), Some("Überweisung"));
+
+    // Non-declaration PI (<?xml-stylesheet ...?>) is ignored; UTF-8 document parses cleanly
+    let body_utf8 = build_camt052_body_bytes(
+        "Bäckerei €".as_bytes(),
+        "Überweisung".as_bytes(),
+        "Größe".as_bytes(),
+        "Gutschrift".as_bytes(),
+    );
+    let mut xml_pi_utf8 = br#"<?xml-stylesheet type="text/xsl" href="camt.xsl"?>"#.to_vec();
+    xml_pi_utf8.push(b'\n');
+    xml_pi_utf8.extend_from_slice(&body_utf8);
+
+    let txns_pi = parse_camt052(&xml_pi_utf8, false, BookingIdSource::None).unwrap();
+    assert_eq!(txns_pi.len(), 1);
+    assert_eq!(
+        txns_pi[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Bäckerei €")
+    );
+
+    // Non-declaration PI carrying encoding="ISO-8859-1" must NOT override default UTF-8
+    let mut xml_pi_latin1 = br#"<?xml-stylesheet type="text/xsl" encoding="ISO-8859-1"?>"#.to_vec();
+    xml_pi_latin1.push(b'\n');
+    xml_pi_latin1.extend_from_slice(&body_latin1);
+    assert!(matches!(
+        parse_camt052(&xml_pi_latin1, false, BookingIdSource::None),
+        Err(FinTSError::Parse(_))
+    ));
+}
+
+#[test]
+fn camt052_handles_utf8_bom_and_rejects_empty_or_conflicting_declaration() {
+    let body_utf8 = build_camt052_body_bytes(
+        "Bäckerei Müller ÄÖÜß €".as_bytes(),
+        "Überweisung".as_bytes(),
+        "CDATA €".as_bytes(),
+        "Gutschrift".as_bytes(),
+    );
+
+    // 1. UTF-8 BOM + <?xml version="1.0" encoding="UTF-8"?>
+    let mut with_decl = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n".to_vec();
+    with_decl.extend_from_slice(&body_utf8);
+    let txns1 = parse_camt052(&with_decl, false, BookingIdSource::None).unwrap();
+    assert_eq!(
+        txns1[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Bäckerei Müller ÄÖÜß €")
+    );
+
+    // 2. UTF-8 BOM without XML declaration
+    let mut without_decl = b"\xEF\xBB\xBF".to_vec();
+    without_decl.extend_from_slice(&body_utf8);
+    let txns2 = parse_camt052(&without_decl, false, BookingIdSource::None).unwrap();
+    assert_eq!(
+        txns2[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Bäckerei Müller ÄÖÜß €")
+    );
+
+    // 3. BOM-only and BOM + whitespace rejected as empty
+    assert!(matches!(
+        parse_camt052(b"\xEF\xBB\xBF", false, BookingIdSource::None),
+        Err(FinTSError::Parse(_))
+    ));
+    assert!(matches!(
+        parse_camt052(b"\xEF\xBB\xBF \r\n\t", false, BookingIdSource::None),
+        Err(FinTSError::Parse(_))
+    ));
+
+    // 4. UTF-8 BOM + encoding="ISO-8859-1" conflict rejected
+    let ascii_body = build_camt052_body_bytes(b"Ascii", b"Pay", b"Data", b"Info");
+    let mut conflict = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n".to_vec();
+    conflict.extend_from_slice(&ascii_body);
+    let err = parse_camt052(&conflict, false, BookingIdSource::None).unwrap_err();
+    assert!(
+        matches!(err, FinTSError::Parse(ref msg) if msg.contains("conflicts")),
+        "expected BOM conflict error, got: {err:?}"
+    );
+
+    // 5. UTF-8 BOM + unknown encoding and UTF-8 BOM + invalid UTF-8 bytes rejected
+    let mut bom_unknown =
+        b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"NO-SUCH-CHARSET\"?>\n".to_vec();
+    bom_unknown.extend_from_slice(&ascii_body);
+    assert!(matches!(
+        parse_camt052(&bom_unknown, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("unsupported encoding")
+    ));
+
+    let mut bom_bad_utf8 = b"\xEF\xBB\xBF".to_vec();
+    bom_bad_utf8.extend_from_slice(&build_camt052_body_bytes(
+        b"M\xFCller",
+        b"Pay",
+        b"Data",
+        b"Info",
+    ));
+    assert!(matches!(
+        parse_camt052(&bom_bad_utf8, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("invalid UTF-8")
+    ));
+}
+
+#[test]
+fn camt052_handles_utf16_variants_and_rejects_conflicts_utf32_and_8bit_utf16() {
+    let body_str = String::from_utf8(build_camt052_body_bytes(
+        "Bäckerei Müller ÄÖÜß €".as_bytes(),
+        "Überweisung 42,50 €".as_bytes(),
+        "CDATA Größe".as_bytes(),
+        "Rücküberweisung".as_bytes(),
+    ))
+    .unwrap();
+
+    // 1. UTF-16LE with BOM (with and without XML declaration)
+    let le_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-16LE\"?>\n{body_str}");
+    let mut utf16le_bom = vec![0xFF, 0xFE];
+    utf16le_bom.extend_from_slice(&encode_utf16_le(&le_doc));
+    let txns_le = parse_camt052(&utf16le_bom, false, BookingIdSource::None).unwrap();
+    assert_eq!(txns_le.len(), 1);
+    assert_eq!(
+        txns_le[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Bäckerei Müller ÄÖÜß €")
+    );
+    assert_eq!(
+        txns_le[0].remittance.as_deref(),
+        Some("Überweisung 42,50 € CDATA Größe")
+    );
+    assert_eq!(txns_le[0].posting_text.as_deref(), Some("Rücküberweisung"));
+
+    let mut utf16le_no_decl = vec![0xFF, 0xFE];
+    utf16le_no_decl.extend_from_slice(&encode_utf16_le(&body_str));
+    let txns_le_no_decl = parse_camt052(&utf16le_no_decl, false, BookingIdSource::None).unwrap();
+    assert_eq!(
+        txns_le_no_decl[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Bäckerei Müller ÄÖÜß €")
+    );
+
+    // 2. UTF-16BE with BOM and generic encoding="UTF-16"
+    let be_generic_doc = format!("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n{body_str}");
+    let mut utf16be_bom = vec![0xFE, 0xFF];
+    utf16be_bom.extend_from_slice(&encode_utf16_be(&be_generic_doc));
+    let txns_be = parse_camt052(&utf16be_bom, false, BookingIdSource::None).unwrap();
+    assert_eq!(txns_be.len(), 1);
+    assert_eq!(
+        txns_be[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Bäckerei Müller ÄÖÜß €")
+    );
+
+    // 3. UTF-16BE BOM + conflicting encoding="UTF-16LE" rejected
+    let mut utf16be_conflict = vec![0xFE, 0xFF];
+    utf16be_conflict.extend_from_slice(&encode_utf16_be(&le_doc));
+    assert!(matches!(
+        parse_camt052(&utf16be_conflict, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("conflicts")
+    ));
+
+    // 4. BOM-less UTF-16LE (starts with 3C 00 3F 00)
+    let bomless_le = encode_utf16_le(&le_doc);
+    assert!(bomless_le.starts_with(b"\x3C\x00\x3F\x00"));
+    let txns_bomless_le = parse_camt052(&bomless_le, false, BookingIdSource::None).unwrap();
+    assert_eq!(
+        txns_bomless_le[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Bäckerei Müller ÄÖÜß €")
+    );
+
+    // 5. BOM-less UTF-16BE (starts with 00 3C 00 3F)
+    let bomless_be = encode_utf16_be(&be_generic_doc);
+    assert!(bomless_be.starts_with(b"\x00\x3C\x00\x3F"));
+    let txns_bomless_be = parse_camt052(&bomless_be, false, BookingIdSource::None).unwrap();
+    assert_eq!(
+        txns_bomless_be[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Bäckerei Müller ÄÖÜß €")
+    );
+
+    // 6. UTF-32LE BOM (FF FE 00 00) and UTF-32BE BOM (00 00 FE FF) rejected
+    let mut utf32le = vec![0xFF, 0xFE, 0x00, 0x00];
+    utf32le.extend(body_str.chars().flat_map(|c| (c as u32).to_le_bytes()));
+    assert!(matches!(
+        parse_camt052(&utf32le, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("UTF-32")
+    ));
+
+    let mut utf32be = vec![0x00, 0x00, 0xFE, 0xFF];
+    utf32be.extend(body_str.chars().flat_map(|c| (c as u32).to_be_bytes()));
+    assert!(matches!(
+        parse_camt052(&utf32be, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("UTF-32")
+    ));
+
+    // 7. 8-bit ASCII declaration claiming encoding="UTF-16" / UTF-16LE / UTF-16BE rejected
+    let ascii_body = build_camt052_body_bytes(b"Ascii", b"Pay", b"Data", b"Info");
+    for label in ["UTF-16", "UTF-16LE", "UTF-16BE"] {
+        let mut ascii_utf16 =
+            format!("<?xml version=\"1.0\" encoding=\"{label}\"?>\n").into_bytes();
+        ascii_utf16.extend_from_slice(&ascii_body);
+        assert!(
+            matches!(
+                parse_camt052(&ascii_utf16, false, BookingIdSource::None),
+                Err(FinTSError::Parse(ref msg)) if msg.contains("8-bit")
+            ),
+            "8-bit ASCII declaration with encoding='{label}' must fail"
+        );
+    }
+
+    // 8. Invalid UTF-16LE byte sequence (unpaired surrogate) rejected
+    let invalid_utf16le = b"\xFF\xFE\x00\xD8";
+    assert!(matches!(
+        parse_camt052(invalid_utf16le, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("UTF-16LE")
+    ));
+}
+
+#[test]
+fn camt052_fails_closed_on_invalid_utf8_unknown_replacement_malformed_decl_and_unmappable_bytes() {
+    let latin1_body = build_camt052_body_bytes(b"M\xFCller", b"Pay", b"Data", b"Info");
+    let ascii_body = build_camt052_body_bytes(b"Mueller", b"Pay", b"Data", b"Info");
+
+    // 1. Invalid UTF-8 when encoding="UTF-8"
+    let mut bad_utf8_declared = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n".to_vec();
+    bad_utf8_declared.extend_from_slice(&latin1_body);
+    assert!(matches!(
+        parse_camt052(&bad_utf8_declared, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("invalid UTF-8")
+    ));
+
+    // 2. Invalid UTF-8 when no XML declaration or no encoding attribute
+    assert!(matches!(
+        parse_camt052(&latin1_body, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("invalid UTF-8")
+    ));
+    let mut bad_utf8_no_enc = b"<?xml version=\"1.0\"?>\n".to_vec();
+    bad_utf8_no_enc.extend_from_slice(&latin1_body);
+    assert!(matches!(
+        parse_camt052(&bad_utf8_no_enc, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("invalid UTF-8")
+    ));
+
+    // 3. Unknown encoding (NO-SUCH-CHARSET)
+    let mut unknown_enc = b"<?xml version=\"1.0\" encoding=\"NO-SUCH-CHARSET\"?>\n".to_vec();
+    unknown_enc.extend_from_slice(&ascii_body);
+    assert!(matches!(
+        parse_camt052(&unknown_enc, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("unsupported encoding")
+    ));
+
+    // 4. WHATWG replacement encoding (ISO-2022-KR)
+    let mut replacement_enc = b"<?xml version=\"1.0\" encoding=\"ISO-2022-KR\"?>\n".to_vec();
+    replacement_enc.extend_from_slice(&ascii_body);
+    assert!(matches!(
+        parse_camt052(&replacement_enc, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("unsupported encoding")
+    ));
+
+    // 5. Unclosed <?xml declarations
+    for unclosed in [
+        &b"<?xml"[..],
+        &b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\""[..],
+    ] {
+        assert!(matches!(
+            parse_camt052(unclosed, false, BookingIdSource::None),
+            Err(FinTSError::Parse(ref msg)) if msg.contains("unclosed XML declaration")
+        ));
+    }
+
+    // 6. Malformed and duplicate encoding attributes in XML declaration
+    let malformed_decls: &[&[u8]] = &[
+        b"<?xml?>\n",
+        b"<?xml version=\"1.0\" encoding=ISO-8859-1?>\n",
+        b"<?xml encoding=\"ISO-8859-1\"?>\n",
+        b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\" foo=\"bar\"?>\n",
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\" encoding=\"ISO-8859-1\"?>\n",
+        b"<?xml version=\"1.0\" < encoding=\"UTF-8\"?>\n",
+    ];
+    for decl in malformed_decls {
+        let mut xml = decl.to_vec();
+        xml.extend_from_slice(&ascii_body);
+        assert!(
+            matches!(
+                parse_camt052(&xml, false, BookingIdSource::None),
+                Err(FinTSError::Parse(ref msg)) if msg.contains("XML declaration")
+            ),
+            "malformed decl must fail during XML declaration parsing: {}",
+            String::from_utf8_lossy(decl)
+        );
+    }
+
+    // 7. Non-ASCII bytes inside XML declaration
+    let mut non_ascii_decl = b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\" \xE4?>\n".to_vec();
+    non_ascii_decl.extend_from_slice(&ascii_body);
+    assert!(matches!(
+        parse_camt052(&non_ascii_decl, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("non-ASCII")
+    ));
+
+    // 8. Unmappable byte 0xAE in ISO-8859-7
+    let unmappable_body = build_camt052_body_bytes(b"Greek \xAE Name", b"Pay", b"Data", b"Info");
+    let mut iso_8859_7 = b"<?xml version=\"1.0\" encoding=\"ISO-8859-7\"?>\n".to_vec();
+    iso_8859_7.extend_from_slice(&unmappable_body);
+    assert!(matches!(
+        parse_camt052(&iso_8859_7, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("unmappable")
+    ));
+}
+
 fn xml_escape_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -644,5 +1114,29 @@ proptest! {
             r#"<Document><BkToCstmrAcctRpt><Rpt><Ntry><Amt Ccy="EUR">{amt}</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts>{sts}</Sts><BookgDt><Dt>{bookg_dt}</Dt></BookgDt><ValDt><Dt>{val_dt}</Dt></ValDt></Ntry></Rpt></BkToCstmrAcctRpt></Document>"#
         );
         let _ = parse_camt052(xml_v2.as_bytes(), true, BookingIdSource::None);
+    }
+
+    #[test]
+    fn fuzz_camt052_xml_decl_prefixes_and_arbitrary_tails_never_panic(
+        prefix in prop_oneof![
+            Just(b"<?xml".to_vec()),
+            Just(b"<?xml ".to_vec()),
+            Just(b"<?xml version=\"1.0\" encoding=\"".to_vec()),
+            Just(b"\r\n  <?xml ".to_vec()),
+            Just(b"\xEF\xBB\xBF<?xml ".to_vec()),
+            Just(b"\xFF\xFE".to_vec()),
+            Just(b"\xFE\xFF".to_vec()),
+            Just(b"\x3C\x00\x3F\x00".to_vec()),
+            Just(b"\x00\x3C\x00\x3F".to_vec()),
+            Just(b"\xFF\xFE\x00\x00".to_vec()),
+            Just(b"\x00\x00\xFE\xFF".to_vec()),
+        ],
+        tail in proptest::collection::vec(any::<u8>(), 0..256),
+    ) {
+        let mut input = Vec::with_capacity(prefix.len() + tail.len());
+        input.extend_from_slice(&prefix);
+        input.extend_from_slice(&tail);
+        let _ = parse_camt052(&input, false, BookingIdSource::CamtEntryAcctSvcrRef);
+        let _ = parse_camt052(&input, true, BookingIdSource::None);
     }
 }

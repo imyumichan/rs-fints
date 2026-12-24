@@ -943,6 +943,315 @@ async fn records_and_redacts_expanded_pii_and_product_id_canaries_across_segment
     );
 }
 
+#[tokio::test]
+async fn records_masks_and_replays_iso8859_1_camt052_rewriting_decl_to_utf8() {
+    let mut iso_booked_xml = Vec::new();
+    iso_booked_xml.extend_from_slice(
+        br#"<?xml version="1.0" encoding="ISO-8859-1"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <Acct><Id><IBAN>DE89370400440532013000</IBAN></Id><Ccy>EUR</Ccy></Acct>
+      <Ntry>
+        <Amt Ccy="EUR">739.45</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2026-03-14</Dt></BookgDt>
+        <ValDt><Dt>2026-03-14</Dt></ValDt>
+        <AcctSvcrRef>ISO-BANKREF-77</AcctSvcrRef>
+        <AddtlNtryInf>"#,
+    );
+    iso_booked_xml.extend_from_slice(b"R\xFCcklastschrift \xC4rger");
+    iso_booked_xml.extend_from_slice(
+        br#"</AddtlNtryInf>
+        <NtryDtls>
+          <TxDtls>
+            <RltdPties>
+              <Cdtr><Pty><Nm>"#,
+    );
+    iso_booked_xml.extend_from_slice(b"B\xE4ckerei M\xFCller &amp; S\xF6hne");
+    iso_booked_xml.extend_from_slice(
+        br#"</Nm></Pty></Cdtr>
+              <CdtrAcct><Id><IBAN>DE12500105170648489890</IBAN></Id></CdtrAcct>
+            </RltdPties>
+            <RmtInf><Ustrd>"#,
+    );
+    iso_booked_xml.extend_from_slice(b"Vertrauliche \xDCberweisung f\xFCr Gr\xF6\xDFe 42,50 \x80");
+    iso_booked_xml.extend_from_slice(
+        br#"</Ustrd></RmtInf>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#,
+    );
+
+    let mut iso_pending_xml = Vec::new();
+    iso_pending_xml.extend_from_slice(
+        br#"<?xml version="1.0" encoding="ISO-8859-1" standalone="yes"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <Ntry>
+        <Amt Ccy="EUR">12.34</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>PDNG</Cd></Sts>
+        <NtryDtls><TxDtls>
+          <RltdPties><Cdtr><Pty><Nm>"#,
+    );
+    iso_pending_xml.extend_from_slice(b"Vormerkung \xD6lhandel");
+    iso_pending_xml.extend_from_slice(
+        br#"</Nm></Pty></Cdtr></RltdPties>
+        </TxDtls></NtryDtls>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#,
+    );
+
+    let cfg = DummyBankConfig {
+        camt_pages: vec![TestCamtPage {
+            booked_xmls: vec![iso_booked_xml],
+            pending_xml: Some(iso_pending_xml),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // 1. Live recording pass
+    let bank = Arc::new(DummyBank::new(cfg));
+    let recorder = Arc::new(RecordingTransport::new(bank));
+    let live_client = make_client(Arc::clone(&recorder) as Arc<dyn Transport>);
+
+    let uid = UserId::new("alice").unwrap();
+    let creds = Credentials::new(uid.clone(), Pin::new("12345").unwrap());
+    let initial = SessionState::new(Blz::new("12030000").unwrap(), uid);
+
+    let mut state = synchronise(&live_client, &creds, &initial)
+        .await
+        .unwrap()
+        .value;
+    state.tan_method = Some(SecurityFunction::new("921").unwrap());
+    state.tan_medium = Some("iPhone-Push".into());
+
+    let (mut dialog, open_step) = open(&live_client, &creds, &state).await.unwrap();
+    let Step::Done(_) = open_step else {
+        panic!("expected exempt login Step::Done");
+    };
+    let acct = dialog.accounts()[0].clone();
+
+    let Step::Done(live_camt) = dialog
+        .transactions(&acct, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done for live ISO-8859-1 CAMT.052");
+    };
+    assert_eq!(live_camt.value.transactions.len(), 2);
+    assert_eq!(
+        live_camt.value.transactions[0]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Bäckerei Müller & Söhne")
+    );
+    assert_eq!(
+        live_camt.value.transactions[0].remittance.as_deref(),
+        Some("Vertrauliche Überweisung für Größe 42,50 €")
+    );
+    assert_eq!(
+        live_camt.value.transactions[0].posting_text.as_deref(),
+        Some("Rücklastschrift Ärger")
+    );
+    assert_eq!(
+        live_camt.value.transactions[1]
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Vormerkung Ölhandel")
+    );
+    dialog.end().await.unwrap();
+
+    // 2. Verify zero PII leaked (both UTF-8 and raw ISO-8859-1 bytes) and declarations rewritten to UTF-8
+    let trace_json = recorder.to_json().unwrap();
+    let trace = recorder.trace();
+
+    let utf8_secrets = [
+        "DE89370400440532013000",
+        "DE12500105170648489890",
+        "739.45",
+        "12.34",
+        "ISO-BANKREF-77",
+        "Bäckerei",
+        "Müller",
+        "Söhne",
+        "Vertrauliche",
+        "Überweisung",
+        "Größe",
+        "Rücklastschrift",
+        "Ärger",
+        "Vormerkung",
+        "Ölhandel",
+    ];
+    let raw_latin1_secrets: &[&[u8]] = &[
+        b"B\xE4ckerei",
+        b"M\xFCller",
+        b"S\xF6hne",
+        b"\xDCberweisung",
+        b"Gr\xF6\xDFe",
+        b"R\xFCcklastschrift",
+        b"\xC4rger",
+        b"\xD6lhandel",
+    ];
+
+    for secret in utf8_secrets {
+        assert!(
+            !trace_json.contains(secret),
+            "secret leaked in trace JSON: {secret}"
+        );
+    }
+
+    let mut saw_booked_utf8_decl = false;
+    let mut saw_pending_utf8_standalone_decl = false;
+    for (idx, ex) in trace.exchanges.iter().enumerate() {
+        let req_bytes = ex.request_bytes().unwrap();
+        let resp_bytes = ex.response_bytes().unwrap();
+        let req_str = String::from_utf8_lossy(&req_bytes);
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+
+        for secret in utf8_secrets {
+            assert!(
+                !req_str.contains(secret),
+                "UTF-8 secret leaked in exchange[{idx}].request: {secret}"
+            );
+            assert!(
+                !resp_str.contains(secret),
+                "UTF-8 secret leaked in exchange[{idx}].response: {secret}"
+            );
+        }
+        for raw_secret in raw_latin1_secrets {
+            assert!(
+                !resp_bytes
+                    .windows(raw_secret.len())
+                    .any(|w| w == *raw_secret),
+                "raw ISO-8859-1 secret leaked in exchange[{idx}].response"
+            );
+        }
+
+        // Inspect masked HICAZ binary XML payloads directly (booked DE 3 + pending DE 4)
+        let outer = tokenize(&resp_bytes).unwrap();
+        if let Some(hnvsd) = outer.iter().find(|s| s.code == "HNVSD")
+            && let Some(Element::Binary(inner_bytes)) = hnvsd.element(0)
+        {
+            let inner = tokenize(inner_bytes).unwrap();
+            for seg in inner.iter().filter(|s| s.code == "HICAZ") {
+                let mut check_booked = |xml: &[u8]| {
+                    let xml_str =
+                        std::str::from_utf8(xml).expect("masked booked CAMT.052 must be UTF-8");
+                    assert!(
+                        xml_str.contains(r#"<?xml version="1.0" encoding="UTF-8"?>"#),
+                        "expected rewritten UTF-8 declaration, got: {xml_str}"
+                    );
+                    assert!(
+                        !xml_str.contains("ISO-8859-1"),
+                        "stale ISO-8859-1 declaration remained in masked booked XML"
+                    );
+                    saw_booked_utf8_decl = true;
+                };
+                match seg.element(2) {
+                    Some(Element::Group(items)) => {
+                        for item in items {
+                            if let Element::Binary(xml) = item {
+                                check_booked(xml);
+                            }
+                        }
+                    }
+                    Some(Element::Binary(xml)) => check_booked(xml),
+                    _ => {}
+                }
+                if let Some(Element::Binary(xml)) = seg.element(3) {
+                    let xml_str =
+                        std::str::from_utf8(xml).expect("masked pending CAMT.052 must be UTF-8");
+                    assert!(
+                        xml_str
+                            .contains(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#),
+                        "expected rewritten UTF-8 standalone declaration, got: {xml_str}"
+                    );
+                    assert!(
+                        !xml_str.contains("ISO-8859-1"),
+                        "stale ISO-8859-1 declaration remained in masked pending XML"
+                    );
+                    saw_pending_utf8_standalone_decl = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_booked_utf8_decl,
+        "expected to observe rewritten UTF-8 declaration in booked HICAZ payload"
+    );
+    assert!(
+        saw_pending_utf8_standalone_decl,
+        "expected to observe rewritten UTF-8 standalone declaration in pending HICAZ payload"
+    );
+
+    // 3. Offline replay cleanly parses the masked UTF-8 CAMT.052 through Dialog::transactions
+    let replay = Arc::new(ReplayTransport::from_json(&trace_json).unwrap());
+    let replay_client = make_client(Arc::clone(&replay) as Arc<dyn Transport>);
+
+    let dummy_uid = UserId::new("offline_user").unwrap();
+    let dummy_creds = Credentials::new(dummy_uid.clone(), Pin::new("00000").unwrap());
+    let replay_initial = SessionState::new(Blz::new("12030000").unwrap(), dummy_uid);
+
+    let mut replay_state = synchronise(&replay_client, &dummy_creds, &replay_initial)
+        .await
+        .unwrap()
+        .value;
+    replay_state.tan_method = Some(SecurityFunction::new("921").unwrap());
+    replay_state.tan_medium = Some("TAN_MEDIUM_001".into());
+
+    let (mut replay_dialog, replay_open) = open(&replay_client, &dummy_creds, &replay_state)
+        .await
+        .unwrap();
+    let Step::Done(_) = replay_open else {
+        panic!("expected Step::Done on replayed login");
+    };
+    let replay_acct = replay_dialog.accounts()[0].clone();
+
+    let Step::Done(replay_camt) = replay_dialog
+        .transactions(
+            &replay_acct,
+            DateRange::unbounded(),
+            FetchOptions::default(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done on replayed HKCAZ");
+    };
+    assert_eq!(replay_camt.value.transactions.len(), 2);
+    assert_eq!(
+        replay_camt.value.transactions[0].amount.to_string(),
+        "-10.00"
+    );
+    assert_eq!(
+        replay_camt.value.transactions[0].remittance.as_deref(),
+        Some("REDACTED REMITTANCE")
+    );
+    assert_eq!(
+        replay_camt.value.transactions[0].posting_text.as_deref(),
+        Some("REDACTED")
+    );
+    assert_eq!(
+        replay_camt.value.transactions[1].amount.to_string(),
+        "-10.00"
+    );
+
+    replay_dialog.end().await.unwrap();
+    assert_eq!(replay.remaining(), 0);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 

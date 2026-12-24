@@ -1019,3 +1019,96 @@ async fn explicit_booking_id_opt_in_populates_unique_booked_camt_entries_only() 
     dialog.end().await.unwrap();
     assert!(bank.all_dialogs_ended());
 }
+
+#[tokio::test]
+async fn hkcaz_decodes_iso8859_1_umlauts_while_preserving_verbatim_raw_documents() {
+    let mut iso8859_1_xml = Vec::new();
+    iso8859_1_xml.extend_from_slice(
+        br#"<?xml version="1.0" encoding="ISO-8859-1"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <CreDtTm>2026-03-15T10:00:00Z</CreDtTm>
+      <Acct><Ccy>EUR</Ccy></Acct>
+      <Ntry>
+        <Amt Ccy="EUR">42.50</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <BookgDt><Dt>2026-03-14</Dt></BookgDt>
+        <ValDt><Dt>2026-03-14</Dt></ValDt>
+        <AcctSvcrRef>ISO-REF-001</AcctSvcrRef>
+        <AddtlNtryInf>R"#,
+    );
+    iso8859_1_xml.extend_from_slice(b"\xFCck\xFCberweisung \xC4\xD6\xDC\xDF");
+    iso8859_1_xml.extend_from_slice(
+        br#"</AddtlNtryInf>
+        <NtryDtls>
+          <TxDtls>
+            <RltdPties>
+              <Cdtr><Pty><Nm>B"#,
+    );
+    iso8859_1_xml.extend_from_slice(b"\xE4ckerei M\xFCller &amp; S\xF6hne");
+    iso8859_1_xml.extend_from_slice(
+        br#"</Nm></Pty></Cdtr>
+            </RltdPties>
+            <RmtInf><Ustrd>"#,
+    );
+    iso8859_1_xml.extend_from_slice(b"\xDCberweisung f\xFCr B\xFCroger\xE4te 42,50 \x80");
+    iso8859_1_xml.extend_from_slice(
+        br#"</Ustrd></RmtInf>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#,
+    );
+
+    let cfg = DummyBankConfig::default().with_camt_pages(vec![TestCamtPage {
+        expected_touchdown: None,
+        booked_xmls: vec![iso8859_1_xml.clone()],
+        pending_xml: None,
+        next_touchdown: None,
+        ..TestCamtPage::default()
+    }]);
+
+    let bank = Arc::new(DummyBank::new(cfg));
+    let clock = Arc::new(FakeClock::new(1_773_576_000));
+    let client = make_client(Arc::clone(&bank), clock);
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (mut dialog, _) = open_ready_dialog(&client, &creds, "921").await;
+    let acct = dialog.accounts()[0].clone();
+
+    let Step::Done(done) = dialog
+        .transactions(&acct, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done for ISO-8859-1 CAMT.052 fetch");
+    };
+
+    assert_eq!(done.value.completeness, FetchCompleteness::Complete);
+    assert_eq!(done.value.transactions.len(), 1);
+    let tx = &done.value.transactions[0];
+    assert_eq!(tx.amount, Decimal::from_str("-42.50").unwrap());
+    assert_eq!(
+        tx.counterparty.as_ref().and_then(|c| c.name.as_deref()),
+        Some("Bäckerei Müller & Söhne")
+    );
+    assert_eq!(
+        tx.remittance.as_deref(),
+        Some("Überweisung für Bürogeräte 42,50 €")
+    );
+    assert_eq!(tx.posting_text.as_deref(), Some("Rücküberweisung ÄÖÜß"));
+
+    // RawDocument preserves the exact original ISO-8859-1 bytes verbatim (not transcoded to UTF-8).
+    assert_eq!(done.value.raw_documents.len(), 1);
+    assert_eq!(done.value.raw_documents[0].format, StatementFormat::Camt052);
+    assert!(!done.value.raw_documents[0].pending);
+    assert_eq!(done.value.raw_documents[0].bytes, iso8859_1_xml);
+    assert!(std::str::from_utf8(&done.value.raw_documents[0].bytes).is_err());
+
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
