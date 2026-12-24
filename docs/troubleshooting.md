@@ -16,7 +16,7 @@ This guide covers common FinTS 3.0 return codes, error recovery patterns, captur
 | `3920` | Warning | List of allowed two-step security functions for this user. | Stored in `SessionState::allowed_security_functions`. |
 | `3955` | Warning | Decoupled pushTAN approval initiated. | `Step::NeedTan` with `challenge.decoupled == true`; call `Dialog::poll` after `not_before`. |
 | `3956` / `3957` | Warning | Decoupled approval still pending. | `Dialog::poll` returns `Step::NeedTan` again with updated `not_before` and `polls_remaining`. |
-| `9075` | Error | Order requires Strong Customer Authentication. | `rs-fints` learns the order in `SessionState::tan_required_learned` and retries once automatically (unless `9800` ended the dialog). |
+| `9075` | Error | Order requires Strong Customer Authentication. | `rs-fints` learns the order in `SessionState::tan_required_learned` and retries once automatically (unless `9800` ended the dialog). PIN-only (`"999"`) dialogs, including the `ing` preset, neither learn nor retry; select a two-step TAN method (and, with a `DirectPinOnly` profile such as `ing`, switch to a profile without it). |
 | `9370` | Error | Insufficient authorization or missing required signature (`ErrorCategory::Unsupported`). | Not auto-retried and not learned. Verify account permissions in `HIUPD`, or attach `HKTAN:4` via `BankProfile::tan_overrides` if a bank requires TAN despite `HIPINS = N`. |
 | `9391` | Error | Bank rejected cached `system_id` (`ErrorCategory::InvalidSystemId`). | Reset `state.system_id = SystemId::unassigned()` and re-run `synchronise`. |
 | `9800` | Error | Bank terminated the FinTS dialog. | `dialog.is_ended()` becomes `true`; persist `dialog.session_state()` and open a new dialog. |
@@ -94,22 +94,22 @@ After reproducing the issue, call `recorder.to_json()?` to export a `"rs-fints-t
 
 ## Handling a Bank-Specific Quirk
 
-All built-in `BankProfile` presets currently carry `ProfileMaturity::Provisional` until verified against consented masked live-bank replay traces in CI, and all built-in profiles default to `BookingIdSource::None` so `Transaction::booking_id` is never populated without a verified stability guarantee (note that `Transaction::bank_reference` still preserves CAMT `<AcctSvcrRef>` and MT940 `:61:` references).
+Every `BankConfig` uses the generic `default_profile()` unless you set a profile explicitly; the BLZ never selects one. The built-in opt-in presets `ing()`, `consorsbank()`, and `dkb()` are unverified and, like `default_profile()`, carry `ProfileMaturity::Provisional` until verified against consented masked live-bank replay traces in CI. `default_profile()` uses `BookingIdSource::None`, so `Transaction::booking_id` stays `None` unless you opt in (CAMT `<AcctSvcrRef>` and MT940 `:61:` references are always preserved in `Transaction::bank_reference`).
 
-1. **Protocol behavior differences** (direct PIN-only login, forced `HKTAN` attachment, user ID suffix rules, stable CAMT booking IDs): override the resolved profile with `BankConfig::with_profile(...)` or `BankClientBuilder::with_profile(...)`. For example, to fall back to conservative defaults on a provisional profile (such as `ing()` or `consorsbank()`), pass `default_profile()`; or opt into CAMT `<AcctSvcrRef>` booking IDs once verified for a bank:
+1. **Protocol behavior differences** (direct PIN-only login, forced `HKTAN` attachment, user ID suffix rules, CAMT booking IDs): set a profile with `BankConfig::with_profile(...)` or `BankClientBuilder::with_profile(...)`, either an opt-in preset or a custom `BankProfile` built on `default_profile()`:
 
    ```rust
-   use rs_fints::banks::default_profile;
+   use rs_fints::banks::{default_profile, ing};
    use rs_fints::{BankConfig, BankProfile, Blz, BookingIdSource};
 
-   // Fall back to standard FinTS 3.0 defaults instead of a provisional bank-specific override:
-   let standard_cfg = BankConfig::new(Blz::new("50010517")?, "https://fints.example/fints")?
-       .with_profile(default_profile());
+   // Apply an unverified opt-in preset:
+   let ing_cfg = BankConfig::new(Blz::new("50010517")?, "https://fints.example/fints")?
+       .with_profile(ing());
 
    // Or opt into CAMT <AcctSvcrRef> as booking_id on a bank whose reference uniqueness you verified:
    let custom_cfg = BankConfig::new(Blz::new("12030000")?, "https://fints.example/fints")?
        .with_profile(BankProfile {
-           id: "dkb-custom",
+           id: "custom-booking-ids",
            booking_id_source: BookingIdSource::CamtEntryAcctSvcrRef,
            ..default_profile()
        });

@@ -14,11 +14,11 @@ use jiff::Timestamp;
 use jiff::civil::{Date, DateTime};
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
-    BankClient, BankConfig, BankProfile, Blz, BookingIdSource, BoxFuture, Clock, Credentials,
-    DateRange, Dialog, ErrorCategory, FetchCompleteness, FetchOptions, FinTSError, PausedDialog,
-    PendingJobState, PendingResume, Pin, ProductId, ProductVersion, ProfileMaturity,
-    SecurityFunction, SessionState, StatementFormat, Step, Tan, TanMedia, TransactionStatus,
-    Transport, TransportError, TransportErrorKind, UserId, open, synchronise,
+    BankClient, BankConfig, Blz, BoxFuture, Clock, Credentials, DateRange, Dialog, ErrorCategory,
+    FetchCompleteness, FetchOptions, FinTSError, PausedDialog, PendingJobState, PendingResume, Pin,
+    ProductId, ProductVersion, ProfileMaturity, SecurityFunction, SessionState, StatementFormat,
+    Step, Tan, TanMedia, TransactionStatus, Transport, TransportError, TransportErrorKind, UserId,
+    open, synchronise,
 };
 use rust_decimal::Decimal;
 
@@ -364,7 +364,7 @@ async fn hkcaz_multipage_mid_tan_freeze_thaw_and_history_truncation() {
         done.value.transactions[0].amount,
         Decimal::from_str("100.00").unwrap()
     );
-    // Provisional DKB profile defaults to BookingIdSource::None while preserving <AcctSvcrRef> in bank_reference
+    // The default profile never populates booking_id; <AcctSvcrRef> stays in bank_reference
     assert_eq!(done.value.transactions[0].booking_id, None);
     assert_eq!(
         done.value.transactions[0].bank_reference.as_deref(),
@@ -932,7 +932,7 @@ async fn submit_tan_minimal_9941_hitan_preserves_original_challenge_text_and_med
 }
 
 #[tokio::test]
-async fn explicit_booking_id_opt_in_populates_unique_booked_camt_entries_only() {
+async fn dkb_preset_populates_booking_id_for_unique_booked_camt_entries_only() {
     let pending_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
   <BkToCstmrAcctRpt>
@@ -970,10 +970,7 @@ async fn explicit_booking_id_opt_in_populates_unique_booked_camt_entries_only() 
         "https://dummybank.invalid/fints",
     )
     .unwrap()
-    .with_profile(BankProfile {
-        booking_id_source: BookingIdSource::CamtEntryAcctSvcrRef,
-        ..rs_fints::banks::dkb()
-    });
+    .with_profile(rs_fints::banks::dkb());
     let client = BankClient::builder(
         ProductId::new("TESTPRODUCT1").unwrap(),
         ProductVersion::new("0.1").unwrap(),

@@ -16,7 +16,8 @@ pub mod runner;
 pub use args::{
     BalanceArgs, CliArgs, CliError, Command, DEFAULT_MAX_PAGES, DEFAULT_PRODUCT_VERSION,
     DEFAULT_REPLAY_PIN, DEFAULT_REPLAY_PRODUCT_ID, DEFAULT_REPLAY_URL, DEFAULT_REPLAY_USER,
-    DiagnoseArgs, FetchArgs, FormatPreference, ParseOutcome, parse_args_from, usage_text,
+    DiagnoseArgs, FetchArgs, FormatPreference, ParseOutcome, ProfilePreset, parse_args_from,
+    usage_text,
 };
 pub use io::{
     BoxFuture, IoError, Prompt, Sleeper, TerminalPrompt, TokioSleeper, write_private_file,

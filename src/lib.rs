@@ -54,7 +54,7 @@
 //! assert_eq!(iban.as_str(), "DE89370400440532013000");
 //!
 //! let bank = BankConfig::new(blz.clone(), "https://fints.example/fints")?;
-//! assert_eq!(bank.effective_profile().id, "dkb");
+//! assert_eq!(bank.effective_profile().id, "default");
 //!
 //! let _product = ProductId::new("MYAPP0001")?;
 //! let _version = ProductVersion::new("1.0")?;
@@ -213,8 +213,8 @@
 //! - [`secret`] — zeroized, redacted [`Pin`] and [`Tan`] wrappers
 //! - [`formats`] — exact-decimal `CAMT.052` ([`formats::camt052`]), `MT940`/`MT942`
 //!   ([`formats::mt940`]), and DK SEPA `:86:` ([`formats::tag86`]) parsers
-//! - [`banks`] — declarative [`BankProfile`] presets, [`BankConfig`], [`CsvBankDirectory`],
-//!   and the 3-stage [`QuirkPipeline`]
+//! - [`banks`] — generic default and opt-in [`BankProfile`] presets, [`BankConfig`],
+//!   [`CsvBankDirectory`], and the 3-stage [`QuirkPipeline`]
 //! - [`transport`] — object-safe async [`Transport`] trait and optional `HttpTransport`
 //! - [`error`] & [`return_code`] — [`FinTSError`], [`BankError`], [`ErrorCategory`], and
 //!   `HIRMG`/`HIRMS` return code parser
@@ -259,7 +259,6 @@ pub use banks::directory::{BankDirectory, BankEntry, CsvBankDirectory};
 pub use banks::quirks::{Quirk, QuirkPipeline};
 pub use banks::{
     BankConfig, BankProfile, BookingIdSource, InitMode, ProfileMaturity, TanOverride, UserIdRule,
-    profile_for_blz,
 };
 pub use error::{
     BankError, ErrorCategory, FinTSError, OrderKind, Result, TransportError, TransportErrorKind,

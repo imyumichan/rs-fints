@@ -97,7 +97,8 @@ impl std::fmt::Debug for BankClient {
 impl BankClient {
     /// Start building a [`BankClient`] with validated product metadata and bank configuration.
     ///
-    /// The builder resolves a default [`BankProfile`] via [`crate::profile_for_blz`], installs
+    /// The builder uses [`BankConfig::effective_profile`] (the generic
+    /// [`crate::banks::default_profile`] unless a profile is set), installs
     /// [`QuirkPipeline::default_tolerant`], and uses [`SystemClock`]. With the default `http`
     /// feature enabled, calling [`BankClientBuilder::build`] without
     /// [`BankClientBuilder::with_transport`] automatically constructs a hardened `HttpTransport`.
@@ -131,7 +132,7 @@ impl BankClient {
     /// .with_transport(Arc::new(StubTransport))
     /// .build()?;
     ///
-    /// assert_eq!(client.profile().id, "dkb");
+    /// assert_eq!(client.profile().id, "default");
     /// # Ok::<(), rs_fints::FinTSError>(())
     /// ```
     #[must_use]
@@ -225,7 +226,7 @@ impl BankClientBuilder {
         self
     }
 
-    /// Override the resolved [`BankProfile`].
+    /// Set the [`BankProfile`] for this client, replacing the `BankConfig` profile.
     #[must_use]
     pub fn with_profile(mut self, profile: BankProfile) -> Self {
         self.profile = profile;

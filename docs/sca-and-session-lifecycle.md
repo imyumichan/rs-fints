@@ -35,11 +35,11 @@ For every dialog init or business order, `rs-fints` decides whether to attach `H
 
 1. **PIN-only (`"999"`):** never attaches `HKTAN`.
 2. **Dialog init (`HKIDN`):**
-   - `InitMode::DirectPinOnly` (e.g., ING-DiBa's provisional built-in default) → never attaches `HKTAN`.
+   - `InitMode::DirectPinOnly` (e.g., the opt-in `ing` preset) → never attaches `HKTAN`. With `"999"` (as in `ing`), the whole dialog is PIN-only, so rule 1 also applies to every business order.
    - Explicit `BankProfile::tan_overrides` for `"HKIDN"` → honored.
    - Otherwise → attaches `HKTAN:4` whenever BPD advertises `HKTAN >= 6`.
 3. **Business orders (`HKSAL`, `HKCAZ`, `HKKAZ`, `HKSPA`, `HKTAB`):**
-   1. `BankProfile::tan_overrides` (e.g., Consorsbank's provisional built-in default forces `HKTAN` on `HKSAL`/`HKKAZ`).
+   1. `BankProfile::tan_overrides` (e.g., the opt-in `consorsbank` preset forces `HKTAN` on `HKSAL`/`HKKAZ`).
    2. `SessionState::tan_required_learned` (order codes learned from prior `9075` responses).
    3. `Bpd::tan_required_by_hipins(order_code)` from the bank's `HIPINS:1` segment.
 
@@ -49,6 +49,7 @@ If an order was sent without `HKTAN:4` and the bank responds with `9075` (*SCA r
 - `rs-fints` immediately records the order code in `SessionState::tan_required_learned`.
 - If the bank did **not** also terminate the dialog with `9800`, `rs-fints` automatically retries the exact order once with `HKTAN:4` attached in the same dialog.
 - If the bank sent `9075` + `9800`, the dialog is marked ended (`dialog.is_ended() == true`); persist `dialog.session_state()` and reopen a new dialog — subsequent calls will attach `HKTAN:4` immediately thanks to `tan_required_learned`.
+- In PIN-only (`"999"`) dialogs, including those opened with the `ing` preset, `9075` is neither learned nor retried; the response is returned as-is.
 
 ### SCA Exemptions (`3076`)
 

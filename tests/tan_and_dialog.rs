@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use dummybank::{DummyBank, DummyBankConfig, LoginScaMode, build_matrix_hhduc};
 use jiff::Timestamp;
+use rs_fints::banks::{BankProfile, consorsbank, ing};
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
     BankClient, BankConfig, Blz, BoxFuture, CancelOutcome, Clock, Credentials, Dialog,
@@ -33,16 +34,29 @@ impl Clock for FakeClock {
 }
 
 fn make_client(bank: Arc<DummyBank>, blz: &str, url: &str, clock: Arc<FakeClock>) -> BankClient {
+    make_client_with_profile(bank, blz, url, clock, None)
+}
+
+/// `None` leaves the profile unset so the implicit default path is exercised.
+fn make_client_with_profile(
+    bank: Arc<DummyBank>,
+    blz: &str,
+    url: &str,
+    clock: Arc<FakeClock>,
+    profile: Option<BankProfile>,
+) -> BankClient {
     let cfg = BankConfig::new(Blz::new(blz).unwrap(), url).unwrap();
-    BankClient::builder(
+    let mut builder = BankClient::builder(
         ProductId::new("TESTPRODUCT1").unwrap(),
         ProductVersion::new("0.1").unwrap(),
         cfg,
     )
     .with_transport(bank)
-    .with_clock(clock)
-    .build()
-    .unwrap()
+    .with_clock(clock);
+    if let Some(profile) = profile {
+        builder = builder.with_profile(profile);
+    }
+    builder.build().unwrap()
 }
 
 async fn sync_and_select(
@@ -561,17 +575,18 @@ async fn fetch_tan_media_discovers_devices_without_medium_in_hktan_and_handles_m
 }
 
 #[tokio::test]
-async fn open_applies_bank_profile_direct_pin_only_and_user_id_rule() {
-    // 1. ING profile (50010517): DirectPinOnly ("999"), no HKTAN on HKIDN
+async fn open_applies_opt_in_ing_and_consorsbank_presets() {
+    // 1. ING preset: DirectPinOnly ("999"), no HKTAN on HKIDN
     let ing_bank = Arc::new(DummyBank::new(
         DummyBankConfig::default().with_blz("50010517"),
     ));
     let clock = Arc::new(FakeClock::new(1_700_000_000));
-    let ing_client = make_client(
+    let ing_client = make_client_with_profile(
         Arc::clone(&ing_bank),
         "50010517",
         "https://ing.invalid/fints",
         Arc::clone(&clock),
+        Some(ing()),
     );
     let creds = Credentials::new(
         UserId::new("1234567890").unwrap(),
@@ -589,7 +604,69 @@ async fn open_applies_bank_profile_direct_pin_only_and_user_id_rule() {
         .unwrap();
     assert_eq!(ing_open_req.security_function, "999");
 
-    // 2. Consorsbank profile (70120400): appends "001" to 9/10-digit user IDs
+    // 2. Consorsbank preset: appends "001" to 9/10-digit user IDs
+    let consors_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_blz("70120400"),
+    ));
+    let consors_client = make_client_with_profile(
+        Arc::clone(&consors_bank),
+        "70120400",
+        "https://consors.invalid/fints",
+        clock,
+        Some(consorsbank()),
+    );
+    let consors_state = sync_and_select(&consors_client, &creds, "70120400", "921", None).await;
+    let (consors_dialog, step) = open(&consors_client, &creds, &consors_state).await.unwrap();
+    assert!(matches!(step, Step::Done(_)));
+    consors_dialog.end().await.unwrap();
+
+    let consors_open_req = consors_bank
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.business_segments == vec!["HKIDN", "HKVVB", "HKTAN"])
+        .unwrap();
+    assert_eq!(
+        consors_open_req.hkidn_customer_id.as_deref(),
+        Some("1234567890001")
+    );
+}
+
+#[tokio::test]
+async fn open_uses_generic_profile_for_former_ing_and_consorsbank_blzs() {
+    let creds = Credentials::new(
+        UserId::new("1234567890").unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+
+    let ing_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_blz("50010517"),
+    ));
+    let ing_client = make_client(
+        Arc::clone(&ing_bank),
+        "50010517",
+        "https://ing.invalid/fints",
+        Arc::clone(&clock),
+    );
+    let ing_state = sync_and_select(&ing_client, &creds, "50010517", "921", None).await;
+    let (ing_dialog, step) = open(&ing_client, &creds, &ing_state).await.unwrap();
+    assert!(matches!(step, Step::Done(_)));
+    ing_dialog.end().await.unwrap();
+
+    let ing_open_req = ing_bank
+        .recorded_requests()
+        .into_iter()
+        .find(|r| {
+            r.business_segments.iter().any(|s| s == "HKIDN")
+                && !r.business_segments.iter().any(|s| s == "HKSYN")
+        })
+        .unwrap();
+    assert_eq!(
+        ing_open_req.business_segments,
+        vec!["HKIDN", "HKVVB", "HKTAN"]
+    );
+    assert_eq!(ing_open_req.security_function, "921");
+
     let consors_bank = Arc::new(DummyBank::new(
         DummyBankConfig::default().with_blz("70120400"),
     ));
@@ -611,7 +688,7 @@ async fn open_applies_bank_profile_direct_pin_only_and_user_id_rule() {
         .unwrap();
     assert_eq!(
         consors_open_req.hkidn_customer_id.as_deref(),
-        Some("1234567890001")
+        Some("1234567890")
     );
 }
 

@@ -44,7 +44,7 @@ Exposed publicly under `tooling`; selected output types (`AccountBalance`, `Bala
 
 ### Layer 3: Sans-I/O Protocol Core & Caller-Facing Jobs (`src/protocol/`, `src/jobs/`)
 
-- **`BankClient` & `BankClientBuilder` (`src/protocol/mod.rs`):** Immutable configuration holding validated `ProductId`, `ProductVersion`, `BankConfig`, resolved `BankProfile`, `QuirkPipeline`, `Arc<dyn Transport>`, and injectable `Arc<dyn Clock>`.
+- **`BankClient` & `BankClientBuilder` (`src/protocol/mod.rs`):** Immutable configuration holding validated `ProductId`, `ProductVersion`, `BankConfig`, effective `BankProfile` (generic default unless explicitly configured), `QuirkPipeline`, `Arc<dyn Transport>`, and injectable `Arc<dyn Clock>`.
 - **`DialogCore` (`src/protocol/mod.rs`):** Tracks `dialog_id`, monotonic `next_message_number`, `security_function`, `system_id`, and `ended` state. Enforces `READ_ONLY_ALLOWED_SEGMENTS` (including `HKTAN` DE 2 order codes) before envelope wrapping or transport I/O, rejecting disallowed segments with `FinTSError::ReadOnlyViolation`. Runs every allowed round-trip through the 3-stage quirk pipeline:
   1. Stage 3 (`fix_outgoing_request`) before `Transport::exchange`
   2. Stage 1 (`fix_raw_response`) before outer `HNHBK`/`HNVSD` unwrapping
@@ -61,7 +61,7 @@ Exposed publicly under `tooling`; selected output types (`AccountBalance`, `Bala
 ### Layer 5: Return Codes, Error Taxonomy & Bank Quirks (`src/return_code.rs`, `src/error.rs`, `src/banks/`)
 
 - **`ResponseCodes` (`src/return_code.rs`):** Parses `HIRMG`/`HIRMS`, correlates `HIRMS` references to outgoing segment codes, classifies `0xxx`–`2xxx` as `Success`, `3xxx` as `Warning`, and `9xxx` as `Error`, and selects `primary_error()` by priority (credential errors → `9391` → specific segment `9xxx` → specific message `9xxx` → `9340` → generic `9010`/`9050`/`9800`).
-- **Declarative `BankProfile` (`src/banks/mod.rs`):** Encodes `ProfileMaturity`, `InitMode`, `TanOverride`, `UserIdRule`, and `BookingIdSource` cleanly without hardcoding BLZ checks in protocol handlers.
+- **Declarative `BankProfile` (`src/banks/mod.rs`):** Encodes `ProfileMaturity`, `InitMode`, `TanOverride`, `UserIdRule`, and `BookingIdSource` cleanly without hardcoding BLZ checks in protocol handlers. The generic `default_profile()` applies to every BLZ; `ing`, `consorsbank`, and `dkb` are unverified opt-in presets, and no profile is selected by BLZ.
 
 ### Layer 6: Transport, Secrets & Masked Tracing (`src/transport.rs`, `src/secret.rs`, `src/trace.rs`)
 

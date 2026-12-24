@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 use jiff::civil::Date;
 use rs_fints::{
-    Blz, DateRange, ProductId, ProductVersion, SecurityFunction, StatementFormat, UserId,
+    BankProfile, Blz, DateRange, ProductId, ProductVersion, SecurityFunction, StatementFormat,
+    UserId,
 };
 use thiserror::Error;
 
@@ -109,6 +110,33 @@ impl FormatPreference {
     }
 }
 
+/// Built-in bank profile preset selector (`--profile` / `FINTS_PROFILE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProfilePreset {
+    /// Generic FinTS 3.0 default profile (`rs_fints::banks::default_profile`).
+    #[default]
+    Default,
+    /// Unverified opt-in preset for ING-DiBa (`rs_fints::banks::ing`).
+    Ing,
+    /// Unverified opt-in preset for Consorsbank (`rs_fints::banks::consorsbank`).
+    Consorsbank,
+    /// Unverified opt-in preset for DKB (`rs_fints::banks::dkb`).
+    Dkb,
+}
+
+impl ProfilePreset {
+    /// Resolve to the corresponding `rs_fints::BankProfile`.
+    #[must_use]
+    pub const fn to_bank_profile(self) -> BankProfile {
+        match self {
+            Self::Default => rs_fints::banks::default_profile(),
+            Self::Ing => rs_fints::banks::ing(),
+            Self::Consorsbank => rs_fints::banks::consorsbank(),
+            Self::Dkb => rs_fints::banks::dkb(),
+        }
+    }
+}
+
 /// Options specific to the `diagnose` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiagnoseArgs {
@@ -187,6 +215,8 @@ pub struct CliArgs {
     pub tan_method: Option<SecurityFunction>,
     /// Optional explicit TAN medium designation override.
     pub tan_medium: Option<String>,
+    /// Built-in bank profile preset (defaults to `ProfilePreset::Default`).
+    pub profile: ProfilePreset,
     /// Optional path to a recorded `"rs-fints-trace/1"` JSON trace for offline replay.
     pub replay: Option<PathBuf>,
     /// Optional output path to write a structurally masked `"rs-fints-trace/1"` trace (`0o600` on Unix).
@@ -224,6 +254,7 @@ pub fn usage_text() -> String {
         "  --product-version <ver>      Product version (default: 0.1) [env: FINTS_PRODUCT_VERSION]\n",
         "  --tan-method <code>          Explicit two-step security function (e.g. 921) [env: FINTS_TAN_METHOD]\n",
         "  --tan-medium <name>          Explicit TAN medium name [env: FINTS_TAN_MEDIUM]\n",
+        "  --profile <name>             Opt-in bank profile preset: default|ing|consorsbank|dkb [env: FINTS_PROFILE]\n",
         "  --replay <trace.json>        Replay offline from a masked rs-fints-trace/1 JSON file\n",
         "  --trace-out <path>           Record a structurally masked trace JSON (0o600 on Unix)\n",
         "  --json                       Emit versioned fints-diagnose/1 JSON on stdout\n",
@@ -273,6 +304,7 @@ where
     let mut product_version: Option<String> = None;
     let mut tan_method: Option<String> = None;
     let mut tan_medium: Option<String> = None;
+    let mut profile_raw: Option<String> = None;
     let mut replay: Option<String> = None;
     let mut trace_out: Option<String> = None;
     let mut json = false;
@@ -320,6 +352,7 @@ where
             }
             "--tan-method" => tan_method = Some(take_value(args, &mut idx, flag, inline_val)?),
             "--tan-medium" => tan_medium = Some(take_value(args, &mut idx, flag, inline_val)?),
+            "--profile" => profile_raw = Some(take_value(args, &mut idx, flag, inline_val)?),
             "--replay" => replay = Some(take_value(args, &mut idx, flag, inline_val)?),
             "--trace-out" => trace_out = Some(take_value(args, &mut idx, flag, inline_val)?),
             "--json" => {
@@ -541,6 +574,24 @@ where
             }
         });
 
+    let profile = match profile_raw.or_else(|| env_non_empty("FINTS_PROFILE")) {
+        None => ProfilePreset::Default,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "default" => ProfilePreset::Default,
+            "ing" => ProfilePreset::Ing,
+            "consorsbank" => ProfilePreset::Consorsbank,
+            "dkb" => ProfilePreset::Dkb,
+            _ => {
+                return Err(CliError::InvalidValue {
+                    flag: "--profile".to_owned(),
+                    reason: format!(
+                        "expected 'default', 'ing', 'consorsbank', or 'dkb', got '{raw}'"
+                    ),
+                });
+            }
+        },
+    };
+
     let command = match subcommand.as_str() {
         "diagnose" => Command::Diagnose(DiagnoseArgs { sync_only }),
         "accounts" => Command::Accounts,
@@ -574,6 +625,7 @@ where
         product_version,
         tan_method,
         tan_medium,
+        profile,
         replay: replay_path,
         trace_out: trace_out.map(PathBuf::from),
         json,
@@ -655,5 +707,60 @@ mod tests {
         assert!(text.contains("TAN device names"));
         assert!(text.contains("diagnose"));
         assert!(text.contains("publicly"));
+        assert!(text.contains("--profile"));
+    }
+
+    #[test]
+    fn parses_profile_flag_and_env_var_with_generic_default() {
+        let base = |extra: &[&str]| -> Vec<String> {
+            let mut out: Vec<String> = [
+                "--blz",
+                "50010517",
+                "--url",
+                "https://fints.example/fints",
+                "--user",
+                "alice",
+                "--product-id",
+                "TESTPROD01",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            out.extend(extra.iter().map(|s| (*s).to_owned()));
+            out.push("diagnose".to_owned());
+            out
+        };
+
+        let ParseOutcome::Run(default_parsed) = parse_args_from(&base(&[]), |_| None).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(default_parsed.profile, ProfilePreset::Default);
+
+        for (raw, expected, expected_id) in [
+            ("default", ProfilePreset::Default, "default"),
+            ("ing", ProfilePreset::Ing, "ing"),
+            ("CONSORSBANK", ProfilePreset::Consorsbank, "consorsbank"),
+            ("dkb", ProfilePreset::Dkb, "dkb"),
+        ] {
+            let ParseOutcome::Run(parsed) =
+                parse_args_from(&base(&["--profile", raw]), |_| None).unwrap()
+            else {
+                panic!("expected Run");
+            };
+            assert_eq!(parsed.profile, expected);
+            assert_eq!(parsed.profile.to_bank_profile().id, expected_id);
+        }
+
+        let ParseOutcome::Run(env_parsed) = parse_args_from(&base(&[]), |k| {
+            (k == "FINTS_PROFILE").then(|| "ing".to_owned())
+        })
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(env_parsed.profile, ProfilePreset::Ing);
+
+        let err = parse_args_from(&base(&["--profile", "unknown"]), |_| None).unwrap_err();
+        assert!(matches!(err, CliError::InvalidValue { flag, .. } if flag == "--profile"));
     }
 }

@@ -528,10 +528,10 @@ async fn resolves_endpoint_url_from_simple_and_dk_csv_directories_and_errors_on_
         dkb_report.endpoint_url,
         "https://csv-simple.dkb.invalid/fints"
     );
-    assert_eq!(dkb_report.profile.id, "dkb");
+    assert_eq!(dkb_report.profile.id, "default");
     assert!(dkb_bank.all_dialogs_ended());
 
-    // 2. DK fints_institute.csv style row (ING 50010517)
+    // 2. DK fints_institute.csv style row (ING 50010517) — defaults to generic profile unless --profile is passed
     let ing_bank = Arc::new(DummyBank::new(
         DummyBankConfig::default().with_blz("50010517"),
     ));
@@ -559,9 +559,43 @@ async fn resolves_endpoint_url_from_simple_and_dk_csv_directories_and_errors_on_
     let ing_env: CliEnvelope<DiagnoseReport> = serde_json::from_str(&ing_out.stdout).unwrap();
     let ing_report = ing_env.data.unwrap();
     assert_eq!(ing_report.endpoint_url, "https://csv-dk.ing.invalid/fints");
-    assert_eq!(ing_report.profile.id, "ing");
-    assert_eq!(ing_report.profile.init_mode, "direct_pin_only");
+    assert_eq!(ing_report.profile.id, "default");
+    assert_eq!(ing_report.profile.init_mode, "standard");
     assert!(ing_bank.all_dialogs_ended());
+
+    // 2b. Explicit --profile ing opts into DirectPinOnly preset
+    let ing_opt_in_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_blz("50010517"),
+    ));
+    let ing_opt_in_out = run_with_env(
+        &args(&[
+            "--blz",
+            "50010517",
+            "--directory",
+            csv_str,
+            "--profile",
+            "ing",
+            "--user",
+            "alice",
+            "--product-id",
+            "TESTPROD01",
+            "--json",
+            "diagnose",
+            "--sync-only",
+        ]),
+        &env,
+        Some(Arc::clone(&ing_opt_in_bank) as Arc<dyn Transport>),
+        &mut prompt,
+        &sleeper,
+    )
+    .await;
+    assert_eq!(ing_opt_in_out.exit_code, CliExitCode::Ok);
+    let ing_opt_in_env: CliEnvelope<DiagnoseReport> =
+        serde_json::from_str(&ing_opt_in_out.stdout).unwrap();
+    let ing_opt_in_report = ing_opt_in_env.data.unwrap();
+    assert_eq!(ing_opt_in_report.profile.id, "ing");
+    assert_eq!(ing_opt_in_report.profile.init_mode, "direct_pin_only");
+    assert!(ing_opt_in_bank.all_dialogs_ended());
 
     // 3. Missing BLZ returns exit code 1 with directory_error
     let miss_out = run_with_env(
@@ -706,7 +740,7 @@ async fn diagnose_full_and_sync_only_emit_capabilities_and_redact_all_pii_canari
     assert_eq!(parsed.status, OutputStatus::Ok);
 
     let report = parsed.data.unwrap();
-    assert_eq!(report.profile.id, "dkb");
+    assert_eq!(report.profile.id, "default");
     assert_eq!(report.profile.maturity, "provisional");
     assert!(report.session.has_user_id);
     assert!(report.session.has_system_id);
@@ -1989,7 +2023,7 @@ async fn direct_pin_only_profile_skips_tan_media_and_selects_999_unless_overridd
     let sleeper = RecordingSleeper::default();
     let mut prompt = MockPrompt::default();
 
-    // ING (BLZ 50010517) uses DirectPinOnly("999"): skips HKTAB and opens directly with 999.
+    // Opt-in ING preset uses DirectPinOnly("999"): skips HKTAB and opens directly with 999.
     let ing_bank = Arc::new(DummyBank::new(
         DummyBankConfig::default().with_blz("50010517"),
     ));
@@ -1999,6 +2033,8 @@ async fn direct_pin_only_profile_skips_tan_media_and_selects_999_unless_overridd
             "50010517",
             "--url",
             "https://dummybank.invalid/fints",
+            "--profile",
+            "ing",
             "--user",
             "alice",
             "--product-id",
@@ -2133,6 +2169,8 @@ async fn direct_pin_only_profile_emits_override_notice_only_when_tan_method_diff
             "50010517",
             "--url",
             "https://dummybank.invalid/fints",
+            "--profile",
+            "ing",
             "--user",
             "alice",
             "--product-id",
@@ -2659,7 +2697,7 @@ async fn diagnose_preserves_bpd_and_profile_when_tan_media_discovery_fails_for_r
     let req_report = req_env
         .data
         .expect("DiagnoseReport must be retained when required HKTAB fails");
-    assert_eq!(req_report.profile.id, "dkb");
+    assert_eq!(req_report.profile.id, "default");
     assert_eq!(req_report.profile.maturity, "provisional");
     let req_caps = req_report
         .capabilities
@@ -2752,7 +2790,7 @@ async fn diagnose_preserves_bpd_and_profile_when_tan_media_discovery_fails_for_r
     let opt_report = opt_env
         .data
         .expect("DiagnoseReport must be retained when optional HKTAB fails");
-    assert_eq!(opt_report.profile.id, "dkb");
+    assert_eq!(opt_report.profile.id, "default");
     let opt_caps = opt_report
         .capabilities
         .expect("BPD capability matrix must be retained when optional HKTAB fails");

@@ -132,8 +132,9 @@ pub struct Transaction {
     pub posting_text: Option<String>,
     /// Bank-assigned reference (`<AcctSvcrRef>` or `:61:` `//` reference).
     pub bank_reference: Option<String>,
-    /// Stable unique booking ID populated only when guaranteed by the bank's [`crate::BookingIdSource`]
-    /// and verified collision-free within the statement.
+    /// Booking ID populated only when the configured profile's [`crate::BookingIdSource`]
+    /// enables it (off by default) and it is collision-free within the fetched statement;
+    /// stability across fetches is not guaranteed.
     pub booking_id: Option<String>,
     /// SEPA End-to-End ID (`EREF+` / `<EndToEndId>`).
     pub end_to_end_id: Option<String>,

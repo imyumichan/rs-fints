@@ -1,46 +1,39 @@
 //! Data-driven bank configuration, declarative bank profiles, directory lookup, and quirks.
 //!
 //! Instead of scattering `if blz == ...` branches across protocol logic, `rs-fints` captures
-//! bank-specific differences declaratively in [`BankProfile`] (resolved automatically via
-//! [`profile_for_blz`] or overridden via [`BankConfig::with_profile`] /
-//! [`crate::BankClientBuilder::with_profile`]) and wire-level framing fixes in
+//! bank-specific differences declaratively in [`BankProfile`] and wire-level framing fixes in
 //! [`quirks::QuirkPipeline`].
+//!
+//! Every [`BankConfig`] uses [`default_profile`] unless a profile is set explicitly via
+//! [`BankConfig::with_profile`] or [`crate::BankClientBuilder::with_profile`]. The BLZ never
+//! selects a profile.
 //!
 //! # Built-In Bank Profiles
 //!
 //! All built-in profiles currently carry [`ProfileMaturity::Provisional`] until validated
 //! against consented, structurally masked live-bank replay traces in CI.
 //!
-//! | Profile | Maturity | BLZ / Heuristic | Notable Behavior |
+//! | Profile | Maturity | Status | Behavior |
 //! |---|---|---|---|
-//! | [`dkb`] (`"dkb"`) | `Provisional` | `12030000` | Standard FinTS 3.0 defaults (`BookingIdSource::None`; `<AcctSvcrRef>` remains in `bank_reference`). |
-//! | [`comdirect`] (`"comdirect"`) | `Provisional` | `20041111`, `20041133`, `20041144`, `20041155`, `20041166`, `20041177` | Standard FinTS 3.0 defaults. |
-//! | [`consorsbank`] (`"consorsbank"`) | `Provisional` | `70120400`, `76030080` | Unverified third-party-reported defaults: appends `"001"` to 9–10 digit user IDs; always attaches `HKTAN` for `HKSAL`/`HKKAZ`. |
-//! | [`ing`] (`"ing"`) | `Provisional` | `50010517` | Unverified third-party-reported defaults: [`InitMode::DirectPinOnly`] (`"999"`) and never attaches `HKTAN` to `HKIDN`. |
-//! | [`hvb`] (`"hvb"`) | `Provisional` | `70020270`, `71120078` | Standard FinTS 3.0 defaults. |
-//! | [`sparkasse_fi`] (`"sparkasse-fi"`) | `Provisional` | Heuristic: 4th BLZ digit `5` | Standard FinTS 3.0 defaults. |
-//! | [`volksbank_atruvia`] (`"volksbank-atruvia"`) | `Provisional` | Heuristic: 4th BLZ digit `6` or `9` | Standard FinTS 3.0 defaults. |
-//! | [`default_profile`] (`"default"`) | `Provisional` | Fallback | Conservative FinTS 3.0 defaults. |
-//!
-//! Note that [`dkb`], [`comdirect`], [`hvb`], [`sparkasse_fi`], and [`volksbank_atruvia`]
-//! currently use standard default FinTS 3.0 settings (identical protocol behavior to
-//! [`default_profile`]). Fourth-digit BLZ matching (`5`, `6`, `9`) is heuristic rather than
-//! an authoritative Bundesbank routing table; override with [`BankConfig::with_profile`] or
-//! [`crate::BankClientBuilder::with_profile`] whenever needed.
+//! | [`default_profile`] (`"default"`) | `Provisional` | Generic, default | Standard FinTS 3.0 two-step init; no overrides. |
+//! | [`ing`] (`"ing"`) | `Provisional` | Opt-in, unverified | Uses [`InitMode::DirectPinOnly`] (`"999"`) for the whole dialog: never attaches `HKTAN`, never retries or learns `9075`. |
+//! | [`consorsbank`] (`"consorsbank"`) | `Provisional` | Opt-in, unverified | Appends `"001"` to 9–10 digit user IDs; always attaches `HKTAN` for `HKSAL`/`HKKAZ`. |
+//! | [`dkb`] (`"dkb"`) | `Provisional` | Opt-in, unverified, no source | Populates `Transaction::booking_id` from booked CAMT `<Ntry><AcctSvcrRef>` (IDs colliding within one fetch are cleared). |
 //!
 //! # Examples
 //!
 //! ```
-//! use rs_fints::{BankConfig, Blz, InitMode, ProfileMaturity, profile_for_blz};
+//! use rs_fints::banks::{default_profile, ing};
+//! use rs_fints::{BankConfig, Blz, InitMode, ProfileMaturity};
 //!
-//! let ing_blz = Blz::new("50010517")?;
-//! let ing_profile = profile_for_blz(&ing_blz);
-//! assert_eq!(ing_profile.id, "ing");
-//! assert_eq!(ing_profile.maturity, ProfileMaturity::Provisional);
-//! assert!(matches!(ing_profile.init_mode, InitMode::DirectPinOnly { .. }));
+//! let cfg = BankConfig::new(Blz::new("50010517")?, "https://fints.example/fints")?;
+//! assert_eq!(cfg.effective_profile(), default_profile());
 //!
-//! let cfg = BankConfig::new(Blz::new("12030000")?, "https://fints.dkb.example/fints")?;
-//! assert_eq!(cfg.effective_profile().id, "dkb");
+//! let cfg = cfg.with_profile(ing());
+//! assert!(matches!(
+//!     cfg.effective_profile().init_mode,
+//!     InitMode::DirectPinOnly { .. }
+//! ));
 //! assert_eq!(cfg.effective_profile().maturity, ProfileMaturity::Provisional);
 //! # Ok::<(), rs_fints::FinTSError>(())
 //! ```
@@ -56,7 +49,8 @@ use crate::types::{Blz, UserId};
 pub enum InitMode {
     /// Standard FinTS 3.0 synchronisation (`HKSYN`) followed by two-step dialog init.
     Standard,
-    /// Direct PIN-only initialization without two-step `HKTAN` on login (e.g., ING-DiBa).
+    /// Direct PIN-only initialization without two-step `HKTAN` on login (used by the opt-in
+    /// [`ing`] preset).
     DirectPinOnly {
         /// Security function code to use directly (typically `"999"`).
         security_function: &'static str,
@@ -77,7 +71,8 @@ pub enum TanOverride {
 pub enum UserIdRule {
     /// Send the caller-supplied user ID unchanged.
     AsIs,
-    /// Append `"001"` when the user ID consists of 9 or 10 ASCII digits (Consorsbank rule).
+    /// Append `"001"` when the user ID consists of 9 or 10 ASCII digits (used by the opt-in
+    /// [`consorsbank`] preset; unverified).
     Append001If9Or10Digits,
 }
 
@@ -108,26 +103,29 @@ impl UserIdRule {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileMaturity {
-    /// Derived from FinTS 3.0 specifications or third-party reports; not yet verified
-    /// against consented masked live-bank replay traces in CI.
+    /// Not yet verified against consented masked live-bank replay traces in CI; may rest on
+    /// FinTS 3.0 specifications, third-party reports, or no source at all.
     Provisional,
     /// Verified against consented, structurally masked live-bank replay evidence in CI.
     Verified,
 }
 
-/// Source of stable per-booking IDs guaranteed unique by a bank backend.
+/// Source of `Transaction::booking_id`, chosen by the caller or an opt-in preset.
+///
+/// `rs-fints` does not assume the selected reference is unique or stable across fetches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookingIdSource {
     /// Do not populate `Transaction::booking_id` (no bank stability guarantee).
     None,
-    /// Populate `booking_id` from booked CAMT `<Ntry><AcctSvcrRef>` (still deduplication-guarded).
+    /// Populate `booking_id` from booked CAMT `<Ntry><AcctSvcrRef>` (IDs that collide within
+    /// one fetch are cleared).
     CamtEntryAcctSvcrRef,
 }
 
 /// Declarative per-bank behavior profile avoiding `if blz == ...` logic in protocol code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BankProfile {
-    /// Stable profile identifier (e.g., `"dkb"`, `"sparkasse-fi"`, `"default"`).
+    /// Stable profile identifier (e.g., `"default"`, `"ing"`).
     pub id: &'static str,
     /// Verification maturity of this profile (see [`ProfileMaturity`]).
     pub maturity: ProfileMaturity,
@@ -137,7 +135,7 @@ pub struct BankProfile {
     pub tan_overrides: &'static [(&'static str, TanOverride)],
     /// Wire user-ID formatting rule.
     pub user_id_rule: UserIdRule,
-    /// Strategy for extracting stable booking IDs.
+    /// Source of `Transaction::booking_id` (see [`BookingIdSource`]).
     pub booking_id_source: BookingIdSource,
 }
 
@@ -151,30 +149,10 @@ impl BankProfile {
     }
 }
 
-/// Provisional built-in profile for Sparkassen / Finanz Informatik backends (matched
-/// heuristically by 4th BLZ digit `5`).
-///
-/// Currently uses standard FinTS 3.0 default settings (identical protocol behavior to
-/// [`default_profile`]).
-#[must_use]
-pub const fn sparkasse_fi() -> BankProfile {
-    BankProfile {
-        id: "sparkasse-fi",
-        maturity: ProfileMaturity::Provisional,
-        init_mode: InitMode::Standard,
-        tan_overrides: &[],
-        user_id_rule: UserIdRule::AsIs,
-        booking_id_source: BookingIdSource::None,
-    }
-}
-
-/// Provisional built-in profile for DKB (`12030000`).
-///
-/// Currently uses standard FinTS 3.0 default settings, including [`BookingIdSource::None`]
-/// (CAMT `<AcctSvcrRef>` is still preserved in [`crate::Transaction::bank_reference`]).
-/// Callers who have verified stable reference uniqueness may opt into
-/// [`BookingIdSource::CamtEntryAcctSvcrRef`] via [`BankConfig::with_profile`] or
-/// [`crate::BankClientBuilder::with_profile`].
+/// Opt-in preset for DKB. **Unverified** ([`ProfileMaturity::Provisional`]): no bank
+/// documentation or report establishes this rule; never applied automatically. Populates
+/// `Transaction::booking_id` from booked CAMT `<Ntry><AcctSvcrRef>`; collisions are cleared
+/// within one fetch, and stability across fetches is unverified.
 #[must_use]
 pub const fn dkb() -> BankProfile {
     BankProfile {
@@ -183,33 +161,14 @@ pub const fn dkb() -> BankProfile {
         init_mode: InitMode::Standard,
         tan_overrides: &[],
         user_id_rule: UserIdRule::AsIs,
-        booking_id_source: BookingIdSource::None,
+        booking_id_source: BookingIdSource::CamtEntryAcctSvcrRef,
     }
 }
 
-/// Provisional built-in profile for comdirect (`20041111`, `20041133`, `20041144`,
-/// `20041155`, `20041166`, `20041177`).
-///
-/// Currently uses standard FinTS 3.0 default settings (identical protocol behavior to
-/// [`default_profile`]).
-#[must_use]
-pub const fn comdirect() -> BankProfile {
-    BankProfile {
-        id: "comdirect",
-        maturity: ProfileMaturity::Provisional,
-        init_mode: InitMode::Standard,
-        tan_overrides: &[],
-        user_id_rule: UserIdRule::AsIs,
-        booking_id_source: BookingIdSource::None,
-    }
-}
-
-/// Provisional built-in profile for Consorsbank (`70120400`, `76030080`).
-///
-/// Carries unverified third-party-reported defaults: appends `"001"` to 9–10 digit
-/// user IDs ([`UserIdRule::Append001If9Or10Digits`]) and forces `HKTAN` attachment on
-/// `HKSAL` and `HKKAZ`. Override with `with_profile(default_profile())` if an account
-/// requires standard FinTS 3.0 defaults instead.
+/// Opt-in preset for Consorsbank. **Unverified** ([`ProfileMaturity::Provisional`]): based
+/// on a third-party report, not bank documentation; never applied automatically. Appends
+/// `001` to 9–10-digit numeric user IDs on the wire and always attaches `HKTAN` to
+/// `HKSAL`/`HKKAZ`.
 #[must_use]
 pub const fn consorsbank() -> BankProfile {
     BankProfile {
@@ -225,11 +184,10 @@ pub const fn consorsbank() -> BankProfile {
     }
 }
 
-/// Provisional built-in profile for ING-DiBa (`50010517`).
-///
-/// Carries unverified third-party-reported defaults: uses [`InitMode::DirectPinOnly`]
-/// (`"999"`) and suppresses `HKTAN` on `HKIDN`. Override with
-/// `with_profile(default_profile())` if standard two-step initialization is required.
+/// Opt-in preset for ING-DiBa. **Unverified** ([`ProfileMaturity::Provisional`]): based on
+/// a third-party report, not bank documentation; never applied automatically. Forces PIN-only
+/// (`999`) for the whole dialog regardless of `SessionState::tan_method`, so it never attaches
+/// `HKTAN` and never retries or learns `9075`.
 #[must_use]
 pub const fn ing() -> BankProfile {
     BankProfile {
@@ -244,40 +202,7 @@ pub const fn ing() -> BankProfile {
     }
 }
 
-/// Provisional built-in profile for HypoVereinsbank / UniCredit (`70020270`, `71120078`).
-///
-/// Currently uses standard FinTS 3.0 default settings (identical protocol behavior to
-/// [`default_profile`]).
-#[must_use]
-pub const fn hvb() -> BankProfile {
-    BankProfile {
-        id: "hvb",
-        maturity: ProfileMaturity::Provisional,
-        init_mode: InitMode::Standard,
-        tan_overrides: &[],
-        user_id_rule: UserIdRule::AsIs,
-        booking_id_source: BookingIdSource::None,
-    }
-}
-
-/// Provisional built-in profile for Volks- und Raiffeisenbanken / Atruvia backends
-/// (matched heuristically by 4th BLZ digit `6` or `9`).
-///
-/// Currently uses standard FinTS 3.0 default settings (identical protocol behavior to
-/// [`default_profile`]).
-#[must_use]
-pub const fn volksbank_atruvia() -> BankProfile {
-    BankProfile {
-        id: "volksbank-atruvia",
-        maturity: ProfileMaturity::Provisional,
-        init_mode: InitMode::Standard,
-        tan_overrides: &[],
-        user_id_rule: UserIdRule::AsIs,
-        booking_id_source: BookingIdSource::None,
-    }
-}
-
-/// Conservative provisional default profile for unrecognized German FinTS 3.0 banks.
+/// Generic FinTS 3.0 behavior, used for every bank unless a profile is set explicitly.
 #[must_use]
 pub const fn default_profile() -> BankProfile {
     BankProfile {
@@ -290,28 +215,6 @@ pub const fn default_profile() -> BankProfile {
     }
 }
 
-/// Resolve the built-in [`BankProfile`] matching a German [`Blz`].
-///
-/// Matches exact known BLZs first ([`dkb`], [`comdirect`], [`consorsbank`], [`ing`],
-/// [`hvb`]), then applies heuristic 4th-digit matching (`'5'` → [`sparkasse_fi`],
-/// `'6'` or `'9'` → [`volksbank_atruvia`]), falling back to [`default_profile`].
-/// All built-in profiles are currently [`ProfileMaturity::Provisional`].
-#[must_use]
-pub fn profile_for_blz(blz: &Blz) -> BankProfile {
-    match blz.as_str() {
-        "12030000" => dkb(),
-        "20041111" | "20041133" | "20041144" | "20041155" | "20041166" | "20041177" => comdirect(),
-        "70120400" | "76030080" => consorsbank(),
-        "50010517" => ing(),
-        "70020270" | "71120078" => hvb(),
-        other => match other.as_bytes().get(3) {
-            Some(b'5') => sparkasse_fi(),
-            Some(b'6' | b'9') => volksbank_atruvia(),
-            _ => default_profile(),
-        },
-    }
-}
-
 /// Target bank endpoint configuration supplied when constructing a [`crate::BankClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BankConfig {
@@ -319,7 +222,7 @@ pub struct BankConfig {
     pub blz: Blz,
     /// FinTS 3.0 PIN/TAN endpoint URL.
     pub url: String,
-    /// Optional explicit [`BankProfile`] override; defaults to [`profile_for_blz`].
+    /// Optional explicit [`BankProfile`]; `None` means [`default_profile`].
     pub profile: Option<BankProfile>,
 }
 
@@ -339,17 +242,17 @@ impl BankConfig {
         })
     }
 
-    /// Override the automatically resolved [`BankProfile`].
+    /// Set an explicit profile (for example an opt-in preset).
     #[must_use]
     pub fn with_profile(mut self, profile: BankProfile) -> Self {
         self.profile = Some(profile);
         self
     }
 
-    /// Return the explicit profile if configured, otherwise [`profile_for_blz`].
+    /// Return the explicit profile if configured, otherwise [`default_profile`].
     #[must_use]
     pub fn effective_profile(&self) -> BankProfile {
-        self.profile.unwrap_or_else(|| profile_for_blz(&self.blz))
+        self.profile.unwrap_or(default_profile())
     }
 }
 
@@ -358,113 +261,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_builtin_profiles_are_provisional_without_booking_id_source() {
-        let builtins = [
-            sparkasse_fi(),
-            dkb(),
-            comdirect(),
-            consorsbank(),
-            ing(),
-            hvb(),
-            volksbank_atruvia(),
-            default_profile(),
-        ];
-
-        for profile in builtins {
+    fn all_builtin_profiles_are_provisional() {
+        for profile in [default_profile(), ing(), consorsbank(), dkb()] {
             assert_eq!(
                 profile.maturity,
                 ProfileMaturity::Provisional,
                 "built-in profile '{}' must be Provisional",
                 profile.id
             );
-            assert_eq!(
-                profile.booking_id_source,
-                BookingIdSource::None,
-                "built-in profile '{}' must default to BookingIdSource::None",
-                profile.id
-            );
         }
     }
 
     #[test]
-    fn standard_builtin_profiles_match_default_profile_behavior() {
-        let default = default_profile();
-        let standard_profiles = [
-            dkb(),
-            comdirect(),
-            hvb(),
-            sparkasse_fi(),
-            volksbank_atruvia(),
-        ];
-
-        for profile in standard_profiles {
-            assert_eq!(profile.init_mode, default.init_mode, "{}", profile.id);
-            assert_eq!(
-                profile.tan_overrides, default.tan_overrides,
-                "{}",
-                profile.id
-            );
-            assert_eq!(profile.user_id_rule, default.user_id_rule, "{}", profile.id);
-            assert_eq!(
-                profile.booking_id_source, default.booking_id_source,
-                "{}",
-                profile.id
-            );
-        }
-    }
-
-    #[test]
-    fn comdirect_blz_matching_is_explicit_and_excludes_20041122() {
-        for blz in [
-            "20041111", "20041133", "20041144", "20041155", "20041166", "20041177",
-        ] {
-            assert_eq!(
-                profile_for_blz(&Blz::new(blz).unwrap()).id,
-                "comdirect",
-                "expected comdirect for BLZ {blz}"
-            );
-        }
-
-        assert_eq!(
-            profile_for_blz(&Blz::new("20041122").unwrap()).id,
-            "default"
-        );
-    }
-
-    #[test]
-    fn resolves_known_bank_profiles_and_user_id_rules() {
-        assert_eq!(profile_for_blz(&Blz::new("12030000").unwrap()).id, "dkb");
-        assert_eq!(profile_for_blz(&Blz::new("50010517").unwrap()).id, "ing");
-        for blz in ["70120400", "76030080"] {
-            assert_eq!(
-                profile_for_blz(&Blz::new(blz).unwrap()).id,
-                "consorsbank",
-                "expected consorsbank for BLZ {blz}"
-            );
-        }
-        for blz in ["70020270", "71120078"] {
-            assert_eq!(
-                profile_for_blz(&Blz::new(blz).unwrap()).id,
-                "hvb",
-                "expected hvb for BLZ {blz}"
-            );
-        }
-        assert_eq!(
-            profile_for_blz(&Blz::new("10050000").unwrap()).id,
-            "sparkasse-fi"
-        );
-        for blz in ["10060000", "10090000"] {
-            assert_eq!(
-                profile_for_blz(&Blz::new(blz).unwrap()).id,
-                "volksbank-atruvia",
-                "expected volksbank-atruvia for BLZ {blz}"
-            );
-        }
-        assert_eq!(
-            profile_for_blz(&Blz::new("10010010").unwrap()).id,
-            "default"
-        );
-
+    fn user_id_rule_appends_001_only_to_9_or_10_digit_ids() {
         let uid9 = UserId::new("123456789").unwrap();
         assert_eq!(
             UserIdRule::Append001If9Or10Digits.apply(&uid9).as_str(),
@@ -475,5 +284,55 @@ mod tests {
             UserIdRule::Append001If9Or10Digits.apply(&uid12).as_str(),
             "123456789001"
         );
+    }
+
+    #[test]
+    fn default_profile_applies_to_every_previously_matched_blz() -> Result<()> {
+        let blzs = [
+            "12030000", "20041111", "20041133", "20041144", "20041155", "20041166", "20041177",
+            "70120400", "76030080", "50010517", "70020270", "71120078", "10050000", "10060000",
+            "10090000", "10010010",
+        ];
+        for blz in blzs {
+            let cfg = BankConfig::new(Blz::new(blz)?, "https://bank.example/fints")?;
+            assert_eq!(cfg.effective_profile(), default_profile(), "BLZ {blz}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn with_profile_applies_opt_in_presets_unchanged() -> Result<()> {
+        let cfg = BankConfig::new(Blz::new("10010010")?, "https://bank.example/fints")?;
+        for preset in [ing(), consorsbank(), dkb()] {
+            assert_eq!(cfg.clone().with_profile(preset).effective_profile(), preset);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opt_in_presets_keep_their_bank_rules_and_default_has_none() {
+        assert_eq!(
+            ing().init_mode,
+            InitMode::DirectPinOnly {
+                security_function: "999"
+            }
+        );
+        assert_eq!(ing().tan_override_for("HKIDN"), Some(TanOverride::Never));
+
+        let consors = consorsbank();
+        assert_eq!(consors.tan_override_for("HKSAL"), Some(TanOverride::Always));
+        assert_eq!(consors.tan_override_for("HKKAZ"), Some(TanOverride::Always));
+        assert_eq!(consors.user_id_rule, UserIdRule::Append001If9Or10Digits);
+
+        assert_eq!(
+            dkb().booking_id_source,
+            BookingIdSource::CamtEntryAcctSvcrRef
+        );
+
+        let generic = default_profile();
+        assert!(generic.tan_overrides.is_empty());
+        assert_eq!(generic.user_id_rule, UserIdRule::AsIs);
+        assert_eq!(generic.booking_id_source, BookingIdSource::None);
+        assert_eq!(generic.init_mode, InitMode::Standard);
     }
 }

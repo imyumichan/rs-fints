@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::args::{
     BalanceArgs, CliArgs, Command, DEFAULT_REPLAY_PIN, DiagnoseArgs, FetchArgs, FormatPreference,
-    ParseOutcome, parse_args_from, wants_json,
+    ParseOutcome, ProfilePreset, parse_args_from, wants_json,
 };
 use crate::io::{Prompt, Sleeper, write_private_file};
 use crate::output::{
@@ -300,6 +300,9 @@ where
     }
 
     let bank_cfg = match BankConfig::new(cli.blz.clone(), endpoint_url) {
+        Ok(cfg) if cli.profile != ProfilePreset::Default => {
+            cfg.with_profile(cli.profile.to_bank_profile())
+        }
         Ok(cfg) => cfg,
         Err(err) => {
             let mut env: CliEnvelope<serde_json::Value> =
