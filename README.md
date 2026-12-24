@@ -192,8 +192,36 @@ async fn resume_after_user_input(
 | SCA / TAN | `HKTAN:6–7`/`HITAN:6–7`, `HKTAB:4–5`/`HITAB:4–5`, `HITANS:5–7` | Manual TAN, matrix/photoTAN & chipTAN flicker (`HHD_UC`), decoupled pushTAN polling, `9941` retries, `9075` single retry + learning, `3076` exemptions |
 | Accounts | `HIUPD:6`, `HKSPA:1–3`/`HISPA:1–3` | Canonical `AccountKey` preserving subaccounts (`Unterkontomerkmal`) |
 | Balances | `HKSAL:5–7`/`HISAL:5–7` | Exact `Decimal` booked, pending, credit line, and available amounts |
-| Statements (CAMT) | `HKCAZ:1`/`HICAZ:1` | Streaming ISO 20022 `camt.052.001.02`–`.08`, batch `<TxDtls>` preservation, collision-checked `booking_id` |
+| Statements (CAMT) | `HKCAZ:1`/`HICAZ:1` | Streaming ISO 20022 `camt.052.001.02`–`.08`, UTF-8/UTF-16/ISO-8859-1/Windows-1252/ISO-8859-15 XML charset transcoding (verbatim `RawDocument` bytes), batch `<TxDtls>` preservation, opt-in collision-checked `booking_id` |
 | Statements (MT940) | `HKKAZ:5–7`/`HIKAZ:5–7` | Windows-1252 `MT940`/`MT942`, cross-page chunk concatenation, DK `:86:` SEPA subtags (`EREF+`, `MREF+`, `CRED+`, `SVWZ+`, etc.) |
+
+---
+
+## Diagnostic CLI (`fints-diagnose`)
+
+The workspace includes an unpublished read-only CLI (`crates/diagnose`, keeping `rs-fints` a pure library crate) for probing a bank's FinTS 3.0 capabilities, exporting balances/transactions, capturing PII-masked traces, and replaying traces offline:
+
+```bash
+# Probe a bank's BPD/UPD capabilities, profile maturity, and TAN methods, saving a masked trace (0600 on Unix)
+FINTS_PIN=12345 cargo run -p fints-diagnose -- \
+  --blz 12030000 --url https://fints.example/fints \
+  --user alice --product-id MYAPP0001 \
+  --trace-out masked-trace.json \
+  diagnose
+
+# List accounts, fetch balances, or export transactions as versioned JSON ("fints-diagnose/1")
+FINTS_PIN=12345 cargo run -p fints-diagnose -- \
+  --blz 12030000 --directory fints_institute.csv \
+  --user alice --product-id MYAPP0001 --json \
+  fetch --from 2026-01-01 --to 2026-03-31
+
+# Replay a captured masked trace completely offline with zero credentials
+cargo run -p fints-diagnose -- --blz 12030000 --replay masked-trace.json diagnose
+```
+
+- **Subcommands:** `diagnose [--sync-only]`, `accounts`, `balance [--account <iban|num>]`, and `fetch [--account <iban|num>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--format auto|camt|mt940] [--max-pages N] [--include-raw]`.
+- **Credential safety:** `--pin` and `--tan` flags are rejected so secrets never appear in shell history or process listings; supply `FINTS_PIN` / `FINTS_TAN` or use the no-echo terminal prompt.
+- **Automation exit codes:** `0` success, `1` config/transport/bank error, `2` TAN or decoupled approval required (`--non-interactive`), `3` partial failure (preserving already-fetched accounts or pages).
 
 ---
 
@@ -209,6 +237,7 @@ async fn resume_after_user_input(
 
 - `#![forbid(unsafe_code)]` across the workspace
 - `#![deny(clippy::unwrap_used, clippy::expect_used)]` in all library code
+- **Read-only protocol allowlist:** `DialogCore` rejects any outgoing segment outside the read-only FinTS allowlist (`FinTSError::ReadOnlyViolation`) before envelope wrapping or network I/O
 - **Zeroized secrets:** `Pin` and `Tan` wipe memory on drop, redact `Debug`/`Display`, and do not implement `serde::Serialize`
 - **Pure-Rust TLS only:** `reqwest` with `rustls-tls`; `openssl`, `openssl-sys`, and `native-tls` are denied via `deny.toml` and CI
 - **Redirect blocking:** `HttpTransport` rejects all `3xx` redirects (`TransportErrorKind::RedirectBlocked`) so PIN-bearing POST bodies are never re-sent

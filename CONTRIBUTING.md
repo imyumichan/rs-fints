@@ -23,7 +23,9 @@ rs-fints/
 │   ├── secret.rs         # Layer 6: Zeroized Pin and Tan wrappers
 │   ├── transport.rs      # Layer 6: Transport trait and rustls HttpTransport
 │   └── trace.rs          # Layer 6: Structural trace masker, RecordingTransport, ReplayTransport
-├── crates/dummybank/     # Unpublished in-process synthetic FinTS 3.0 server for tests
+├── crates/
+│   ├── diagnose/         # Unpublished read-only masked diagnostic CLI (fints-diagnose)
+│   └── dummybank/        # Unpublished in-process synthetic FinTS 3.0 server for tests
 ├── tests/                # Integration, E2E HTTP, format, replay, and property tests
 └── docs/                 # Developer guides
 ```

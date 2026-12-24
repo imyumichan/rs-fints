@@ -126,7 +126,7 @@ Note: `fetch_tan_media` runs in its own short-lived dialog (`HKTAB:4/5` + `HKTAN
 5. Always inspect `StatementResult::completeness`:
    - `FetchCompleteness::Complete` — all pages fetched within the bank's history window.
    - `FetchCompleteness::TruncatedByBankHistory { days_stored }` — requested `DateRange::from` predates the bank's advertised retention window.
-   - `FetchCompleteness::PartialFailure { pages_fetched, error }` — page $k > 1$ failed (network, bank error, cycle, or `max_pages` cap); all previously fetched transactions and raw documents are preserved.
+   - `FetchCompleteness::PartialFailure { pages_fetched, error }` — page $k > 1$ failed (network, bank error, cycle, `max_pages` cap, malformed continuation response, or a `3040` without a touchdown token); all previously fetched transactions and raw documents are preserved.
 6. Close cleanly with `let updated_state = dialog.end().await?;` and persist `updated_state`.
 
 ## 7. Working with Statement Results
@@ -134,5 +134,6 @@ Note: `fetch_tan_media` runs in its own short-lived dialog (`HKTAB:4/5` + `HKTAN
 - Every `Transaction::amount` is a signed exact `rust_decimal::Decimal` (negative = debit, positive = credit) with original decimal scale preserved.
 - `Transaction::currency` is `Option<Currency>` — `rs-fints` never guesses `"EUR"` when omitted by the bank.
 - `Transaction::booking_date` and `value_date` remain `Option<Date>`. For pending CAMT entries missing both dates, `<Rpt><CreDtTm>` is placed in `report_date_fallback` rather than overwriting `booking_date`.
+- CAMT.052 XML documents declaring non-UTF-8 charsets (such as `ISO-8859-1`, `Windows-1252`, `ISO-8859-15`, or UTF-16) are transcoded strictly to UTF-8 during parsing, while `StatementResult::raw_documents` always retains the bank's verbatim wire bytes for auditing or archival.
 - Multi-`<TxDtls>` CAMT batch entries preserve every child detail in `Transaction::batch_details`.
-- Raw verbatim payloads from the bank are always retained in `StatementResult::raw_documents` for auditing or archival.
+- `Transaction::booking_id` defaults to `None` on all built-in profiles (`BookingIdSource::None`) until cross-fetch uniqueness is verified; `Transaction::bank_reference` always retains the raw CAMT `<AcctSvcrRef>` or MT940 `:61:` bank reference.

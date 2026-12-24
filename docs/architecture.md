@@ -55,7 +55,7 @@ Exposed publicly under `tooling`; selected output types (`AccountBalance`, `Bala
 
 ### Layer 4: Exact-Decimal Financial Statement Parsers (`src/formats/`)
 
-- **CAMT.052 (`src/formats/camt052.rs`):** Namespace-agnostic streaming `quick-xml` parser supporting `camt.052.001.02` through `.08`. Rejects non-CAMT.052 roots (such as `camt.053`), preserves exact `Decimal` scale, preserves all `<TxDtls>` children in `Transaction::batch_details`, and clears any duplicate `booking_id` values via `clear_colliding_booking_ids`.
+- **CAMT.052 (`src/formats/camt052.rs`):** Namespace-agnostic streaming `quick-xml` parser supporting `camt.052.001.02` through `.08`. Detects UTF-8/UTF-16 BOMs and `<?xml ... encoding="..."?>` declarations to strictly transcode non-UTF-8 charsets (`ISO-8859-1`, `Windows-1252`, `ISO-8859-15`, `UTF-16LE`/`BE`) via `encoding_rs` while failing closed on UTF-32 BOMs, unknown labels, BOM conflicts, and invalid UTF-8. Rejects non-CAMT.052 roots (such as `camt.053`), preserves exact `Decimal` scale, preserves all `<TxDtls>` children in `Transaction::batch_details`, and clears any duplicate `booking_id` values via `clear_colliding_booking_ids`.
 - **MT940 / MT942 (`src/formats/mt940.rs` & `src/formats/tag86.rs`):** Windows-1252 decoded parser handling multi-block statements, `3040` cross-page chunk concatenation (so entries split mid-tag across pages parse intact), and DK structured `:86:` SEPA subtags (`EREF+`, `KREF+`, `MREF+`, `CRED+`, `DEBT+`, `COAM+`, `OAMT+`, `SVWZ+`, `ABWA+`, `ABWE+`, `PURP+`).
 
 ### Layer 5: Return Codes, Error Taxonomy & Bank Quirks (`src/return_code.rs`, `src/error.rs`, `src/banks/`)
@@ -67,8 +67,11 @@ Exposed publicly under `tooling`; selected output types (`AccountBalance`, `Bala
 
 - **Object-safe `Transport`:** Accepts raw outgoing FinTS wire bytes and returns raw incoming wire bytes. `HttpTransport` (feature `http`) handles `rustls` HTTPS, Base64 encoding (into a `Zeroizing<String>`) and whitespace-tolerant Base64 decoding, strict `https://` enforcement, and `3xx` redirect blocking.
 - **Secrets (`src/secret.rs`):** `Pin` and `Tan` wrap `Zeroizing<String>`, redact `Debug`/`Display`, and omit `serde::Serialize`.
-- **Masked Trace Recorder (`src/trace.rs`, feature `trace`):** `RecordingTransport` structurally masks outer envelopes, inner PIN/TAN & business segments, CAMT.052 XML text nodes, and MT940 tags via a stateful `TraceMasker`, re-serializes `HNVSD`, and backpatches `HNHBK` lengths so the output replays deterministically through `ReplayTransport` with zero PII leakage.
+- **Masked Trace Recorder (`src/trace.rs`, feature `trace`):** `RecordingTransport` structurally masks outer envelopes, inner PIN/TAN & business segments, CAMT.052 XML text nodes (decoding declared non-UTF-8 charsets and rewriting non-UTF-8 XML declarations to `UTF-8`), and MT940 tags via a stateful `TraceMasker`, re-serializes `HNVSD`, and backpatches `HNHBK` lengths so the output replays deterministically through `ReplayTransport` with zero PII leakage.
 
-## Test Harness (`crates/dummybank`)
+## Workspace Utilities (`crates/dummybank`, `crates/diagnose`)
 
-`crates/dummybank` is an unpublished workspace crate implementing `Transport` in memory. It simulates a configurable FinTS 3.0 bank (BPD/UPD, `HITANS:5–7`, `3076` exemptions, `0030` manual TAN + `HHD_UC` media, `3955`/`3956` decoupled polling, `9075` SCA upgrades, `9941` retries, `9800` dialog aborts, and multi-page `3040` CAMT/MT940 pagination), enabling fast, deterministic integration tests across Linux, macOS, and Windows.
+Both companion crates are unpublished workspace members (`publish = false`) so the published `rs-fints` crate remains a pure protocol library with zero CLI or test-server dependencies:
+
+- **`crates/dummybank`:** In-process synthetic FinTS 3.0 server implementing `Transport` for deterministic offline integration tests (BPD/UPD, `HITANS:5–7`, configurable `HIPINS`, `3076` exemptions, `0030` manual TAN + `HHD_UC` media, `3955`/`3956` decoupled polling, `9075` SCA upgrades, `9370` rejections, `9941` retries, `9800` dialog aborts, strict `HNHBS` message-number checks, and multi-page `3040` CAMT/MT940 pagination).
+- **`crates/diagnose` (`fints-diagnose`):** Strictly read-only diagnostic CLI built solely on `rs-fints`'s public API (`diagnose`, `accounts`, `balance`, `fetch`) with versioned `"fints-diagnose/1"` JSON output, PII-masked `--trace-out` recording (`0600` on Unix), and offline `--replay` support.

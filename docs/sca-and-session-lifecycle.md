@@ -54,6 +54,13 @@ If an order was sent without `HKTAN:4` and the bank responds with `9075` (*SCA r
 
 When the bank responds with return code `3076` (*SCA not required*), `rs-fints` completes the operation immediately and returns `Step::Done` without issuing a `Step::NeedTan` pause.
 
+### Multi-Page `3040` Continuations
+
+When `Dialog::transactions` follows `3040` touchdown pagination (`Aufsetzpunkt`), `HKTAN:4` attachment is re-evaluated on **every** continuation page using the same precedence rules (`BankProfile::tan_overrides` → `SessionState::tan_required_learned` → `HIPINS:1`). This satisfies banks that require `HKTAN:4` on every continuation page (otherwise rejecting with `9370`), while seamlessly accepting `3076` exemptions on follow-up pages.
+
+- Return code `9370` (*insufficient authorization / signature*) is **never** auto-retried or learned into `tan_required_learned`.
+- If a bank sends `3040` with a missing or empty touchdown token, or if a continuation page fails (bank error, transport error, missing `HITAN` on `0030`/`3955`, or malformed BPD/UPD update), `rs-fints` returns `FetchCompleteness::PartialFailure` preserving every previously fetched page instead of reporting a false `Complete`.
+
 ## Handling `Step::NeedTan`
 
 When `Step::NeedTan { challenge, resume }` is returned, inspect `challenge`:

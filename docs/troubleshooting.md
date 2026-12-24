@@ -10,13 +10,14 @@ This guide covers common FinTS 3.0 return codes, error recovery patterns, captur
 | `0030` | Success | Interactive TAN challenge issued (`HITAN` attached). | Prompt user using `TanChallenge` and call `Dialog::submit_tan`. |
 | `1xxx` / `2xxx` | Success | Informational update (e.g., `1040` BPD/UPD info). | Treated as success. |
 | `3010` | Warning | No entries / no TAN media available. | Handled gracefully (`fetch_tan_media` returns empty list). |
-| `3040` | Warning | More statement data available (`Aufsetzpunkt`). | Handled automatically by `Dialog::transactions` pagination up to `FetchOptions::max_pages`. |
+| `3040` | Warning | More statement data available (`Aufsetzpunkt`). | Handled automatically by `Dialog::transactions` pagination up to `FetchOptions::max_pages`. A `3040` missing a touchdown token yields `FetchCompleteness::PartialFailure` (never `Complete`). |
 | `3072` | Warning | Bank changed the user's `user_id`. | `rs-fints` updates `SessionState::user_id` and records `previous_user_id`; persist the updated state. |
 | `3076` | Warning | SCA exemption granted by the bank. | `rs-fints` completes immediately with `Step::Done`. |
 | `3920` | Warning | List of allowed two-step security functions for this user. | Stored in `SessionState::allowed_security_functions`. |
 | `3955` | Warning | Decoupled pushTAN approval initiated. | `Step::NeedTan` with `challenge.decoupled == true`; call `Dialog::poll` after `not_before`. |
 | `3956` / `3957` | Warning | Decoupled approval still pending. | `Dialog::poll` returns `Step::NeedTan` again with updated `not_before` and `polls_remaining`. |
 | `9075` | Error | Order requires Strong Customer Authentication. | `rs-fints` learns the order in `SessionState::tan_required_learned` and retries once automatically (unless `9800` ended the dialog). |
+| `9370` | Error | Insufficient authorization or missing required signature (`ErrorCategory::Unsupported`). | Not auto-retried and not learned. Verify account permissions in `HIUPD`, or attach `HKTAN:4` via `BankProfile::tan_overrides` if a bank requires TAN despite `HIPINS = N`. |
 | `9391` | Error | Bank rejected cached `system_id` (`ErrorCategory::InvalidSystemId`). | Reset `state.system_id = SystemId::unassigned()` and re-run `synchronise`. |
 | `9800` | Error | Bank terminated the FinTS dialog. | `dialog.is_ended()` becomes `true`; persist `dialog.session_state()` and open a new dialog. |
 | `9910` / `9942` | Error | Invalid PIN or user credentials (`ErrorCategory::WrongPin`). | Prompt user; **do not** loop retries automatically (3 wrong PINs typically lock German bank accounts). |
@@ -43,7 +44,29 @@ The negotiated segment version requires account fields absent from `Account` (e.
 
 ## Recording a Masked Trace for Bug Reports
 
-Enable the `trace` feature to capture a structurally masked, replayable trace with **zero PII** (all PINs, TANs, user/system/dialog IDs, IBANs, account numbers, balances, counterparty names, and remittance texts are pseudonymized or redacted before storage):
+### Option 1: Using the `fints-diagnose` CLI (Fastest)
+
+Run a single read-only probe from the workspace root to print your bank's BPD/UPD capabilities, profile maturity, and return codes while writing a structurally masked `"rs-fints-trace/1"` file (`0600` on Unix — flushed even if `open` or a job fails):
+
+```bash
+FINTS_PIN=12345 cargo run -p fints-diagnose -- \
+  --blz 12030000 --url https://fints.example/fints \
+  --user alice --product-id MYAPP0001 \
+  --trace-out masked-trace.json \
+  diagnose
+```
+
+You can verify that the masked trace replays cleanly offline without credentials:
+
+```bash
+cargo run -p fints-diagnose -- --blz 12030000 --replay masked-trace.json diagnose
+```
+
+> **Privacy note:** `fints-diagnose` redacts `user_id`, `system_id`, `3072` parameters, and IBANs in `diagnose` output, and `RecordingTransport` masks all wire PII in `--trace-out`. Before pasting `diagnose` output into a public issue, review any user-chosen TAN device names (e.g., `"Alice's iPhone"`) and bank free-text notices.
+
+### Option 2: Programmatically via `RecordingTransport`
+
+Enable the `trace` feature to capture a structurally masked, replayable trace with **zero PII** (all PINs, TANs, user/system/dialog IDs, IBANs, account numbers, balances, counterparty names, and remittance texts are pseudonymized or redacted before storage, and non-UTF-8 CAMT.052 declarations are rewritten to `UTF-8` for clean replay):
 
 ```rust
 use std::sync::Arc;
