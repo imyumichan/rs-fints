@@ -45,7 +45,7 @@ Exposed publicly under `tooling`; selected output types (`AccountBalance`, `Bala
 ### Layer 3: Sans-I/O Protocol Core & Caller-Facing Jobs (`src/protocol/`, `src/jobs/`)
 
 - **`BankClient` & `BankClientBuilder` (`src/protocol/mod.rs`):** Immutable configuration holding validated `ProductId`, `ProductVersion`, `BankConfig`, resolved `BankProfile`, `QuirkPipeline`, `Arc<dyn Transport>`, and injectable `Arc<dyn Clock>`.
-- **`DialogCore` (`src/protocol/mod.rs`):** Tracks `dialog_id`, monotonic `next_message_number`, `security_function`, `system_id`, and `ended` state. Runs every round-trip through the 3-stage quirk pipeline:
+- **`DialogCore` (`src/protocol/mod.rs`):** Tracks `dialog_id`, monotonic `next_message_number`, `security_function`, `system_id`, and `ended` state. Enforces `READ_ONLY_ALLOWED_SEGMENTS` (including `HKTAN` DE 2 order codes) before envelope wrapping or transport I/O, rejecting disallowed segments with `FinTSError::ReadOnlyViolation`. Runs every allowed round-trip through the 3-stage quirk pipeline:
   1. Stage 3 (`fix_outgoing_request`) before `Transport::exchange`
   2. Stage 1 (`fix_raw_response`) before outer `HNHBK`/`HNVSD` unwrapping
   3. Stage 2 (`fix_unwrapped_response`) before inner segment tokenization

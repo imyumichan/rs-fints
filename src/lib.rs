@@ -178,6 +178,10 @@
 //!   `HttpTransport` uses `rustls` exclusively (OpenSSL and `native-tls` are banned),
 //!   blocks all `3xx` redirects so PIN-bearing POST payloads are never forwarded, and
 //!   rejects non-`https://` URLs.
+//! - **Read-only wire allowlist:** `DialogCore::exchange_with_quirks` enforces an explicit
+//!   allowlist of read-only FinTS business segments (and `HKTAN` referenced order codes)
+//!   before envelope wrapping or transport I/O, rejecting disallowed segments with
+//!   [`FinTSError::ReadOnlyViolation`].
 //! - **State persistence security contract:** [`SessionState`] and [`PausedDialog`] never
 //!   contain a PIN or TAN, but do contain bank metadata and dialog identifiers. Always
 //!   encrypt and authenticate serialized JSON blobs (AEAD / HMAC bound to user/tenant

@@ -19,10 +19,56 @@ use crate::transport::Transport;
 use crate::types::{
     Blz, Clock, Credentials, ProductId, ProductVersion, SecurityFunction, SystemClock, SystemId,
 };
-use crate::wire::RawSegment;
 use crate::wire::envelope::{
     EnvelopeConfig, generate_control_ref, unwrap_pin_tan_with_inner_transform, wrap_pin_tan,
 };
+use crate::wire::{Element, RawSegment};
+
+/// Outgoing FinTS business segment codes permitted on read-only dialogs.
+///
+/// Any outgoing segment outside this allowlist (for example SEPA transfer orders such as
+/// `HKCCS`, `HKIPZ`, `HKCCM`, or `HKCSE`) is rejected by [`DialogCore::exchange_with_quirks`]
+/// with [`FinTSError::ReadOnlyViolation`] before envelope wrapping or transport I/O.
+pub const READ_ONLY_ALLOWED_SEGMENTS: &[&str] = &[
+    "HKIDN", // Identification
+    "HKVVB", // Processing preparation
+    "HKSYN", // Synchronisation
+    "HKEND", // Dialog end
+    "HKTAN", // Two-step TAN control
+    "HKTAB", // TAN media discovery
+    "HKSPA", // SEPA account discovery
+    "HKSAL", // Account balance query
+    "HKCAZ", // CAMT.052 statement query
+    "HKKAZ", // MT940/MT942 statement query
+];
+
+/// Returns `true` if `code` is permitted as an outgoing business segment on a read-only dialog.
+#[must_use]
+pub fn is_read_only_segment(code: &str) -> bool {
+    READ_ONLY_ALLOWED_SEGMENTS.contains(&code)
+}
+
+fn validate_read_only_segments(business_segments: &[RawSegment]) -> Result<()> {
+    for seg in business_segments {
+        if !is_read_only_segment(&seg.code) {
+            return Err(FinTSError::ReadOnlyViolation {
+                segment: seg.code.clone(),
+            });
+        }
+        if seg.code == "HKTAN"
+            && let Some(order_code) = seg
+                .element(1)
+                .and_then(Element::as_text)
+                .filter(|s| !s.is_empty())
+            && !is_read_only_segment(order_code)
+        {
+            return Err(FinTSError::ReadOnlyViolation {
+                segment: order_code.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Configured FinTS 3.0 client bound to a registered product, bank endpoint, profile, and transport.
 #[derive(Clone)]
@@ -323,6 +369,9 @@ impl DialogCore {
     /// Execute one FinTS request/response round-trip through the 3-stage quirk pipeline:
     /// Stage 3 (outgoing) -> [`Transport::exchange`] -> Stage 1 (raw) -> `unwrap_pin_tan`
     /// -> Stage 2 (unwrapped `HNVSD`) -> `ResponseCodes::parse`.
+    ///
+    /// Enforces [`READ_ONLY_ALLOWED_SEGMENTS`] before envelope wrapping or transport I/O,
+    /// returning [`FinTSError::ReadOnlyViolation`] if any disallowed segment is supplied.
     pub async fn exchange_with_quirks(
         &mut self,
         client: &BankClient,
@@ -335,6 +384,7 @@ impl DialogCore {
                 "cannot exchange messages on an ended FinTS dialog".into(),
             ));
         }
+        validate_read_only_segments(business_segments)?;
 
         let wire_user_id = client.profile().user_id_rule.apply(&creds.user_id);
         let msg_num = self.next_message_number;
@@ -429,7 +479,33 @@ impl DialogCore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use crate::error::{TransportError, TransportErrorKind};
+    use crate::secret::Pin;
+    use crate::transport::BoxFuture;
+    use crate::types::UserId;
+
+    struct CountingTransport {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Transport for CountingTransport {
+        fn exchange<'a>(
+            &'a self,
+            _url: &'a str,
+            _msg: &'a [u8],
+        ) -> BoxFuture<'a, std::result::Result<Vec<u8>, TransportError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Err(TransportError::new(
+                    TransportErrorKind::Other,
+                    "transport should not be called",
+                ))
+            })
+        }
+    }
 
     fn sample_builder() -> BankClientBuilder {
         let bank =
@@ -453,5 +529,62 @@ mod tests {
     fn builder_returns_invalid_config_without_transport_when_http_disabled() {
         let err = sample_builder().build().unwrap_err();
         assert!(matches!(err, FinTSError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn read_only_allowlist_permits_read_segments_and_blocks_write_segments() {
+        for allowed in READ_ONLY_ALLOWED_SEGMENTS {
+            assert!(is_read_only_segment(allowed), "{allowed} should be allowed");
+        }
+        for disallowed in [
+            "HKCCS", "HKIPZ", "HKCCM", "HKCSE", "HKCDE", "HKVPP", "HKVPA",
+        ] {
+            assert!(
+                !is_read_only_segment(disallowed),
+                "{disallowed} should be blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_rejects_disallowed_segments_before_transport_or_seq_increment() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = sample_builder()
+            .with_transport(Arc::new(CountingTransport {
+                calls: Arc::clone(&calls),
+            }))
+            .build()
+            .unwrap();
+        let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+        let mut core = DialogCore::new(SystemId::unassigned(), SecurityFunction::pin_only());
+
+        let payment_seg = RawSegment::new("HKCCS", 0, 1, vec![Element::text("dummy")]);
+        let err = core
+            .exchange_with_quirks(&client, &creds, &[payment_seg], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FinTSError::ReadOnlyViolation { ref segment } if segment == "HKCCS"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(core.next_message_number(), 1);
+
+        let hktan_for_payment = RawSegment::new(
+            "HKTAN",
+            0,
+            7,
+            vec![Element::text("4"), Element::text("HKIPZ")],
+        );
+        let err = core
+            .exchange_with_quirks(&client, &creds, &[hktan_for_payment], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FinTSError::ReadOnlyViolation { ref segment } if segment == "HKIPZ"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(core.next_message_number(), 1);
     }
 }

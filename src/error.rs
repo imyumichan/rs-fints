@@ -259,4 +259,11 @@ pub enum FinTSError {
         /// Maximum number of pages permitted by `FetchOptions`.
         max_pages: usize,
     },
+
+    /// Outgoing segment is not permitted on a read-only FinTS dialog.
+    #[error("segment '{segment}' is not permitted on a read-only dialog")]
+    ReadOnlyViolation {
+        /// Disallowed outgoing FinTS segment code (e.g., `HKCCS`, `HKIPZ`).
+        segment: String,
+    },
 }
