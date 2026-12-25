@@ -33,6 +33,7 @@
 //! # Ok::<(), rs_fints::FinTSError>(())
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -45,6 +46,7 @@ use quick_xml::events::{BytesDecl, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use serde::{Deserialize, Serialize};
 
+use crate::banks::quirks::QuirkPipeline;
 use crate::error::{FinTSError, Result, TransportError, TransportErrorKind};
 use crate::segments::tan::{TanMedia, decode_hhduc};
 use crate::transport::{BoxFuture, Transport};
@@ -311,7 +313,20 @@ impl TraceMasker {
 /// structural masking to MT940/MT942 binary blobs, then re-serializes `HNVSD` and backpatches
 /// the 12-digit `HNHBK` byte length so the output remains a valid FinTS 3.0 wire message.
 pub fn mask_fints_message(raw: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
-    let mut outer = tokenize(raw)?;
+    mask_and_extract_segments(raw, None, masker).map(|(masked, _)| masked)
+}
+
+fn mask_and_extract_segments(
+    raw: &[u8],
+    response_quirks: Option<&QuirkPipeline>,
+    masker: &mut TraceMasker,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let outer_bytes: Cow<'_, [u8]> = match response_quirks {
+        Some(q) => Cow::Owned(q.apply_raw_response(raw.to_vec())),
+        None => Cow::Borrowed(raw),
+    };
+    let mut outer = tokenize(&outer_bytes)?;
+    let mut business_segments = Vec::new();
 
     for seg in &mut outer {
         match seg.code.as_str() {
@@ -328,8 +343,14 @@ pub fn mask_fints_message(raw: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8
             }
             "HNVSD" => {
                 if let Some(Element::Binary(inner_bytes)) = seg.elements.get_mut(0) {
+                    if let Some(q) = response_quirks {
+                        *inner_bytes = q.apply_unwrapped_response(std::mem::take(inner_bytes));
+                    }
                     let mut inner_segs = tokenize(inner_bytes)?;
                     for inner_seg in &mut inner_segs {
+                        if !is_envelope_segment(&inner_seg.code) {
+                            business_segments.push(inner_seg.code.clone());
+                        }
                         mask_inner_segment(inner_seg, masker)?;
                     }
                     *inner_bytes = serialize(&inner_segs)?;
@@ -337,6 +358,9 @@ pub fn mask_fints_message(raw: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8
             }
             "HNHBS" => {}
             _ => {
+                if !is_envelope_segment(&seg.code) {
+                    business_segments.push(seg.code.clone());
+                }
                 mask_inner_segment(seg, masker)?;
             }
         }
@@ -344,7 +368,7 @@ pub fn mask_fints_message(raw: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8
 
     let mut out = serialize(&outer)?;
     backpatch_hnhbk_length(&mut out)?;
-    Ok(out)
+    Ok((out, business_segments))
 }
 
 fn mask_inner_segment(seg: &mut RawSegment, masker: &mut TraceMasker) -> Result<()> {
@@ -1495,30 +1519,6 @@ fn verify_request_signature(
     Ok(())
 }
 
-/// Extract ordered business segment codes from a FinTS 3.0 message, skipping outer/inner
-/// PIN/TAN envelope segments (`HNHBK`, `HNVSK`, `HNVSD`, `HNSHK`, `HNSHA`, `HNHBS`).
-fn extract_business_segments(raw: &[u8]) -> Result<Vec<String>> {
-    let outer = tokenize(raw)?;
-    let mut codes = Vec::new();
-
-    for seg in &outer {
-        if seg.code == "HNVSD" {
-            if let Some(Element::Binary(inner_bytes)) = seg.element(0) {
-                let inner = tokenize(inner_bytes)?;
-                for inner_seg in inner {
-                    if !is_envelope_segment(&inner_seg.code) {
-                        codes.push(inner_seg.code);
-                    }
-                }
-            }
-        } else if !is_envelope_segment(&seg.code) {
-            codes.push(seg.code.clone());
-        }
-    }
-
-    Ok(codes)
-}
-
 fn is_envelope_segment(code: &str) -> bool {
     ENVELOPE_SEGMENTS.contains(&code)
 }
@@ -1528,10 +1528,17 @@ struct RecordingState {
     trace: MaskedTrace,
 }
 
-/// Transparent [`Transport`] wrapper that records every exchange into a structurally
+/// Transparent [`Transport`] wrapper that records completed exchanges into a structurally
 /// masked [`MaskedTrace`].
+///
+/// Applies [`QuirkPipeline::default_tolerant`] (customizable via [`Self::with_quirks`]) to
+/// incoming responses (Stage 1 raw and Stage 2 unwrapped `HNVSD`) before masking so real-bank
+/// framing quirks do not break trace capture, while returning the original unmodified response
+/// bytes to the caller. Failed transport exchanges return the underlying [`TransportError`]
+/// without appending a trace entry.
 pub struct RecordingTransport {
     inner: Arc<dyn Transport>,
+    quirks: QuirkPipeline,
     state: Mutex<RecordingState>,
 }
 
@@ -1546,21 +1553,33 @@ impl fmt::Debug for RecordingTransport {
             .len();
         f.debug_struct("RecordingTransport")
             .field("recorded_exchanges", &count)
+            .field("quirks", &self.quirks)
             .finish_non_exhaustive()
     }
 }
 
 impl RecordingTransport {
-    /// Wrap an inner [`Transport`] to capture masked request/response traces.
+    /// Wrap an inner [`Transport`] to capture masked request/response traces using
+    /// [`QuirkPipeline::default_tolerant`] for incoming responses.
     #[must_use]
     pub fn new(inner: Arc<dyn Transport>) -> Self {
         Self {
             inner,
+            quirks: QuirkPipeline::default_tolerant(),
             state: Mutex::new(RecordingState {
                 masker: TraceMasker::new(),
                 trace: MaskedTrace::new(),
             }),
         }
+    }
+
+    /// Override the [`QuirkPipeline`] applied to incoming responses during trace recording.
+    ///
+    /// Does not alter the response bytes returned to the caller.
+    #[must_use]
+    pub fn with_quirks(mut self, quirks: QuirkPipeline) -> Self {
+        self.quirks = quirks;
+        self
     }
 
     /// Return a cloned snapshot of the recorded [`MaskedTrace`].
@@ -1589,32 +1608,23 @@ impl Transport for RecordingTransport {
             let response = self.inner.exchange(url, fints_message).await?;
 
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let request_segments = extract_business_segments(fints_message).map_err(|err| {
-                TransportError::new(
-                    TransportErrorKind::Other,
-                    format!("failed to parse outgoing FinTS message for trace recording: {err}"),
-                )
-            })?;
-            let response_segments = extract_business_segments(&response).map_err(|err| {
-                TransportError::new(
-                    TransportErrorKind::Other,
-                    format!("failed to parse incoming FinTS message for trace recording: {err}"),
-                )
-            })?;
-
-            let masked_req =
-                mask_fints_message(fints_message, &mut guard.masker).map_err(|err| {
-                    TransportError::new(
-                        TransportErrorKind::Other,
-                        format!("failed to mask outgoing FinTS message: {err}"),
-                    )
-                })?;
-            let masked_resp = mask_fints_message(&response, &mut guard.masker).map_err(|err| {
-                TransportError::new(
-                    TransportErrorKind::Other,
-                    format!("failed to mask incoming FinTS message: {err}"),
-                )
-            })?;
+            let (masked_req, request_segments) =
+                mask_and_extract_segments(fints_message, None, &mut guard.masker).map_err(
+                    |err| {
+                        TransportError::new(
+                            TransportErrorKind::Other,
+                            format!("failed to mask outgoing FinTS message: {err}"),
+                        )
+                    },
+                )?;
+            let (masked_resp, response_segments) =
+                mask_and_extract_segments(&response, Some(&self.quirks), &mut guard.masker)
+                    .map_err(|err| {
+                        TransportError::new(
+                            TransportErrorKind::Other,
+                            format!("failed to mask incoming FinTS message: {err}"),
+                        )
+                    })?;
 
             guard.trace.exchanges.push(MaskedExchange {
                 request_segments,

@@ -9,13 +9,14 @@ use dummybank::{
 };
 use jiff::Timestamp;
 use proptest::prelude::*;
-use rs_fints::wire::envelope::{EnvelopeConfig, wrap_pin_tan};
+use rs_fints::wire::envelope::{EnvelopeConfig, unwrap_pin_tan, wrap_pin_tan};
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
     BankClient, BankConfig, Blz, BoxFuture, Credentials, DateRange, FetchOptions, MaskedExchange,
-    MaskedTrace, Pin, ProductId, ProductVersion, RecordingTransport, ReplayTransport,
-    SecurityFunction, SessionState, StatementFormat, Step, SystemId, Tan, TraceMasker, Transport,
-    TransportError, UserId, fetch_tan_media, mask_fints_message, open, synchronise,
+    MaskedTrace, Pin, ProductId, ProductVersion, Quirk, QuirkPipeline, RecordingTransport,
+    ReplayTransport, SecurityFunction, SessionState, StatementFormat, Step, SystemId, Tan,
+    TraceMasker, Transport, TransportError, TransportErrorKind, UserId, fetch_tan_media,
+    mask_fints_message, open, synchronise,
 };
 
 fn make_client(transport: Arc<dyn Transport>) -> BankClient {
@@ -1649,6 +1650,96 @@ async fn replay_transport_enforces_strict_request_matching_without_leaking_secre
         );
         assert_no_secret_leak(&msg);
     }
+}
+
+struct StripBomQuirk;
+
+impl Quirk for StripBomQuirk {
+    fn name(&self) -> &'static str {
+        "strip-utf8-bom"
+    }
+
+    fn fix_raw_response(&self, raw: Vec<u8>) -> Vec<u8> {
+        raw.strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(&raw)
+            .to_vec()
+    }
+}
+
+#[tokio::test]
+async fn recording_transport_tolerates_quirks_returns_original_bytes_and_skips_failed_exchanges() {
+    let req = build_wrapped_request(
+        "921",
+        "alice",
+        "SYS1",
+        "DLG1",
+        None,
+        vec![RawSegment::new("HKEND", 3, 1, vec![Element::text("DLG1")])],
+    );
+
+    // Stage 2 quirky inner payload: leading whitespace + missing trailing '\''
+    let quirky_inner = b"\r\n HIRMG:2:2+0010::Secret Notice".to_vec();
+    let base_outer = serialize(&[
+        RawSegment::new(
+            "HNHBK",
+            1,
+            3,
+            vec![
+                Element::text("000000000000"),
+                Element::text("300"),
+                Element::text("REAL_DLG"),
+                Element::text("1"),
+            ],
+        ),
+        RawSegment::new("HNVSD", 999, 1, vec![Element::binary(quirky_inner)]),
+        RawSegment::new("HNHBS", 3, 1, vec![Element::text("1")]),
+    ])
+    .unwrap();
+    // Stage 1 quirky outer payload: leading control whitespace, missing trailing '\'', trailing NUL+CRLF
+    let mut quirky_resp = b"\r\n ".to_vec();
+    quirky_resp.extend_from_slice(&base_outer[..base_outer.len() - 1]);
+    quirky_resp.extend_from_slice(b"\0\r\n");
+
+    let inner = Arc::new(StaticResponseTransport::new(vec![
+        Ok(quirky_resp.clone()),
+        Err(TransportError::new(
+            TransportErrorKind::Connect,
+            "simulated network drop",
+        )),
+    ]));
+    let recorder = RecordingTransport::new(inner);
+
+    // 1. Default tolerant RecordingTransport records cleanly and returns unmodified bytes.
+    let returned = recorder.exchange("https://x", &req).await.unwrap();
+    assert_eq!(returned, quirky_resp);
+    let recorded = recorder.trace();
+    assert_eq!(recorded.exchanges.len(), 1);
+    assert_eq!(recorded.exchanges[0].response_segments, vec!["HIRMG"]);
+    let masked_resp = recorded.exchanges[0].response_bytes().unwrap();
+    assert!(!String::from_utf8_lossy(&masked_resp).contains("Secret Notice"));
+    let unwrapped = unwrap_pin_tan(&masked_resp).unwrap();
+    assert_eq!(unwrapped.declared_length, masked_resp.len());
+    assert_eq!(unwrapped.actual_length, masked_resp.len());
+
+    // 2. Transport errors propagate cleanly without appending a partial exchange; prior exchange stays intact.
+    let err = recorder.exchange("https://x", &req).await.unwrap_err();
+    assert_eq!(err.kind, TransportErrorKind::Connect);
+    assert!(err.message.contains("simulated network drop"));
+    assert_eq!(recorder.trace().exchanges.len(), 1);
+
+    // 3. Custom Quirk (UTF-8 BOM stripping) via RecordingTransport::with_quirks.
+    let mut bom_resp = vec![0xEF, 0xBB, 0xBF];
+    bom_resp.extend_from_slice(&minimal_response_wire());
+    let bom_inner = Arc::new(StaticResponseTransport::new(vec![Ok(bom_resp.clone())]));
+    let custom_recorder = RecordingTransport::new(bom_inner)
+        .with_quirks(QuirkPipeline::default_tolerant().with_quirk(Arc::new(StripBomQuirk)));
+    let returned_bom = custom_recorder.exchange("https://x", &req).await.unwrap();
+    assert_eq!(returned_bom, bom_resp);
+    assert_eq!(custom_recorder.trace().exchanges.len(), 1);
+    assert_eq!(
+        custom_recorder.trace().exchanges[0].response_segments,
+        vec!["HIRMG"]
+    );
 }
 
 proptest! {
