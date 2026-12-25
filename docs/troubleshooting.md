@@ -49,12 +49,14 @@ The negotiated segment version requires account fields absent from `Account` (e.
 Run a single read-only probe from the workspace root to print your bank's BPD/UPD capabilities, profile maturity, and return codes while writing a structurally masked `"rs-fints-trace/1"` file (`0600` on Unix — flushed even if `open` or a job fails):
 
 ```bash
-FINTS_PIN=12345 cargo run -p fints-diagnose -- \
+cargo run -p fints-diagnose -- \
   --blz 12030000 --url https://fints.example/fints \
   --user alice --product-id MYAPP0001 \
   --trace-out masked-trace.json \
   diagnose
 ```
+
+Enter the PIN at the hidden terminal prompt. See the [CLI reference](../crates/diagnose/README.md) for all commands, options, and credential guidance.
 
 You can verify that the masked trace replays cleanly offline without credentials:
 

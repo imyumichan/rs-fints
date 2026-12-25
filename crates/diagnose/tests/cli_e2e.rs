@@ -25,6 +25,31 @@ use rs_fints::{
 };
 use tempfile::TempDir;
 
+#[test]
+fn readme_help_matches_cli_output() {
+    let readme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
+    let readme = std::fs::read_to_string(readme_path)
+        .expect("diagnostic CLI README must exist")
+        .replace("\r\n", "\n");
+    let (_, generated) = readme
+        .split_once("<!-- BEGIN GENERATED HELP -->\n```text\n")
+        .expect("README must contain the generated help start marker");
+    let (documented, _) = generated
+        .split_once("\n```\n<!-- END GENERATED HELP -->")
+        .expect("README must contain the generated help end marker");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_fints-diagnose"))
+        .arg("--help")
+        .output()
+        .expect("CLI help must run");
+    assert!(output.status.success());
+    let actual = String::from_utf8(output.stdout).expect("CLI help must be UTF-8");
+    assert_eq!(
+        documented,
+        actual.replace("\r\n", "\n").trim_end_matches('\n')
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------

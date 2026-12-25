@@ -199,29 +199,25 @@ async fn resume_after_user_input(
 
 ## Diagnostic CLI (`fints-diagnose`)
 
-The workspace includes an unpublished read-only CLI (`crates/diagnose`, keeping `rs-fints` a pure library crate) for probing a bank's FinTS 3.0 capabilities, exporting balances/transactions, capturing PII-masked traces, and replaying traces offline:
+The workspace includes an unpublished read-only CLI for probing bank capabilities, retrieving accounts, balances and transactions, and recording or replaying masked traces. Run these examples from the workspace root with your own bank settings and registered product ID. The CLI prompts for the PIN.
 
 ```bash
-# Probe a bank's BPD/UPD capabilities, profile maturity, and TAN methods, saving a masked trace (0600 on Unix)
-FINTS_PIN=12345 cargo run -p fints-diagnose -- \
+# Inspect capabilities and save a masked trace (0600 on Unix).
+cargo run -p fints-diagnose -- \
   --blz 12030000 --url https://fints.example/fints \
   --user alice --product-id MYAPP0001 \
   --trace-out masked-trace.json \
   diagnose
 
-# List accounts, fetch balances, or export transactions as versioned JSON ("fints-diagnose/1")
-FINTS_PIN=12345 cargo run -p fints-diagnose -- \
+# Fetch transactions as versioned JSON ("fints-diagnose/1").
+cargo run -p fints-diagnose -- \
   --blz 12030000 --directory fints_institute.csv \
   --user alice --product-id MYAPP0001 --json \
   fetch --from 2026-01-01 --to 2026-03-31
 
-# Replay a captured masked trace completely offline with zero credentials
-cargo run -p fints-diagnose -- --blz 12030000 --replay masked-trace.json diagnose
 ```
 
-- **Subcommands:** `diagnose [--sync-only]`, `accounts`, `balance [--account <iban|num>]`, and `fetch [--account <iban|num>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--format auto|camt|mt940] [--max-pages N] [--include-raw]`.
-- **Credential safety:** `--pin` and `--tan` flags are rejected so secrets never appear in shell history or process listings; supply `FINTS_PIN` / `FINTS_TAN` or use the no-echo terminal prompt.
-- **Automation exit codes:** `0` success, `1` config/transport/bank error, `2` TAN or decoupled approval required (`--non-interactive`), `3` partial failure (preserving already-fetched accounts or pages).
+See the [diagnostic CLI guide](crates/diagnose/README.md) for all subcommands, options, examples, and credential guidance, or run `cargo run -p fints-diagnose -- --help`.
 
 ---
 
@@ -239,6 +235,7 @@ cargo run -p fints-diagnose -- --blz 12030000 --replay masked-trace.json diagnos
 - `#![deny(clippy::unwrap_used, clippy::expect_used)]` in all library code
 - **Read-only protocol allowlist:** `DialogCore` rejects any outgoing segment outside the read-only FinTS allowlist (`FinTSError::ReadOnlyViolation`) before envelope wrapping or network I/O
 - **Zeroized secrets:** `Pin` and `Tan` wipe memory on drop, redact `Debug`/`Display`, and do not implement `serde::Serialize`
+- **PIN/TAN in transit:** The default `HttpTransport` encrypts FinTS requests with HTTPS and verifies the server certificate. Verify the bank endpoint independently; a trusted TLS-intercepting proxy can read requests. Custom transports must provide their own equivalent protection.
 - **Pure-Rust TLS only:** `reqwest` with `rustls-tls`; `openssl`, `openssl-sys`, and `native-tls` are denied via `deny.toml` and CI
 - **Redirect blocking:** `HttpTransport` rejects all `3xx` redirects (`TransportErrorKind::RedirectBlocked`) so PIN-bearing POST bodies are never re-sent
 - **Strict HTTPS:** non-`https://` URLs are rejected before any bytes are transmitted
