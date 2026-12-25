@@ -1,6 +1,6 @@
 # Troubleshooting & FinTS Return Codes
 
-This guide covers common FinTS 3.0 return codes, error recovery patterns, capturing PII-safe diagnostic traces, and adding custom bank profiles or wire quirks.
+This guide covers common FinTS 3.0 return codes, error recovery patterns, capturing structurally masked diagnostic traces, and adding custom bank profiles or wire quirks.
 
 ## Common FinTS Return Codes
 
@@ -64,11 +64,13 @@ You can verify that the masked trace replays cleanly offline without credentials
 cargo run -p fints-diagnose -- --blz 12030000 --replay masked-trace.json diagnose
 ```
 
-> **Privacy note:** `fints-diagnose` redacts `user_id`, `system_id`, `3072` parameters, and IBANs in `diagnose` output, and `RecordingTransport` masks all wire PII in `--trace-out`. Before pasting `diagnose` output into a public issue, review any user-chosen TAN device names (e.g., `"Alice's iPhone"`) and bank free-text notices.
+> **Privacy note:** `fints-diagnose` redacts `user_id`, `system_id`, `3072` parameters, and IBANs in `diagnose` output, and `RecordingTransport` applies best-effort structural masking to wire payloads in `--trace-out`. Because banks can place unexpected customer metadata in non-standard or seemingly structural fields, always inspect both `diagnose` output (especially user-chosen TAN device names such as `"Alice's iPhone"` and bank free-text notices) and the `--trace-out` file before sharing publicly.
 
 ### Option 2: Programmatically via `RecordingTransport`
 
-Enable the `trace` feature to capture a structurally masked, replayable trace with **zero PII** (all PINs, TANs, user/system/dialog IDs, IBANs, account numbers, balances, counterparty names, and remittance texts are pseudonymized or redacted before storage, and non-UTF-8 CAMT.052 declarations are rewritten to `UTF-8` for clean replay):
+Enable the `trace` feature to capture a structurally masked, replayable trace. `RecordingTransport` applies best-effort structural masking before storage (pseudonymizing or redacting PINs, TANs, user/system/dialog IDs, IBANs, account numbers, balances, counterparty names, remittance text, TAN challenges/`HHD_UC` payloads, `HIRMG`/`HIRMS` free text, unrecognized segments, and non-allowlisted CAMT.052 XML content, while rewriting non-UTF-8 CAMT.052 declarations to `UTF-8` for clean replay). It runs `QuirkPipeline::default_tolerant()` on incoming responses before masking (customizable via `RecordingTransport::with_quirks`) while returning the original unmodified response bytes to `BankClient`.
+
+> **Transport-error recording limitation:** `RecordingTransport` only records exchanges whose inner `Transport::exchange` returned `Ok(response)` and tokenized cleanly. Failed HTTP, TLS, or network round-trips return the underlying `TransportError` without appending an exchange to `"rs-fints-trace/1"`.
 
 ```rust
 use std::sync::Arc;
@@ -92,7 +94,20 @@ fn client_with_recording(blz: Blz, url: &str) -> rs_fints::Result<(BankClient, A
 }
 ```
 
-After reproducing the issue, call `recorder.to_json()?` to export a `"rs-fints-trace/1"` JSON file. Inspect it to double-check no unexpected bank-specific extension text leaked, then attach it to an issue or replay it offline via `ReplayTransport::from_json(&json)?`.
+After reproducing the issue, call `recorder.to_json()?` to export a `"rs-fints-trace/1"` JSON file. Inspect it manually to confirm no unexpected bank-specific extension text or metadata leaked, then attach it to an issue or replay it offline via `ReplayTransport::from_json(&json)?`.
+
+### What Masked Trace Replay Does (and Does Not) Verify
+
+- **What replay verifies:**
+  - FinTS dialog flow and SCA state machine transitions (`0030`, `3076`, `3955`/`3956`, `9075`, `9941`), BPD/UPD capability negotiation, and `3040` pagination.
+  - Structural request equivalence on every exchange: ordered business segment codes, segment versions, canonical non-credential business elements, `HNSHK` security function, and `HNSHA` TAN presence.
+  - Full trace consumption (`replay.remaining() == 0`), enforced automatically on successful `fints-diagnose --replay` runs.
+  - Statement parser structure on masked CAMT.052 and MT940 payloads (entry counts, currencies, debit/credit signs, dates, statuses, and multi-page concatenation).
+- **What replay does not verify:**
+  - Live bank acceptance of credentials, Product ID registration, or bank-side authorization changes.
+  - Exact financial arithmetic, real balances, or real transaction amounts (masked to synthetic placeholders such as `100,00` and `10.00`).
+  - HTTP, TLS, proxy, or network transport behavior (failed transport exchanges are not recorded).
+  - Unmasked free-text bank notices, customer-specific string edge cases, or bank-side rate limits and session timeouts.
 
 ## Handling a Bank-Specific Quirk
 

@@ -21,7 +21,7 @@ Pure-Rust **FinTS 3.0 PIN/TAN** client library for German banks.
 - Account balances (`HKSAL:5–7` / `HISAL:5–7`)
 - Booked and pending transactions via ISO 20022 `CAMT.052.001.02`–`.08` (`HKCAZ:1`) or SWIFT `MT940`/`MT942` (`HKKAZ:5–7`) with `3040` pagination, cycle detection, and partial-failure preservation
 - Cross-process dialog suspension and resumption (`Dialog::freeze` / `Dialog::thaw`)
-- Structural PII-masked trace recording and deterministic offline replay (`trace` feature)
+- Best-effort structurally masked trace recording and deterministic offline replay (`trace` feature)
 
 ---
 
@@ -53,7 +53,7 @@ rs-fints = { version = "0.1", default-features = false }
 | Feature | Default | Description |
 |---|---|---|
 | `http` | **Yes** | Built-in `HttpTransport` (`reqwest` + `rustls`, Base64 framing, redirect blocking, strict `https://`). |
-| `trace` | No | Enables `rs_fints::trace`: structural PII masker (`mask_fints_message`, `TraceMasker`), `RecordingTransport`, and `ReplayTransport`. |
+| `trace` | No | Enables `rs_fints::trace`: best-effort structural trace masker (`mask_fints_message`, `TraceMasker`), `RecordingTransport`, and `ReplayTransport`. |
 | `tooling` | No | Exposes low-level `protocol`, `segments`, and `wire` modules for diagnostics, custom codecs, and test harnesses. |
 
 ---

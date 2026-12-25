@@ -201,7 +201,7 @@
 //! | Feature | Default | Description |
 //! |---|---|---|
 //! | `http` | **Yes** | Enables built-in `HttpTransport` (`reqwest` + `rustls`, Base64 framing, redirect blocking). Disable with `default-features = false` for a pure sans-I/O build. |
-//! | `trace` | No | Enables the `trace` module: structural PII masker (`mask_fints_message`, `TraceMasker`), `RecordingTransport`, and `ReplayTransport`. |
+//! | `trace` | No | Enables the `trace` module: best-effort structural trace masker (`mask_fints_message`, `TraceMasker`), `RecordingTransport`, and `ReplayTransport`. |
 //! | `tooling` | No | Exposes low-level `protocol`, `segments`, and `wire` modules for diagnostics, custom codecs, and test harnesses. |
 //!
 //! # Module Map

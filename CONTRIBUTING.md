@@ -110,7 +110,7 @@ cargo test --workspace --all-features --tests doc_check_
 ## Testing Patterns
 
 - **Synthetic bank tests ([`crates/dummybank`](crates/dummybank/README.md)):** Prefer adding integration tests against `dummybank::DummyBank` for dialog flows, SCA states (`0030`, `3076`, `3955`, `3956`, `9075`, `9370`, `9941`, `9800`), pagination (`3040`), and `freeze`/`thaw`.
-- **Masked trace replay (`trace` feature):** When fixing a real-bank parsing or protocol bug, capture a masked trace via `RecordingTransport`, verify no PII remains, and add an offline regression test using `ReplayTransport::from_json`.
+- **Masked trace replay (`trace` feature):** When fixing a real-bank parsing or protocol bug, capture a structurally masked trace via `RecordingTransport`, manually inspect the JSON (and Base64 payloads if needed) for any unexpected bank-specific PII before sharing or committing, and add an offline regression test using `ReplayTransport::from_json` (asserting `replay.remaining() == 0`). Note that `RecordingTransport` only records completed transport responses (not HTTP/TLS/network errors), and offline replay verifies protocol flow, canonical request structure, and statement parser structure — not exact financial arithmetic or live bank acceptance.
 - **Property/fuzz tests (`proptest`):** Add property tests for wire tokenization, statement parsers, and trace masking edge cases (UTF-8 boundaries, escape sequences, malformed binary lengths).
 
 ## Commit Message Style

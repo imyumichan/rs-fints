@@ -1,17 +1,40 @@
-//! Structural FinTS 3.0 trace masker, [`RecordingTransport`], and [`ReplayTransport`].
+//! Best-effort structural FinTS 3.0 trace masker, [`RecordingTransport`], and [`ReplayTransport`].
 //!
 //! Enabled via the `trace` Cargo feature. Every recorded exchange is structurally masked
-//! **before** storage so no PIN, TAN, user ID, system ID, IBAN, account number, balance,
-//! counterparty name, or remittance text ever survives in serialized JSON or Base64 wire
-//! payloads — while keeping all FinTS envelopes, `HNHBK` lengths, CAMT.052 XML, and MT940
+//! **before** storage to pseudonymize or redact PINs, TANs, user/customer/system/dialog IDs,
+//! IBANs, account numbers, balances, counterparty names, remittance text, TAN challenges,
+//! `HIRMG`/`HIRMS` free-text notices, unrecognized segments, and non-allowlisted CAMT.052
+//! XML content — while keeping FinTS envelopes, `HNHBK` lengths, CAMT.052 XML, and MT940
 //! payloads syntactically valid for deterministic offline replay.
+//!
+//! # Best-Effort Masking & Manual Review
+//!
+//! Structural masking is **best-effort**, not a cryptographic guarantee of zero PII: real
+//! banks can place customer-identifying data in non-standard positions or fields that appear
+//! structural. Always inspect a recorded `"rs-fints-trace/1"` file before sharing it
+//! publicly or attaching it to an issue report.
 //!
 //! # Recording and Replaying Traces
 //!
-//! 1. Wrap a live or test [`Transport`] with [`RecordingTransport::new`].
+//! 1. Wrap a live or test [`Transport`] with [`RecordingTransport::new`] (which defaults to
+//!    [`crate::QuirkPipeline::default_tolerant`] for incoming responses, customizable via
+//!    [`RecordingTransport::with_quirks`]).
 //! 2. Pass the wrapper to [`crate::BankClientBuilder::with_transport`] and run your dialog.
 //! 3. Export the masked JSON via [`RecordingTransport::to_json`].
-//! 4. Replay offline in tests or bug reports with [`ReplayTransport::from_json`].
+//! 4. Replay offline in tests or bug reports with [`ReplayTransport::from_json`], and check
+//!    `replay.remaining() == 0` at the end to verify that every recorded exchange was consumed.
+//!
+//! **Transport-error limitation:** [`RecordingTransport`] only records exchanges whose inner
+//! [`Transport::exchange`] returned `Ok(response)` and whose wire bytes tokenized cleanly.
+//! Failed HTTP, TLS, or network calls return the underlying [`TransportError`] without
+//! adding an entry to the trace.
+//!
+//! **Replay verification limits:** [`ReplayTransport`] verifies protocol state transitions,
+//! segment versions, canonical non-credential outgoing business elements, `HNSHK` security
+//! function, `HNSHA` TAN presence, and statement parser structure (entry counts, currencies,
+//! signs, dates, statuses, pagination). It does **not** verify live bank acceptance, exact
+//! financial arithmetic (amounts and balances are replaced with synthetic placeholders),
+//! HTTP/TLS transport behavior, or bank-side timeouts and rate limits.
 //!
 //! # Examples
 //!
