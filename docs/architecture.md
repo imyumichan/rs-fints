@@ -69,9 +69,10 @@ Exposed publicly under `tooling`; selected output types (`AccountBalance`, `Bala
 - **Secrets (`src/secret.rs`):** `Pin` and `Tan` wrap `Zeroizing<String>`, redact `Debug`/`Display`, and omit `serde::Serialize`.
 - **Masked Trace Recorder (`src/trace.rs`, feature `trace`):** `RecordingTransport` structurally masks outer envelopes, inner PIN/TAN & business segments, CAMT.052 XML text nodes (decoding declared non-UTF-8 charsets and rewriting non-UTF-8 XML declarations to `UTF-8`), and MT940 tags via a stateful `TraceMasker`, re-serializes `HNVSD`, and backpatches `HNHBK` lengths so the output replays deterministically through `ReplayTransport` with zero PII leakage.
 
-## Workspace Utilities (`crates/dummybank`, `crates/diagnose`)
+## Workspace Utilities (`crates/dummybank`, `crates/diagnose`, `crates/xtask`)
 
-Both companion crates are unpublished workspace members (`publish = false`) so the published `rs-fints` crate remains a pure protocol library with zero CLI or test-server dependencies:
+All companion crates are unpublished workspace members (`publish = false`) so the published `rs-fints` crate remains a pure protocol library with zero CLI, test-server, or maintenance-script dependencies:
 
 - **[`crates/dummybank`](../crates/dummybank/README.md):** In-process synthetic FinTS 3.0 server implementing `Transport` for deterministic offline integration tests (BPD/UPD, `HITANS:6–7`, configurable `HIPINS`, `3076` exemptions, `0030` manual TAN + `HHD_UC` media, `3955`/`3956` decoupled polling, `9075` SCA upgrades, `9370` rejections, `9941` retries, `9800` dialog aborts, strict `HNHBS` message-number checks, and multi-page `3040` CAMT/MT940 pagination).
 - **[`crates/diagnose`](../crates/diagnose/README.md) (`fints-diagnose`):** Strictly read-only diagnostic CLI built solely on `rs-fints`'s public API (`diagnose`, `accounts`, `balance`, `fetch`) with versioned `"fints-diagnose/1"` JSON output, PII-masked `--trace-out` recording (`0600` on Unix), and offline `--replay` support.
+- **[`crates/xtask`](../crates/xtask/README.md):** Internal workspace maintenance tasks (`cargo xtask update-docs`) for refreshing generated Markdown sections.

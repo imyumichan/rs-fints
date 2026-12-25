@@ -171,7 +171,7 @@ fn doc_check_builtin_profiles_table_matches_code() {
     let expected = profiles_table::render_profiles_table(BUILTIN_PROFILES);
     assert_eq!(
         documented, expected,
-        "docs/troubleshooting.md built-in profiles table is out of sync; run `cargo run --example update-docs`"
+        "docs/troubleshooting.md built-in profiles table is out of sync; run `cargo xtask update-docs`"
     );
 }
 

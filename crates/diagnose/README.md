@@ -33,7 +33,7 @@ cargo run -p fints-diagnose -- --blz 12030000 --replay masked-trace.json diagnos
 
 ## Command Reference
 
-The following reference is generated from `fints-diagnose --help`. Refresh it from the workspace root with `cargo run -p fints-diagnose --example update-readme`. The workspace tests check that it matches the CLI output.
+The following reference is generated from `fints-diagnose --help`. Refresh it from the workspace root with `cargo xtask update-docs`. The workspace tests check that it matches the CLI output.
 
 <!-- BEGIN GENERATED HELP -->
 ```text

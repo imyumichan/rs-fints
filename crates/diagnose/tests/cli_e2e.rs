@@ -46,7 +46,8 @@ fn doc_check_readme_help_matches_cli_output() {
     let actual = String::from_utf8(output.stdout).expect("CLI help must be UTF-8");
     assert_eq!(
         documented,
-        actual.replace("\r\n", "\n").trim_end_matches('\n')
+        actual.replace("\r\n", "\n").trim_end_matches('\n'),
+        "crates/diagnose/README.md generated help block is out of sync; run `cargo xtask update-docs`"
     );
 }
 

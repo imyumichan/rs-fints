@@ -25,7 +25,8 @@ rs-fints/
 │   └── trace.rs          # Layer 6: Structural trace masker, RecordingTransport, ReplayTransport
 ├── crates/
 │   ├── diagnose/         # Unpublished read-only masked diagnostic CLI (fints-diagnose)
-│   └── dummybank/        # Unpublished in-process synthetic FinTS 3.0 server for tests
+│   ├── dummybank/        # Unpublished in-process synthetic FinTS 3.0 server for tests
+│   └── xtask/            # Unpublished workspace maintenance tasks (cargo xtask ...)
 ├── tests/                # Integration, E2E HTTP, format, replay, and property tests
 └── docs/                 # Developer guides
 ```
@@ -51,8 +52,7 @@ All contributions must uphold the crate's non-negotiable invariants:
    - Avoid intra-doc links to feature-gated items (`HttpTransport`, `trace`, `protocol`, `segments`, `wire`) from always-compiled modules so `--no-default-features` rustdoc remains warning-free.
    - Rust code blocks in `README.md`, `docs/getting-started.md`, `docs/troubleshooting.md`, and `crates/dummybank/README.md` are compiled as doctests via `#[cfg(doctest)]`.
    - Keep generated documentation synchronized whenever profiles or CLI flags change:
-     - `cargo run --example update-docs` refreshes the built-in bank profiles table in [docs/troubleshooting.md](docs/troubleshooting.md).
-     - `cargo run -p fints-diagnose --example update-readme` refreshes the generated `--help` block in [crates/diagnose/README.md](crates/diagnose/README.md).
+     - `cargo xtask update-docs` refreshes both the built-in bank profiles table in [docs/troubleshooting.md](docs/troubleshooting.md) and the generated `--help` block in [crates/diagnose/README.md](crates/diagnose/README.md).
    - Name documentation synchronization and integrity tests with the `doc_check_` prefix so CI separates them into `.github/workflows/docs.yml` while local `cargo test` runs everything.
 
 ### Code-to-Documentation Checklist
@@ -61,16 +61,16 @@ When changing public APIs or protocol behavior, review the matching guides:
 
 | Changed Area | Docs to Review / Refresh |
 |---|---|
-| `src/banks/` (profiles, quirks, directory) | Run `cargo run --example update-docs`; review [src/banks/mod.rs](src/banks/mod.rs), [docs/troubleshooting.md](docs/troubleshooting.md), [docs/getting-started.md](docs/getting-started.md), [README.md](README.md) |
+| `src/banks/` (profiles, quirks, directory) | Run `cargo xtask update-docs`; review [src/banks/mod.rs](src/banks/mod.rs), [docs/troubleshooting.md](docs/troubleshooting.md), [docs/getting-started.md](docs/getting-started.md), [README.md](README.md) |
 | `src/protocol/`, `src/jobs/` (SCA, TAN, `freeze`/`thaw`) | [docs/sca-and-session-lifecycle.md](docs/sca-and-session-lifecycle.md), [docs/getting-started.md](docs/getting-started.md), [docs/architecture.md](docs/architecture.md) |
 | `src/formats/` (CAMT.052, MT940, `:86:`) | [docs/getting-started.md](docs/getting-started.md), [docs/architecture.md](docs/architecture.md), [README.md](README.md) |
 | `src/return_code.rs`, `src/error.rs` | [docs/troubleshooting.md](docs/troubleshooting.md), [docs/sca-and-session-lifecycle.md](docs/sca-and-session-lifecycle.md) |
-| `crates/diagnose/` (CLI flags, subcommands, output) | Run `cargo run -p fints-diagnose --example update-readme`; review [crates/diagnose/README.md](crates/diagnose/README.md) |
+| `crates/diagnose/` (CLI flags, subcommands, output) | Run `cargo xtask update-docs`; review [crates/diagnose/README.md](crates/diagnose/README.md) |
 | `crates/dummybank/` (defaults, fixtures, helpers) | [crates/dummybank/README.md](crates/dummybank/README.md) |
 
 ## Running the Full CI Verification Suite Locally
 
-GitHub Actions splits verification into three workflows — **CI** (`.github/workflows/ci.yml` for core `rs-fints`), **Crates** (`.github/workflows/crates.yml` for `dummybank` and `fints-diagnose`), and **Docs** (`.github/workflows/docs.yml` for rustdoc, doctests, and `doc_check_*` sync/link checks).
+GitHub Actions splits verification into three workflows — **CI** (`.github/workflows/ci.yml` for core `rs-fints`), **Crates** (`.github/workflows/crates.yml` for `dummybank`, `fints-diagnose`, and `xtask`), and **Docs** (`.github/workflows/docs.yml` for rustdoc, doctests, and `doc_check_*` sync/link checks).
 
 Run these commands from the `rs-fints/` directory before opening a pull request:
 
@@ -94,6 +94,7 @@ cargo test -p rs-fints --lib --tests --all-features -- --skip doc_check_
 cargo test -p dummybank --lib --tests --all-features -- --skip doc_check_
 cargo test -p fints-diagnose --lib --bins --tests --no-default-features -- --skip doc_check_
 cargo test -p fints-diagnose --lib --bins --tests --all-features -- --skip doc_check_
+cargo test -p xtask --bins --tests --all-features -- --skip doc_check_
 
 # 5. Documentation checks (rustdoc, doctests including Markdown guides, doc_check_* sync tests)
 RUSTDOCFLAGS="-D warnings" cargo doc -p rs-fints --no-deps --no-default-features

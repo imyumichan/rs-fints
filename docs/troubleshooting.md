@@ -98,7 +98,7 @@ After reproducing the issue, call `recorder.to_json()?` to export a `"rs-fints-t
 
 Every `BankConfig` uses the generic `default_profile()` unless you set a profile explicitly; the BLZ never selects one. The built-in opt-in presets are unverified and, like `default_profile()`, carry `ProfileMaturity::Provisional` until verified against consented masked live-bank replay traces in CI. `default_profile()` uses `BookingIdSource::None`, so `Transaction::booking_id` stays `None` unless you opt in (CAMT `<AcctSvcrRef>` and MT940 `:61:` references are always preserved in `Transaction::bank_reference`).
 
-<!-- Generated from `rs_fints::banks::BUILTIN_PROFILES`; refresh with `cargo run --example update-docs`. -->
+<!-- Generated from `rs_fints::banks::BUILTIN_PROFILES`; refresh with `cargo xtask update-docs`. -->
 <!-- BEGIN GENERATED PROFILES -->
 | Profile | Maturity | Init Mode | User ID Rule | TAN Overrides | Booking ID Source |
 |---|---|---|---|---|---|

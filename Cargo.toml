@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/dummybank", "crates/diagnose"]
+members = [".", "crates/dummybank", "crates/diagnose", "crates/xtask"]
 resolver = "3"
 
 [package]

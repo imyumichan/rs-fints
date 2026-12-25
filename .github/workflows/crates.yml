@@ -35,7 +35,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting (auxiliary crates)
-        run: cargo fmt -p dummybank -p fints-diagnose -- --check
+        run: cargo fmt -p dummybank -p fints-diagnose -p xtask -- --check
 
       - name: Clippy (dummybank)
         run: cargo clippy -p dummybank --all-targets --all-features -- -D warnings
@@ -45,6 +45,9 @@ jobs:
 
       - name: Clippy (fints-diagnose, all features)
         run: cargo clippy -p fints-diagnose --all-targets --all-features -- -D warnings
+
+      - name: Clippy (xtask)
+        run: cargo clippy -p xtask --all-targets --all-features -- -D warnings
 
       - name: Verify pure-Rust TLS across workspace (no OpenSSL / native-tls)
         run: |
@@ -76,3 +79,6 @@ jobs:
 
       - name: Test fints-diagnose (--all-features)
         run: cargo test -p fints-diagnose --lib --bins --tests --all-features -- --skip doc_check_
+
+      - name: Test xtask
+        run: cargo test -p xtask --bins --tests --all-features -- --skip doc_check_
