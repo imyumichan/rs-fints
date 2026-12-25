@@ -15,7 +15,8 @@ use fints_diagnose::{
     AccountsReport, BalanceReport, BoxFuture, CliEnvelope, CliError, CliExitCode, Command,
     DEFAULT_MAX_PAGES, DEFAULT_PRODUCT_VERSION, DEFAULT_REPLAY_PRODUCT_ID, DEFAULT_REPLAY_URL,
     DEFAULT_REPLAY_USER, DiagnoseReport, FetchReport, FormatPreference, IoError, OUTPUT_SCHEMA,
-    OutputStatus, ParseOutcome, Prompt, Sleeper, parse_args_from, run_with_env, usage_text,
+    OutputStatus, ParseOutcome, Prompt, README_HELP_END_MARKER, README_HELP_START_MARKER, Sleeper,
+    parse_args_from, run_with_env, usage_text,
 };
 use jiff::Timestamp;
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
@@ -31,11 +32,21 @@ fn doc_check_readme_help_matches_cli_output() {
     let readme = std::fs::read_to_string(readme_path)
         .expect("diagnostic CLI README must exist")
         .replace("\r\n", "\n");
+    assert_eq!(
+        readme.matches(README_HELP_START_MARKER).count(),
+        1,
+        "README must contain exactly one generated help start marker"
+    );
+    assert_eq!(
+        readme.matches(README_HELP_END_MARKER).count(),
+        1,
+        "README must contain exactly one generated help end marker"
+    );
     let (_, generated) = readme
-        .split_once("<!-- BEGIN GENERATED HELP -->\n```text\n")
+        .split_once(README_HELP_START_MARKER)
         .expect("README must contain the generated help start marker");
     let (documented, _) = generated
-        .split_once("\n```\n<!-- END GENERATED HELP -->")
+        .split_once(README_HELP_END_MARKER)
         .expect("README must contain the generated help end marker");
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_fints-diagnose"))

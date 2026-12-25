@@ -8,18 +8,19 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::error::Error;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use fints_diagnose::{README_HELP_END_MARKER, README_HELP_START_MARKER};
 use rs_fints::banks::BUILTIN_PROFILES;
 
 #[path = "../../../tests/support/profiles_table.rs"]
 mod profiles_table;
 
-const HELP_START_MARKER: &str = "<!-- BEGIN GENERATED HELP -->\n```text\n";
-const HELP_END_MARKER: &str = "\n```\n<!-- END GENERATED HELP -->";
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Task {
@@ -33,7 +34,9 @@ fn usage() -> &'static str {
         "\n",
         "Tasks:\n",
         "  update-docs   Refresh generated sections in docs/troubleshooting.md and crates/diagnose/README.md\n",
-        "  help          Show this help message",
+        "\n",
+        "Options:\n",
+        "  -h, --help    Show this help message",
     )
 }
 
@@ -52,7 +55,7 @@ where
 
     match cmd.as_ref() {
         "update-docs" => Ok(Task::UpdateDocs),
-        "help" | "-h" | "--help" => Ok(Task::Help),
+        "-h" | "--help" => Ok(Task::Help),
         other => Err(format!("unknown task '{other}'")),
     }
 }
@@ -89,8 +92,8 @@ fn render_updated_profiles_doc(original: &str) -> Result<String, Box<dyn Error>>
 fn render_updated_diagnose_readme(original: &str, help: &str) -> Result<String, Box<dyn Error>> {
     let normalized = original.replace("\r\n", "\n");
 
-    if normalized.matches(HELP_START_MARKER).count() != 1
-        || normalized.matches(HELP_END_MARKER).count() != 1
+    if normalized.matches(README_HELP_START_MARKER).count() != 1
+        || normalized.matches(README_HELP_END_MARKER).count() != 1
     {
         return Err(io::Error::other(
             "crates/diagnose/README.md must have exactly one generated help block",
@@ -98,14 +101,14 @@ fn render_updated_diagnose_readme(original: &str, help: &str) -> Result<String, 
         .into());
     }
     let (before, remainder) = normalized
-        .split_once(HELP_START_MARKER)
+        .split_once(README_HELP_START_MARKER)
         .ok_or_else(|| io::Error::other("generated help start marker missing"))?;
     let (_, after) = remainder
-        .split_once(HELP_END_MARKER)
+        .split_once(README_HELP_END_MARKER)
         .ok_or_else(|| io::Error::other("generated help end marker missing or out of order"))?;
 
     let updated = format!(
-        "{before}{HELP_START_MARKER}{}{HELP_END_MARKER}{after}",
+        "{before}{README_HELP_START_MARKER}{}{README_HELP_END_MARKER}{after}",
         help.replace("\r\n", "\n").trim_end_matches('\n')
     );
     Ok(restore_line_endings(original, updated))
@@ -118,6 +121,46 @@ fn prepare_file_update(
     let original = fs::read_to_string(path)?;
     let updated = render(&original)?;
     Ok((updated != original).then_some(updated))
+}
+
+fn write_file_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("xtask-output");
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = loop {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let write_res = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 fn run_update_docs(root: &Path) -> Result<(), Box<dyn Error>> {
@@ -143,7 +186,7 @@ fn run_update_docs(root: &Path) -> Result<(), Box<dyn Error>> {
 
     for (rel_path, path, updated) in pending {
         if let Some(content) = updated {
-            fs::write(path, content)?;
+            write_file_atomically(path, content.as_bytes())?;
             println!("updated {rel_path}");
         } else {
             println!("up to date: {rel_path}");
@@ -184,11 +227,11 @@ mod tests {
     #[test]
     fn parse_task_handles_valid_and_invalid_inputs() {
         assert_eq!(parse_task(["update-docs"]), Ok(Task::UpdateDocs));
-        assert_eq!(parse_task(["help"]), Ok(Task::Help));
         assert_eq!(parse_task(["-h"]), Ok(Task::Help));
         assert_eq!(parse_task(["--help"]), Ok(Task::Help));
 
         assert!(parse_task(std::iter::empty::<&str>()).is_err());
+        assert!(parse_task(["help"]).is_err());
         assert!(parse_task(["bogus"]).is_err());
         assert!(parse_task(["update-docs", "extra"]).is_err());
     }
@@ -213,11 +256,14 @@ mod tests {
 
     #[test]
     fn render_updated_diagnose_readme_replaces_block_and_preserves_line_endings() {
-        let lf = format!("Header\n{HELP_START_MARKER}old help{HELP_END_MARKER}\nFooter\n");
+        let lf =
+            format!("Header\n{README_HELP_START_MARKER}old help{README_HELP_END_MARKER}\nFooter\n");
         let updated_lf = render_updated_diagnose_readme(&lf, "line1\nline2\n").unwrap();
         assert_eq!(
             updated_lf,
-            format!("Header\n{HELP_START_MARKER}line1\nline2{HELP_END_MARKER}\nFooter\n")
+            format!(
+                "Header\n{README_HELP_START_MARKER}line1\nline2{README_HELP_END_MARKER}\nFooter\n"
+            )
         );
 
         let crlf = lf.replace('\n', "\r\n");
@@ -229,11 +275,33 @@ mod tests {
     fn render_updated_diagnose_readme_rejects_malformed_markers() {
         assert!(render_updated_diagnose_readme("no markers", "help").is_err());
 
-        let reversed = format!("{HELP_END_MARKER}\n{HELP_START_MARKER}");
+        let reversed = format!("{README_HELP_END_MARKER}\n{README_HELP_START_MARKER}");
         assert!(render_updated_diagnose_readme(&reversed, "help").is_err());
 
-        let duplicate =
-            format!("{HELP_START_MARKER}a{HELP_END_MARKER}\n{HELP_START_MARKER}b{HELP_END_MARKER}");
+        let duplicate = format!(
+            "{README_HELP_START_MARKER}a{README_HELP_END_MARKER}\n{README_HELP_START_MARKER}b{README_HELP_END_MARKER}"
+        );
         assert!(render_updated_diagnose_readme(&duplicate, "help").is_err());
+    }
+
+    #[test]
+    fn write_file_atomically_replaces_target_without_leaving_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("rs-fints-xtask-atomic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("doc.md");
+        fs::write(&target, b"old content").unwrap();
+        write_file_atomically(&target, b"new content").unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new content");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("doc.md")]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

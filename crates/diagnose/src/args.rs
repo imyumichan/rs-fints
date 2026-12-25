@@ -29,6 +29,12 @@ pub const DEFAULT_PRODUCT_VERSION: &str = "0.1";
 /// Default pagination page limit for `fetch`.
 pub const DEFAULT_MAX_PAGES: usize = 100;
 
+/// Opening marker for the generated `--help` block in `crates/diagnose/README.md`.
+pub const README_HELP_START_MARKER: &str = "<!-- BEGIN GENERATED HELP -->\n```text\n";
+
+/// Closing marker for the generated `--help` block in `crates/diagnose/README.md`.
+pub const README_HELP_END_MARKER: &str = "\n```\n<!-- END GENERATED HELP -->";
+
 /// Errors returned while parsing CLI flags or environment variables.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CliError {
