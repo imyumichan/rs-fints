@@ -19,7 +19,11 @@ fn crate_root() -> &'static Path {
 
 fn collect_markdown_files() -> Vec<PathBuf> {
     let root = crate_root();
-    let mut files = vec![root.join("README.md"), root.join("CONTRIBUTING.md")];
+    let mut files = vec![
+        root.join("README.md"),
+        root.join("CONTRIBUTING.md"),
+        root.join("CHANGELOG.md"),
+    ];
 
     for dir in [root.join("docs"), root.join("crates")] {
         if let Ok(entries) = fs::read_dir(&dir) {
@@ -226,6 +230,7 @@ fn doc_check_markdown_relative_links_exist() {
     for required in [
         "README.md",
         "CONTRIBUTING.md",
+        "CHANGELOG.md",
         "docs/getting-started.md",
         "docs/architecture.md",
         "docs/sca-and-session-lifecycle.md",

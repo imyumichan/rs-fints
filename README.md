@@ -256,6 +256,7 @@ See the [diagnostic CLI guide](crates/diagnose/README.md) for all subcommands, o
   - [SCA & Session Lifecycle](docs/sca-and-session-lifecycle.md) — TAN state machine, decoupled polling, `9075`/`9941` handling, and `freeze`/`thaw`
   - [Architecture](docs/architecture.md) — 6-layer crate topology, sans-I/O boundary, wire/envelope framing, and statement parsers
   - [Troubleshooting & Return Codes](docs/troubleshooting.md) — FinTS return-code reference, masked trace recording, and bank quirks
+- **Changelog:** see [CHANGELOG.md](CHANGELOG.md)
 - **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ---
