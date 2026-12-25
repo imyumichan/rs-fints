@@ -37,6 +37,9 @@ jobs:
       - name: Clippy (no default features)
         run: cargo clippy --no-default-features -- -D warnings
 
+      - name: Clippy (fints-diagnose, no default features)
+        run: cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings
+
       - name: Clippy (workspace, all targets & features)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -52,7 +55,7 @@ jobs:
 
       - name: Verify pure-Rust TLS (no OpenSSL / native-tls)
         run: |
-          if cargo tree --all-features | grep -E '\b(openssl|openssl-sys|native-tls)\b'; then
+          if cargo tree --workspace --all-features | grep -E '\b(openssl|openssl-sys|native-tls)\b'; then
             echo "Forbidden native TLS / OpenSSL dependency detected!"
             exit 1
           fi
@@ -82,6 +85,9 @@ jobs:
 
       - name: Test trace feature (--no-default-features --features trace)
         run: cargo test --no-default-features --features trace
+
+      - name: Test fints-diagnose offline-only (--no-default-features)
+        run: cargo test -p fints-diagnose --no-default-features
 
       - name: Test workspace (--all-features)
         run: cargo test --workspace --all-features
