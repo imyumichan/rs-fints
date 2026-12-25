@@ -1286,6 +1286,215 @@ fn mask_mt940_tag86(body: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CanonicalSegment {
+    code: String,
+    version: u16,
+    elements: Vec<Element>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestSignature {
+    security_function: Option<String>,
+    has_tan: Option<bool>,
+    segments: Vec<CanonicalSegment>,
+}
+
+fn canonicalize_request_segment(seg: &RawSegment) -> CanonicalSegment {
+    let mut elements = seg.elements.clone();
+    match seg.code.as_str() {
+        "HKIDN" => {
+            if let Some(elem) = elements.get_mut(1) {
+                *elem = Element::Empty;
+            }
+            if let Some(elem) = elements.get_mut(2) {
+                match elem {
+                    Element::Text(s) if s == "0" => {}
+                    other if !other.is_empty() => *other = Element::text("<assigned>"),
+                    _ => *elem = Element::Empty,
+                }
+            }
+        }
+        "HKVVB" => {
+            if let Some(elem) = elements.get_mut(3) {
+                *elem = Element::Empty;
+            }
+            if let Some(elem) = elements.get_mut(4) {
+                *elem = Element::Empty;
+            }
+        }
+        "HKEND" => {
+            if let Some(elem) = elements.get_mut(0) {
+                *elem = Element::Empty;
+            }
+        }
+        "HKTAN" => {
+            for idx in [3usize, 10usize] {
+                if let Some(elem) = elements.get_mut(idx) {
+                    *elem = if elem.is_empty() {
+                        Element::Empty
+                    } else {
+                        Element::text("<present>")
+                    };
+                }
+            }
+            for idx in [7usize, 9usize] {
+                if let Some(elem) = elements.get_mut(idx) {
+                    *elem = Element::Empty;
+                }
+            }
+            elements.truncate(11);
+        }
+        _ => {}
+    }
+
+    while elements.last().is_some_and(Element::is_empty) {
+        elements.pop();
+    }
+
+    CanonicalSegment {
+        code: seg.code.clone(),
+        version: seg.version,
+        elements,
+    }
+}
+
+fn extract_request_signature(raw: &[u8]) -> Result<RequestSignature> {
+    let outer = tokenize(raw)?;
+    let mut security_function = None;
+    let mut has_tan = None;
+    let mut segments = Vec::new();
+
+    let mut visit = |seg: &RawSegment| match seg.code.as_str() {
+        "HNSHK" => {
+            security_function = seg
+                .element(1)
+                .and_then(Element::as_text)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        "HNSHA" => {
+            has_tan = Some(match seg.element(2) {
+                Some(Element::Group(comps)) => comps.get(1).is_some_and(|e| !e.is_empty()),
+                _ => false,
+            });
+        }
+        code if !is_envelope_segment(code) => {
+            segments.push(canonicalize_request_segment(seg));
+        }
+        _ => {}
+    };
+
+    for seg in &outer {
+        if seg.code == "HNVSD" {
+            if let Some(Element::Binary(inner_bytes)) = seg.element(0) {
+                let inner = tokenize(inner_bytes)?;
+                for inner_seg in &inner {
+                    visit(inner_seg);
+                }
+            }
+        } else {
+            visit(seg);
+        }
+    }
+
+    Ok(RequestSignature {
+        security_function,
+        has_tan,
+        segments,
+    })
+}
+
+fn verify_request_signature(
+    exchange_idx: usize,
+    expected: &RequestSignature,
+    actual: &RequestSignature,
+) -> std::result::Result<(), TransportError> {
+    if let Some(exp_sf) = expected.security_function.as_deref()
+        && actual.security_function.as_deref() != Some(exp_sf)
+    {
+        let got = actual
+            .security_function
+            .as_deref()
+            .map_or_else(|| "<missing>".to_owned(), |sf| format!("'{sf}'"));
+        return Err(TransportError::new(
+            TransportErrorKind::Other,
+            format!(
+                "replay exchange {exchange_idx} security function mismatch: expected '{exp_sf}', got {got}"
+            ),
+        ));
+    }
+
+    if let Some(exp_tan) = expected.has_tan
+        && actual.has_tan != Some(exp_tan)
+    {
+        let got = actual
+            .has_tan
+            .map_or_else(|| "<missing>".to_owned(), |v| v.to_string());
+        return Err(TransportError::new(
+            TransportErrorKind::Other,
+            format!(
+                "replay exchange {exchange_idx} HNSHA TAN presence mismatch: expected {exp_tan}, got {got}"
+            ),
+        ));
+    }
+
+    if expected.segments.len() != actual.segments.len() {
+        return Err(TransportError::new(
+            TransportErrorKind::Other,
+            format!(
+                "replay exchange {exchange_idx} request segment count mismatch: expected {}, got {}",
+                expected.segments.len(),
+                actual.segments.len()
+            ),
+        ));
+    }
+
+    for (seg_idx, (exp_seg, act_seg)) in expected
+        .segments
+        .iter()
+        .zip(actual.segments.iter())
+        .enumerate()
+    {
+        if exp_seg.code != act_seg.code {
+            return Err(TransportError::new(
+                TransportErrorKind::Other,
+                format!(
+                    "replay exchange {exchange_idx} segment[{seg_idx}] code mismatch: expected '{}', got '{}'",
+                    exp_seg.code, act_seg.code
+                ),
+            ));
+        }
+        if exp_seg.version != act_seg.version {
+            return Err(TransportError::new(
+                TransportErrorKind::Other,
+                format!(
+                    "replay exchange {exchange_idx} segment[{seg_idx}] ({}) version mismatch: expected v{}, got v{}",
+                    exp_seg.code, exp_seg.version, act_seg.version
+                ),
+            ));
+        }
+        if exp_seg.elements != act_seg.elements {
+            let max_len = exp_seg.elements.len().max(act_seg.elements.len());
+            let diff_de = (0..max_len)
+                .find(|&i| {
+                    exp_seg.elements.get(i).unwrap_or(&Element::Empty)
+                        != act_seg.elements.get(i).unwrap_or(&Element::Empty)
+                })
+                .map_or(1, |i| i + 1);
+            return Err(TransportError::new(
+                TransportErrorKind::Other,
+                format!(
+                    "replay exchange {exchange_idx} segment[{seg_idx}] ({}:{}) canonical element mismatch at DE {diff_de}",
+                    exp_seg.code, exp_seg.version
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Extract ordered business segment codes from a FinTS 3.0 message, skipping outer/inner
 /// PIN/TAN envelope segments (`HNHBK`, `HNVSK`, `HNVSD`, `HNSHK`, `HNSHA`, `HNHBS`).
 fn extract_business_segments(raw: &[u8]) -> Result<Vec<String>> {
@@ -1419,10 +1628,20 @@ impl Transport for RecordingTransport {
     }
 }
 
+struct ReplayState {
+    queue: VecDeque<MaskedExchange>,
+    next_index: usize,
+}
+
 /// Offline [`Transport`] that replays responses from a recorded [`MaskedTrace`] while
-/// asserting structural request equivalence on each exchange.
+/// asserting structural request equivalence (business segment codes, versions, canonical
+/// non-credential elements, `HNSHK` security function, and `HNSHA` TAN presence) on each
+/// exchange.
+///
+/// Callers should assert [`Self::remaining`] `== 0` after the replayed flow finishes to
+/// confirm that no trailing recorded exchanges went unexecuted.
 pub struct ReplayTransport {
-    queue: Mutex<VecDeque<MaskedExchange>>,
+    state: Mutex<ReplayState>,
 }
 
 impl fmt::Debug for ReplayTransport {
@@ -1438,7 +1657,10 @@ impl ReplayTransport {
     pub fn new(trace: MaskedTrace) -> Result<Self> {
         trace.validate_format()?;
         Ok(Self {
-            queue: Mutex::new(VecDeque::from(trace.exchanges)),
+            state: Mutex::new(ReplayState {
+                queue: VecDeque::from(trace.exchanges),
+                next_index: 0,
+            }),
         })
     }
 
@@ -1450,7 +1672,11 @@ impl ReplayTransport {
     /// Number of recorded exchanges still waiting to be replayed.
     #[must_use]
     pub fn remaining(&self) -> usize {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .len()
     }
 }
 
@@ -1461,22 +1687,30 @@ impl Transport for ReplayTransport {
         fints_message: &'a [u8],
     ) -> BoxFuture<'a, std::result::Result<Vec<u8>, TransportError>> {
         Box::pin(async move {
-            let actual_segments = extract_business_segments(fints_message).map_err(|err| {
+            let actual_sig = extract_request_signature(fints_message).map_err(|err| {
                 TransportError::new(
                     TransportErrorKind::Other,
                     format!("failed to parse outgoing FinTS message during replay: {err}"),
                 )
             })?;
+            let actual_segments: Vec<String> =
+                actual_sig.segments.iter().map(|s| s.code.clone()).collect();
 
-            let exchange = {
-                let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                guard.pop_front()
-            }
-            .ok_or_else(|| {
+            let (exchange_idx, exchange) = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let idx = guard.next_index;
+                let item = guard.queue.pop_front();
+                if item.is_some() {
+                    guard.next_index += 1;
+                }
+                (idx, item)
+            };
+
+            let exchange = exchange.ok_or_else(|| {
                 TransportError::new(
                     TransportErrorKind::Other,
                     format!(
-                        "replay trace exhausted: unexpected outgoing segments {actual_segments:?}"
+                        "replay trace exhausted at exchange {exchange_idx}: unexpected outgoing segments {actual_segments:?}"
                     ),
                 )
             })?;
@@ -1485,16 +1719,38 @@ impl Transport for ReplayTransport {
                 return Err(TransportError::new(
                     TransportErrorKind::Other,
                     format!(
-                        "replay segment mismatch: expected {:?}, got {:?}",
+                        "replay exchange {exchange_idx} segment mismatch: expected {:?}, got {:?}",
                         exchange.request_segments, actual_segments
                     ),
                 ));
             }
 
+            if !exchange.request_b64.is_empty() {
+                let expected_bytes = exchange.request_bytes().map_err(|err| {
+                    TransportError::new(
+                        TransportErrorKind::Base64Decode,
+                        format!(
+                            "failed to decode recorded request_b64 at exchange {exchange_idx}: {err}"
+                        ),
+                    )
+                })?;
+                let expected_sig = extract_request_signature(&expected_bytes).map_err(|err| {
+                    TransportError::new(
+                        TransportErrorKind::Other,
+                        format!(
+                            "failed to parse recorded request_b64 at exchange {exchange_idx}: {err}"
+                        ),
+                    )
+                })?;
+                verify_request_signature(exchange_idx, &expected_sig, &actual_sig)?;
+            }
+
             STANDARD.decode(&exchange.response_b64).map_err(|err| {
                 TransportError::new(
                     TransportErrorKind::Base64Decode,
-                    format!("failed to decode recorded response_b64: {err}"),
+                    format!(
+                        "failed to decode recorded response_b64 at exchange {exchange_idx}: {err}"
+                    ),
                 )
             })
         })

@@ -98,7 +98,7 @@ impl RenderedEnvelope {
         }
     }
 
-    fn set_trace_write_error(&mut self, err: ErrorReport) {
+    fn set_error_if_ok(&mut self, err: ErrorReport) {
         match self {
             Self::Diagnose(e) => {
                 if e.status == OutputStatus::Ok {
@@ -208,7 +208,7 @@ where
         }
     };
 
-    let base_transport = match resolve_base_transport(&cli, transport_override) {
+    let resolved = match resolve_base_transport(&cli, transport_override) {
         Ok(t) => t,
         Err(err) => {
             let mut env: CliEnvelope<serde_json::Value> =
@@ -225,10 +225,10 @@ where
     let recorder = cli
         .trace_out
         .as_ref()
-        .map(|_| Arc::new(RecordingTransport::new(Arc::clone(&base_transport))));
+        .map(|_| Arc::new(RecordingTransport::new(Arc::clone(&resolved.transport))));
     let active_transport: Arc<dyn Transport> = match &recorder {
         Some(rec) => Arc::clone(rec) as Arc<dyn Transport>,
-        None => base_transport,
+        None => resolved.transport,
     };
 
     let mut rendered = execute_with_transport(
@@ -240,6 +240,20 @@ where
         sleeper,
     )
     .await;
+
+    // Verify full replay consumption on successful runs so truncated or mismatched
+    // subcommands cannot silently leave trailing recorded exchanges unexecuted.
+    if let Some(replay) = resolved.replay.as_ref() {
+        let remaining = replay.remaining();
+        if remaining > 0 {
+            rendered.set_error_if_ok(ErrorReport::simple(
+                "replay_error",
+                format!(
+                    "replay trace was not fully consumed: {remaining} recorded exchange(s) remaining"
+                ),
+            ));
+        }
+    }
 
     // Finalizer: always flush the masked trace when --trace-out was configured,
     // even on error or action_required.
@@ -254,7 +268,7 @@ where
                     trace_path.display(),
                     err.message
                 ));
-                rendered.set_trace_write_error(err);
+                rendered.set_error_if_ok(err);
             }
         }
     }
@@ -413,12 +427,20 @@ fn resolve_endpoint_url(cli: &CliArgs) -> Result<String, ErrorReport> {
     ))
 }
 
+struct ResolvedTransport {
+    transport: Arc<dyn Transport>,
+    replay: Option<Arc<ReplayTransport>>,
+}
+
 fn resolve_base_transport(
     cli: &CliArgs,
     override_transport: Option<Arc<dyn Transport>>,
-) -> Result<Arc<dyn Transport>, ErrorReport> {
+) -> Result<ResolvedTransport, ErrorReport> {
     if let Some(t) = override_transport {
-        return Ok(t);
+        return Ok(ResolvedTransport {
+            transport: t,
+            replay: None,
+        });
     }
 
     if let Some(ref replay_path) = cli.replay {
@@ -431,16 +453,23 @@ fn resolve_base_transport(
                 ),
             )
         })?;
-        let replay =
-            ReplayTransport::from_json(&json).map_err(|e| ErrorReport::from_fints_error(&e))?;
-        return Ok(Arc::new(replay));
+        let replay = Arc::new(
+            ReplayTransport::from_json(&json).map_err(|e| ErrorReport::from_fints_error(&e))?,
+        );
+        return Ok(ResolvedTransport {
+            transport: Arc::clone(&replay) as Arc<dyn Transport>,
+            replay: Some(replay),
+        });
     }
 
     #[cfg(feature = "http")]
     {
         let http = rs_fints::HttpTransport::new()
             .map_err(|e| ErrorReport::simple("transport_error", e.to_string()))?;
-        Ok(Arc::new(http))
+        Ok(ResolvedTransport {
+            transport: Arc::new(http),
+            replay: None,
+        })
     }
 
     #[cfg(not(feature = "http"))]

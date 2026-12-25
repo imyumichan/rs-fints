@@ -3119,6 +3119,191 @@ async fn fetch_multi_account_partial_failure_preserves_succeeded_account_transac
     );
 }
 
+#[tokio::test]
+async fn replay_consumption_check_fails_on_unconsumed_ok_and_preserves_non_ok_statuses() {
+    let tmp = TempDir::new().unwrap();
+    let sleeper = RecordingSleeper::default();
+    let env = env_from(&[("FINTS_PIN", "12345")]);
+    let mut prompt = MockPrompt::default();
+
+    let append_trailing = |path: &std::path::Path| {
+        let mut trace = MaskedTrace::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+        trace.exchanges.push(trace.exchanges[0].clone());
+        std::fs::write(path, trace.to_json().unwrap()).unwrap();
+    };
+    let replay_args = |path: &std::path::Path, extra: &[&str]| {
+        let mut a = args(&[
+            "--blz",
+            "12030000",
+            "--replay",
+            path.to_str().unwrap(),
+            "--json",
+        ]);
+        a.extend(args(extra));
+        a
+    };
+
+    // 1. Unconsumed trailing exchanges on an otherwise Ok replay -> exit 1 + replay_error.
+    let diag_trace = tmp.path().join("full-diagnose.json");
+    let rec_diag = run_with_env(
+        &base_cli_args(&[
+            "--json",
+            "--trace-out",
+            diag_trace.to_str().unwrap(),
+            "diagnose",
+        ]),
+        &env,
+        Some(Arc::new(DummyBank::new(DummyBankConfig::default()))),
+        &mut prompt,
+        &sleeper,
+    )
+    .await;
+    assert_eq!(rec_diag.exit_code, CliExitCode::Ok);
+
+    let unconsumed = run_with_env(
+        &replay_args(&diag_trace, &["diagnose", "--sync-only"]),
+        empty_env,
+        None,
+        &mut prompt,
+        &sleeper,
+    )
+    .await;
+    assert_eq!(unconsumed.exit_code, CliExitCode::Error);
+    let unconsumed_env: CliEnvelope<DiagnoseReport> =
+        serde_json::from_str(&unconsumed.stdout).unwrap();
+    assert_eq!(unconsumed_env.status, OutputStatus::Error);
+    let err = unconsumed_env.error.unwrap();
+    assert_eq!(err.kind, "replay_error");
+    assert!(err.message.contains("remaining"), "got: {}", err.message);
+
+    // 2. Stopping early with ActionRequired (exit 2) preserves ActionRequired without replay_error.
+    let sca_trace = tmp.path().join("sca-diagnose.json");
+    let sca_cfg = DummyBankConfig::default().with_login_sca(LoginScaMode::ManualTan {
+        expected_tan: "554433".into(),
+        challenge_text: "Enter TAN".into(),
+        hhduc: None,
+        max_wrong_attempts: 3,
+    });
+    let rec_sca = run_with_env(
+        &base_cli_args(&[
+            "--json",
+            "--trace-out",
+            sca_trace.to_str().unwrap(),
+            "diagnose",
+        ]),
+        env_from(&[("FINTS_PIN", "12345"), ("FINTS_TAN", "554433")]),
+        Some(Arc::new(DummyBank::new(sca_cfg))),
+        &mut prompt,
+        &sleeper,
+    )
+    .await;
+    assert_eq!(rec_sca.exit_code, CliExitCode::Ok);
+
+    let ar = run_with_env(
+        &replay_args(&sca_trace, &["--non-interactive", "diagnose"]),
+        empty_env,
+        None,
+        &mut prompt,
+        &sleeper,
+    )
+    .await;
+    assert_eq!(ar.exit_code, CliExitCode::ActionRequired);
+    let ar_env: CliEnvelope<DiagnoseReport> = serde_json::from_str(&ar.stdout).unwrap();
+    assert_eq!(ar_env.status, OutputStatus::ActionRequired);
+    assert!(ar_env.error.is_none() && ar_env.action_required.is_some());
+
+    // 3. Stopping early with Error (exit 1) preserves original error kind (bank_error 9942).
+    let err_trace = tmp.path().join("bank-error.json");
+    let rec_err = run_with_env(
+        &base_cli_args(&[
+            "--json",
+            "--trace-out",
+            err_trace.to_str().unwrap(),
+            "diagnose",
+        ]),
+        env_from(&[("FINTS_PIN", "WrongPin")]),
+        Some(Arc::new(DummyBank::new(
+            DummyBankConfig::default().with_expected_pin("CorrectPin"),
+        ))),
+        &mut prompt,
+        &sleeper,
+    )
+    .await;
+    assert_eq!(rec_err.exit_code, CliExitCode::Error);
+    append_trailing(&err_trace);
+
+    let err_out = run_with_env(
+        &replay_args(&err_trace, &["diagnose"]),
+        empty_env,
+        None,
+        &mut prompt,
+        &sleeper,
+    )
+    .await;
+    assert_eq!(err_out.exit_code, CliExitCode::Error);
+    let err_env: CliEnvelope<DiagnoseReport> = serde_json::from_str(&err_out.stdout).unwrap();
+    assert_eq!(err_env.status, OutputStatus::Error);
+    let bank_err = err_env.error.unwrap();
+    assert_eq!(bank_err.kind, "bank_error");
+    assert_eq!(bank_err.primary_code.as_deref(), Some("9942"));
+
+    // 4. Stopping early with Partial (exit 3) preserves Partial without overwriting with replay_error.
+    let partial_trace = tmp.path().join("partial-fetch.json");
+    let p1 = sample_camt_xml(
+        "REF-PF",
+        "15.00",
+        "DBIT",
+        "Shop GmbH",
+        "DE12500105170648489890",
+        "Partial",
+    );
+    let partial_cfg = DummyBankConfig::default().with_camt_pages(vec![
+        TestCamtPage {
+            booked_xmls: vec![p1],
+            next_touchdown: Some("TD-PF-2".into()),
+            ..Default::default()
+        },
+        TestCamtPage {
+            expected_touchdown: Some("TD-PF-2".into()),
+            fail_with_code: Some(("9010".into(), "Fehler".into())),
+            ..Default::default()
+        },
+    ]);
+    let rec_partial = run_with_env(
+        &base_cli_args(&[
+            "--json",
+            "--trace-out",
+            partial_trace.to_str().unwrap(),
+            "fetch",
+        ]),
+        &env,
+        Some(Arc::new(DummyBank::new(partial_cfg))),
+        &mut prompt,
+        &sleeper,
+    )
+    .await;
+    assert_eq!(rec_partial.exit_code, CliExitCode::Partial);
+    append_trailing(&partial_trace);
+
+    let partial_out = run_with_env(
+        &replay_args(&partial_trace, &["fetch"]),
+        empty_env,
+        None,
+        &mut prompt,
+        &sleeper,
+    )
+    .await;
+    assert_eq!(partial_out.exit_code, CliExitCode::Partial);
+    let partial_env: CliEnvelope<FetchReport> = serde_json::from_str(&partial_out.stdout).unwrap();
+    assert_eq!(partial_env.status, OutputStatus::Partial);
+    assert!(
+        partial_env
+            .error
+            .as_ref()
+            .is_none_or(|e| e.kind != "replay_error")
+    );
+}
+
 #[cfg(not(feature = "http"))]
 #[tokio::test]
 async fn without_http_feature_omitting_replay_returns_invalid_config() {

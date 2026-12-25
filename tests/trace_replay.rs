@@ -1,19 +1,21 @@
 //! End-to-end record, secret-leakage verification, and offline replay tests for `src/trace.rs`.
 #![cfg(feature = "trace")]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dummybank::{
     DummyBank, DummyBankConfig, LoginScaMode, TestAccountFixture, TestCamtPage, TestMt940Page,
     TestSepaAccountFixture, TestTanMediumFixture,
 };
+use jiff::Timestamp;
 use proptest::prelude::*;
-use rs_fints::wire::{Element, serialize, tokenize};
+use rs_fints::wire::envelope::{EnvelopeConfig, wrap_pin_tan};
+use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
-    BankClient, BankConfig, Blz, BoxFuture, Credentials, DateRange, FetchOptions, Pin, ProductId,
-    ProductVersion, RecordingTransport, ReplayTransport, SecurityFunction, SessionState,
-    StatementFormat, Step, Tan, TraceMasker, Transport, TransportError, UserId, fetch_tan_media,
-    mask_fints_message, open, synchronise,
+    BankClient, BankConfig, Blz, BoxFuture, Credentials, DateRange, FetchOptions, MaskedExchange,
+    MaskedTrace, Pin, ProductId, ProductVersion, RecordingTransport, ReplayTransport,
+    SecurityFunction, SessionState, StatementFormat, Step, SystemId, Tan, TraceMasker, Transport,
+    TransportError, UserId, fetch_tan_media, mask_fints_message, open, synchronise,
 };
 
 fn make_client(transport: Arc<dyn Transport>) -> BankClient {
@@ -1250,6 +1252,403 @@ async fn records_masks_and_replays_iso8859_1_camt052_rewriting_decl_to_utf8() {
 
     replay_dialog.end().await.unwrap();
     assert_eq!(replay.remaining(), 0);
+}
+
+struct StaticResponseTransport {
+    responses: Mutex<std::collections::VecDeque<Result<Vec<u8>, TransportError>>>,
+}
+
+impl StaticResponseTransport {
+    fn new(responses: Vec<Result<Vec<u8>, TransportError>>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+        }
+    }
+}
+
+impl Transport for StaticResponseTransport {
+    fn exchange<'a>(
+        &'a self,
+        _url: &'a str,
+        _fints_message: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        let next = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("StaticResponseTransport ran out of queued responses");
+        Box::pin(async move { next })
+    }
+}
+
+fn build_wrapped_request(
+    sec_func: &str,
+    user_id: &str,
+    system_id: &str,
+    dialog_id: &str,
+    tan: Option<&str>,
+    biz: Vec<RawSegment>,
+) -> Vec<u8> {
+    let cfg = EnvelopeConfig {
+        blz: Blz::new("12030000").unwrap(),
+        user_id: UserId::new(user_id).unwrap(),
+        system_id: SystemId::new(system_id).unwrap(),
+        dialog_id: dialog_id.into(),
+        message_number: 2,
+        security_function: SecurityFunction::new(sec_func).unwrap(),
+        control_ref: "12345678901234".into(),
+        timestamp: Timestamp::from_second(1_700_000_000).unwrap(),
+    };
+    let pin = Pin::new("CANARY_PIN_99").unwrap();
+    let tan_val = tan.map(|t| Tan::new(t).unwrap());
+    wrap_pin_tan(&cfg, &biz, &pin, tan_val.as_ref())
+        .unwrap()
+        .to_vec()
+}
+
+fn minimal_response_wire() -> Vec<u8> {
+    let inner = serialize(&[RawSegment::new(
+        "HIRMG",
+        2,
+        2,
+        vec![Element::group(vec![
+            Element::text("0010"),
+            Element::Empty,
+            Element::text("OK"),
+        ])],
+    )])
+    .unwrap();
+    let outer = vec![
+        RawSegment::new(
+            "HNHBK",
+            1,
+            3,
+            vec![
+                Element::text("000000000000"),
+                Element::text("300"),
+                Element::text("DLG_1"),
+                Element::text("1"),
+            ],
+        ),
+        RawSegment::new("HNVSD", 999, 1, vec![Element::binary(inner)]),
+        RawSegment::new("HNHBS", 3, 1, vec![Element::text("1")]),
+    ];
+    let mut out = serialize(&outer).unwrap();
+    let len_str = format!("{:012}", out.len());
+    out[10..22].copy_from_slice(len_str.as_bytes());
+    out
+}
+
+#[tokio::test]
+async fn replay_transport_enforces_strict_request_matching_without_leaking_secrets() {
+    const CANARY_USER: &str = "CANARY_USER_99";
+    const CANARY_PIN: &str = "CANARY_PIN_99";
+    const CANARY_TAN: &str = "987654";
+    const CANARY_IBAN: &str = "DE89370400440532013000";
+
+    let assert_no_secret_leak = |msg: &str| {
+        for secret in [CANARY_USER, CANARY_PIN, CANARY_TAN, CANARY_IBAN] {
+            assert!(!msg.contains(secret), "secret '{secret}' leaked in: {msg}");
+        }
+    };
+
+    let hkcaz_seg = |version: u16, iban: &str, from_date: &str, touchdown: Option<&str>| {
+        RawSegment::new(
+            "HKCAZ",
+            3,
+            version,
+            vec![
+                Element::group(vec![Element::text(iban)]),
+                Element::text("urn:iso:std:iso:20022:tech:xsd:camt.052.001.08"),
+                Element::text("N"),
+                Element::text(from_date),
+                Element::Empty,
+                Element::Empty,
+                touchdown.map_or(Element::Empty, Element::text),
+            ],
+        )
+    };
+    let hktan_seg = |proc: &str, task_ref: Option<&str>, medium: Option<&str>| {
+        RawSegment::new(
+            "HKTAN",
+            4,
+            7,
+            vec![
+                Element::text(proc),
+                Element::text("HKCAZ"),
+                Element::Empty,
+                Element::Empty,
+                task_ref.map_or(Element::Empty, Element::text),
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                medium.map_or(Element::Empty, Element::text),
+            ],
+        )
+    };
+    let init_segs = |cust: &str, sys: &str, prod: &str, ver: &str, medium: Option<&str>| {
+        vec![
+            RawSegment::new(
+                "HKIDN",
+                3,
+                2,
+                vec![
+                    Element::group(vec![Element::text("280"), Element::text("12030000")]),
+                    Element::text(cust),
+                    Element::text(sys),
+                    Element::text("1"),
+                ],
+            ),
+            RawSegment::new(
+                "HKVVB",
+                4,
+                3,
+                vec![
+                    Element::text("0"),
+                    Element::text("0"),
+                    Element::text("0"),
+                    Element::text(prod),
+                    Element::text(ver),
+                ],
+            ),
+            hktan_seg("4", None, medium),
+        ]
+    };
+
+    // Record a 2-exchange trace via RecordingTransport:
+    // exchange 0: HKIDN + HKVVB + HKTAN(proc=4, medium=Some) (921, PIN-only)
+    // exchange 1: HKCAZ(v1, from=20260301, td=TD1) + HKTAN(proc=2, task=TASK1, medium=None) (921, PIN+TAN)
+    let rec_req0 = build_wrapped_request(
+        "921",
+        "rec_user",
+        "REC-SYS-1",
+        "REC-DLG-1",
+        None,
+        init_segs(
+            "rec_user",
+            "REC-SYS-1",
+            "ORIGPROD",
+            "1.0",
+            Some("OrigPhone"),
+        ),
+    );
+    let rec_req1 = build_wrapped_request(
+        "921",
+        "rec_user",
+        "REC-SYS-1",
+        "REC-DLG-1",
+        Some("112233"),
+        vec![
+            hkcaz_seg(1, CANARY_IBAN, "20260301", Some("RAW-TD-1")),
+            hktan_seg("2", Some("RAW-TASK-1"), None),
+        ],
+    );
+
+    let inner = Arc::new(StaticResponseTransport::new(vec![
+        Ok(minimal_response_wire()),
+        Ok(minimal_response_wire()),
+    ]));
+    let recorder = RecordingTransport::new(inner);
+    recorder.exchange("https://x", &rec_req0).await.unwrap();
+    recorder.exchange("https://x", &rec_req1).await.unwrap();
+    let base_trace = recorder.trace();
+
+    // 1. Permitted variations succeed: different customer_id, product_id/version, dialog_id,
+    //    different non-"0" system_id, and different tan_medium_name string (presence matches).
+    let replay_ok = ReplayTransport::new(base_trace.clone()).unwrap();
+    let ok_req0 = build_wrapped_request(
+        "921",
+        "other_dummy_user",
+        "OTHER-SYS-9",
+        "OTHER-DLG-9",
+        None,
+        init_segs(
+            "other_dummy_cust",
+            "OTHER-SYS-9",
+            "DIFFPROD",
+            "9.9",
+            Some("DifferentPhoneName"),
+        ),
+    );
+    replay_ok.exchange("https://x", &ok_req0).await.unwrap();
+    assert_eq!(replay_ok.remaining(), 1);
+
+    // 2. Backwards compatibility: empty request_b64 skips signature check while keeping segment check.
+    let mut legacy_trace = MaskedTrace::new();
+    legacy_trace.exchanges.push(MaskedExchange {
+        request_b64: String::new(),
+        ..base_trace.exchanges[0].clone()
+    });
+    let legacy_replay = ReplayTransport::new(legacy_trace).unwrap();
+    let legacy_req = build_wrapped_request(
+        "922",
+        CANARY_USER,
+        "0",
+        "0",
+        Some(CANARY_TAN),
+        vec![
+            RawSegment::new("HKIDN", 3, 2, vec![]),
+            RawSegment::new("HKVVB", 4, 3, vec![]),
+            hktan_seg("2", None, None),
+        ],
+    );
+    legacy_replay
+        .exchange("https://x", &legacy_req)
+        .await
+        .unwrap();
+
+    // 3. Rejections: verify 0-based exchange index, exact failure reason / DE number, and zero secret leaks.
+    let matched_iban = "DE00000000000000000001";
+    let canary_req = |sf: &str, tan: Option<&str>, biz: Vec<RawSegment>| {
+        build_wrapped_request(sf, CANARY_USER, "ALT-SYS", "ALT-DLG", tan, biz)
+    };
+    let strip_inner_segment = |raw: &[u8], code: &str| {
+        let mut outer = tokenize(raw).unwrap();
+        for seg in &mut outer {
+            if seg.code == "HNVSD"
+                && let Some(Element::Binary(inner_bytes)) = seg.elements.get_mut(0)
+            {
+                let filtered: Vec<RawSegment> = tokenize(inner_bytes)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|s| s.code != code)
+                    .collect();
+                *inner_bytes = serialize(&filtered).unwrap();
+            }
+        }
+        serialize(&outer).unwrap()
+    };
+    let ok_ex0 = init_segs(CANARY_USER, "ALT-SYS", "P", "1", Some("Phone"));
+    let ok_hkcaz = hkcaz_seg(1, matched_iban, "20260301", Some("TD_001"));
+    let ok_hktan = hktan_seg("2", Some("TASK_001"), None);
+
+    let cases: Vec<(usize, Vec<u8>, &str)> = vec![
+        (
+            0,
+            canary_req("922", None, ok_ex0.clone()),
+            "security function",
+        ),
+        (
+            0,
+            strip_inner_segment(&canary_req("921", None, ok_ex0.clone()), "HNSHK"),
+            "security function mismatch: expected '921', got <missing>",
+        ),
+        (
+            0,
+            canary_req("921", Some(CANARY_TAN), ok_ex0.clone()),
+            "TAN presence",
+        ),
+        (
+            0,
+            strip_inner_segment(&canary_req("921", None, ok_ex0), "HNSHA"),
+            "TAN presence mismatch: expected false, got <missing>",
+        ),
+        (
+            0,
+            canary_req(
+                "921",
+                None,
+                init_segs(CANARY_USER, "0", "P", "1", Some("Phone")),
+            ),
+            "HKIDN:2) canonical element mismatch at DE 3",
+        ),
+        (
+            0,
+            canary_req(
+                "921",
+                None,
+                init_segs(CANARY_USER, "ALT-SYS", "P", "1", None),
+            ),
+            "DE 11",
+        ),
+        (
+            1,
+            canary_req(
+                "921",
+                Some(CANARY_TAN),
+                vec![
+                    hkcaz_seg(2, CANARY_IBAN, "20260301", Some("TD_001")),
+                    ok_hktan.clone(),
+                ],
+            ),
+            "version mismatch",
+        ),
+        (
+            1,
+            canary_req(
+                "921",
+                Some(CANARY_TAN),
+                vec![
+                    hkcaz_seg(1, CANARY_IBAN, "20260301", Some("TD_001")),
+                    ok_hktan.clone(),
+                ],
+            ),
+            "DE 1",
+        ),
+        (
+            1,
+            canary_req(
+                "921",
+                Some(CANARY_TAN),
+                vec![
+                    hkcaz_seg(1, matched_iban, "20260399", Some("TD_001")),
+                    ok_hktan.clone(),
+                ],
+            ),
+            "DE 4",
+        ),
+        (
+            1,
+            canary_req(
+                "921",
+                Some(CANARY_TAN),
+                vec![
+                    hkcaz_seg(1, matched_iban, "20260301", Some("TD_WRONG")),
+                    ok_hktan,
+                ],
+            ),
+            "DE 7",
+        ),
+        (
+            1,
+            canary_req(
+                "921",
+                Some(CANARY_TAN),
+                vec![ok_hkcaz.clone(), hktan_seg("S", Some("TASK_001"), None)],
+            ),
+            "DE 1",
+        ),
+        (
+            1,
+            canary_req(
+                "921",
+                Some(CANARY_TAN),
+                vec![ok_hkcaz, hktan_seg("2", Some("WRONG_TASK"), None)],
+            ),
+            "DE 5",
+        ),
+    ];
+
+    for (ex_idx, bad_req, expected_needle) in cases {
+        let replay = ReplayTransport::new(base_trace.clone()).unwrap();
+        if ex_idx == 1 {
+            replay.exchange("https://x", &ok_req0).await.unwrap();
+        }
+        let msg = replay
+            .exchange("https://x", &bad_req)
+            .await
+            .unwrap_err()
+            .message;
+        let idx_tag = format!("exchange {ex_idx}");
+        assert!(
+            msg.contains(&idx_tag) && msg.contains(expected_needle),
+            "got: {msg}"
+        );
+        assert_no_secret_leak(&msg);
+    }
 }
 
 proptest! {
