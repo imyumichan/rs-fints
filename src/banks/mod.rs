@@ -215,6 +215,12 @@ pub const fn default_profile() -> BankProfile {
     }
 }
 
+/// All built-in [`BankProfile`] definitions, starting with [`default_profile`] followed by
+/// opt-in presets.
+///
+/// New presets may be added in minor releases; callers must not rely on the slice length.
+pub const BUILTIN_PROFILES: &[BankProfile] = &[default_profile(), ing(), consorsbank(), dkb()];
+
 /// Target bank endpoint configuration supplied when constructing a [`crate::BankClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BankConfig {
@@ -262,7 +268,7 @@ mod tests {
 
     #[test]
     fn all_builtin_profiles_are_provisional() {
-        for profile in [default_profile(), ing(), consorsbank(), dkb()] {
+        for profile in BUILTIN_PROFILES {
             assert_eq!(
                 profile.maturity,
                 ProfileMaturity::Provisional,

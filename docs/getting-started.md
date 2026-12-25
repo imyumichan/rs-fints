@@ -57,7 +57,7 @@ fn build_client_from_csv(csv_bytes: &[u8], raw_blz: &str) -> rs_fints::Result<Ba
 Before opening a normal two-step dialog for a new user/bank pair, call `synchronise`:
 
 ```rust
-use rs_fints::{BankClient, Blz, Credentials, Pin, SessionState, UserId, synchronise};
+use rs_fints::{BankClient, Credentials, SessionState, synchronise};
 
 async fn ensure_synced(
     client: &BankClient,

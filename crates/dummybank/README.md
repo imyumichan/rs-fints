@@ -14,7 +14,7 @@ use std::sync::Arc;
 use dummybank::{DummyBank, DummyBankConfig};
 use rs_fints::{
     BankClient, BankConfig, Blz, Credentials, Pin, ProductId, ProductVersion,
-    SessionState, UserId, synchronise,
+    SessionState, Transport, UserId, synchronise,
 };
 
 # async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,7 +25,7 @@ let client = BankClient::builder(
     ProductVersion::new("0.1")?,
     BankConfig::new(Blz::new("12030000")?, "https://dummybank.invalid/fints")?,
 )
-.with_transport(Arc::clone(&bank))
+.with_transport(Arc::clone(&bank) as Arc<dyn Transport>)
 .build()?;
 
 let uid = UserId::new("alice")?;

@@ -96,7 +96,17 @@ After reproducing the issue, call `recorder.to_json()?` to export a `"rs-fints-t
 
 ## Handling a Bank-Specific Quirk
 
-Every `BankConfig` uses the generic `default_profile()` unless you set a profile explicitly; the BLZ never selects one. The built-in opt-in presets `ing()`, `consorsbank()`, and `dkb()` are unverified and, like `default_profile()`, carry `ProfileMaturity::Provisional` until verified against consented masked live-bank replay traces in CI. `default_profile()` uses `BookingIdSource::None`, so `Transaction::booking_id` stays `None` unless you opt in (CAMT `<AcctSvcrRef>` and MT940 `:61:` references are always preserved in `Transaction::bank_reference`).
+Every `BankConfig` uses the generic `default_profile()` unless you set a profile explicitly; the BLZ never selects one. The built-in opt-in presets are unverified and, like `default_profile()`, carry `ProfileMaturity::Provisional` until verified against consented masked live-bank replay traces in CI. `default_profile()` uses `BookingIdSource::None`, so `Transaction::booking_id` stays `None` unless you opt in (CAMT `<AcctSvcrRef>` and MT940 `:61:` references are always preserved in `Transaction::bank_reference`).
+
+<!-- Generated from `rs_fints::banks::BUILTIN_PROFILES`; refresh with `cargo run --example update-docs`. -->
+<!-- BEGIN GENERATED PROFILES -->
+| Profile | Maturity | Init Mode | User ID Rule | TAN Overrides | Booking ID Source |
+|---|---|---|---|---|---|
+| `default` | `Provisional` | `Standard` | `AsIs` | none | `None` |
+| `ing` | `Provisional` | `DirectPinOnly("999")` | `AsIs` | `HKIDN: Never` | `None` |
+| `consorsbank` | `Provisional` | `Standard` | `Append001If9Or10Digits` | `HKSAL: Always`, `HKKAZ: Always` | `None` |
+| `dkb` | `Provisional` | `Standard` | `AsIs` | none | `CamtEntryAcctSvcrRef` |
+<!-- END GENERATED PROFILES -->
 
 1. **Protocol behavior differences** (direct PIN-only login, forced `HKTAN` attachment, user ID suffix rules, CAMT booking IDs): set a profile with `BankConfig::with_profile(...)` or `BankClientBuilder::with_profile(...)`, either an opt-in preset or a custom `BankProfile` built on `default_profile()`:
 
@@ -104,17 +114,21 @@ Every `BankConfig` uses the generic `default_profile()` unless you set a profile
    use rs_fints::banks::{default_profile, ing};
    use rs_fints::{BankConfig, BankProfile, Blz, BookingIdSource};
 
-   // Apply an unverified opt-in preset:
-   let ing_cfg = BankConfig::new(Blz::new("50010517")?, "https://fints.example/fints")?
-       .with_profile(ing());
+   fn configure_profiles() -> rs_fints::Result<(BankConfig, BankConfig)> {
+       // Apply an unverified opt-in preset:
+       let ing_cfg = BankConfig::new(Blz::new("50010517")?, "https://fints.example/fints")?
+           .with_profile(ing());
 
-   // Or opt into CAMT <AcctSvcrRef> as booking_id on a bank whose reference uniqueness you verified:
-   let custom_cfg = BankConfig::new(Blz::new("12030000")?, "https://fints.example/fints")?
-       .with_profile(BankProfile {
-           id: "custom-booking-ids",
-           booking_id_source: BookingIdSource::CamtEntryAcctSvcrRef,
-           ..default_profile()
-       });
+       // Or opt into CAMT <AcctSvcrRef> as booking_id on a bank whose reference uniqueness you verified:
+       let custom_cfg = BankConfig::new(Blz::new("12030000")?, "https://fints.example/fints")?
+           .with_profile(BankProfile {
+               id: "custom-booking-ids",
+               booking_id_source: BookingIdSource::CamtEntryAcctSvcrRef,
+               ..default_profile()
+           });
+
+       Ok((ing_cfg, custom_cfg))
+   }
    ```
 
 2. **Wire framing anomalies** (stray control bytes, BOM prefixes, malformed bank-specific syntax): implement the `Quirk` trait (`fix_outgoing_request`, `fix_raw_response`, `fix_unwrapped_response`), append it to `QuirkPipeline::default_tolerant().with_quirk(...)`, and pass it to `BankClientBuilder::with_quirks(...)`.

@@ -26,7 +26,7 @@ use rs_fints::{
 use tempfile::TempDir;
 
 #[test]
-fn readme_help_matches_cli_output() {
+fn doc_check_readme_help_matches_cli_output() {
     let readme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
     let readme = std::fs::read_to_string(readme_path)
         .expect("diagnostic CLI README must exist")
@@ -48,6 +48,66 @@ fn readme_help_matches_cli_output() {
         documented,
         actual.replace("\r\n", "\n").trim_end_matches('\n')
     );
+}
+
+#[test]
+fn doc_check_profile_presets_cover_builtin_profiles() {
+    let help = usage_text();
+    let profile_line = help
+        .lines()
+        .find(|line| line.trim_start().starts_with("--profile "))
+        .expect("fints-diagnose --help must contain a --profile option line");
+    let (_, after_colon) = profile_line
+        .split_once("preset: ")
+        .expect("--profile help line must list presets after 'preset: '");
+    let listed_presets: Vec<&str> = after_colon
+        .split_whitespace()
+        .next()
+        .expect("--profile help line must include pipe-separated preset names")
+        .split('|')
+        .collect();
+    let builtin_ids: Vec<&str> = rs_fints::banks::BUILTIN_PROFILES
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(
+        listed_presets, builtin_ids,
+        "fints-diagnose --help --profile preset list must match rs_fints::banks::BUILTIN_PROFILES"
+    );
+
+    for profile in rs_fints::banks::BUILTIN_PROFILES {
+        let parsed = parse_args_from(
+            &args(&[
+                "--blz",
+                "12030000",
+                "--url",
+                "https://fints.example/fints",
+                "--user",
+                "alice",
+                "--product-id",
+                "TESTPROD01",
+                "--profile",
+                profile.id,
+                "diagnose",
+            ]),
+            empty_env,
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "fints-diagnose --profile {} must parse cleanly: {e}",
+                profile.id
+            )
+        });
+        let ParseOutcome::Run(cli) = parsed else {
+            panic!("expected ParseOutcome::Run for --profile {}", profile.id);
+        };
+        assert_eq!(
+            cli.profile.to_bank_profile(),
+            *profile,
+            "fints-diagnose --profile {} must resolve to rs_fints built-in profile",
+            profile.id
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

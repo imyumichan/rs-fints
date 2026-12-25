@@ -1,0 +1,78 @@
+name: Crates
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: "Crates: Format, Clippy & TLS"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (auxiliary crates)
+        run: cargo fmt -p dummybank -p fints-diagnose -- --check
+
+      - name: Clippy (dummybank)
+        run: cargo clippy -p dummybank --all-targets --all-features -- -D warnings
+
+      - name: Clippy (fints-diagnose, no default features)
+        run: cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings
+
+      - name: Clippy (fints-diagnose, all features)
+        run: cargo clippy -p fints-diagnose --all-targets --all-features -- -D warnings
+
+      - name: Verify pure-Rust TLS across workspace (no OpenSSL / native-tls)
+        run: |
+          tree_out="$(cargo tree --workspace --all-features)"
+          if printf '%s\n' "$tree_out" | grep -E '\b(openssl|openssl-sys|native-tls)\b'; then
+            echo "Forbidden native TLS / OpenSSL dependency detected!"
+            exit 1
+          fi
+
+  test:
+    name: "Crates: Test (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test dummybank
+        run: cargo test -p dummybank --lib --tests --all-features -- --skip doc_check_
+
+      - name: Test fints-diagnose offline-only (--no-default-features)
+        run: cargo test -p fints-diagnose --lib --bins --tests --no-default-features -- --skip doc_check_
+
+      - name: Test fints-diagnose (--all-features)
+        run: cargo test -p fints-diagnose --lib --bins --tests --all-features -- --skip doc_check_

@@ -46,12 +46,31 @@ All contributions must uphold the crate's non-negotiable invariants:
    - Never silently invent missing currencies or dates.
 6. **Declarative bank quirks:**
    - Add bank-specific behavior through `BankProfile` (`src/banks/mod.rs`) or a composable `Quirk` (`src/banks/quirks.rs`), not ad-hoc `if blz == ...` checks inside protocol code.
-7. **Public API documentation:**
-   - `#![warn(missing_docs)]` is enabled, and CI runs rustdoc with `RUSTDOCFLAGS="-D warnings"` under both `--no-default-features` and `--all-features`.
+7. **Public API & Markdown documentation:**
+   - `#![warn(missing_docs)]` is enabled, and the `Docs` workflow runs rustdoc with `RUSTDOCFLAGS="-D warnings"` under `--no-default-features` and `--workspace --all-features`.
    - Avoid intra-doc links to feature-gated items (`HttpTransport`, `trace`, `protocol`, `segments`, `wire`) from always-compiled modules so `--no-default-features` rustdoc remains warning-free.
-   - Ensure doctests compile and pass across every feature combination.
+   - Rust code blocks in `README.md`, `docs/getting-started.md`, `docs/troubleshooting.md`, and `crates/dummybank/README.md` are compiled as doctests via `#[cfg(doctest)]`.
+   - Keep generated documentation synchronized whenever profiles or CLI flags change:
+     - `cargo run --example update-docs` refreshes the built-in bank profiles table in [docs/troubleshooting.md](docs/troubleshooting.md).
+     - `cargo run -p fints-diagnose --example update-readme` refreshes the generated `--help` block in [crates/diagnose/README.md](crates/diagnose/README.md).
+   - Name documentation synchronization and integrity tests with the `doc_check_` prefix so CI separates them into `.github/workflows/docs.yml` while local `cargo test` runs everything.
+
+### Code-to-Documentation Checklist
+
+When changing public APIs or protocol behavior, review the matching guides:
+
+| Changed Area | Docs to Review / Refresh |
+|---|---|
+| `src/banks/` (profiles, quirks, directory) | Run `cargo run --example update-docs`; review [src/banks/mod.rs](src/banks/mod.rs), [docs/troubleshooting.md](docs/troubleshooting.md), [docs/getting-started.md](docs/getting-started.md), [README.md](README.md) |
+| `src/protocol/`, `src/jobs/` (SCA, TAN, `freeze`/`thaw`) | [docs/sca-and-session-lifecycle.md](docs/sca-and-session-lifecycle.md), [docs/getting-started.md](docs/getting-started.md), [docs/architecture.md](docs/architecture.md) |
+| `src/formats/` (CAMT.052, MT940, `:86:`) | [docs/getting-started.md](docs/getting-started.md), [docs/architecture.md](docs/architecture.md), [README.md](README.md) |
+| `src/return_code.rs`, `src/error.rs` | [docs/troubleshooting.md](docs/troubleshooting.md), [docs/sca-and-session-lifecycle.md](docs/sca-and-session-lifecycle.md) |
+| `crates/diagnose/` (CLI flags, subcommands, output) | Run `cargo run -p fints-diagnose --example update-readme`; review [crates/diagnose/README.md](crates/diagnose/README.md) |
+| `crates/dummybank/` (defaults, fixtures, helpers) | [crates/dummybank/README.md](crates/dummybank/README.md) |
 
 ## Running the Full CI Verification Suite Locally
+
+GitHub Actions splits verification into three workflows — **CI** (`.github/workflows/ci.yml` for core `rs-fints`), **Crates** (`.github/workflows/crates.yml` for `dummybank` and `fints-diagnose`), and **Docs** (`.github/workflows/docs.yml` for rustdoc, doctests, and `doc_check_*` sync/link checks).
 
 Run these commands from the `rs-fints/` directory before opening a pull request:
 
@@ -59,22 +78,32 @@ Run these commands from the `rs-fints/` directory before opening a pull request:
 # 1. Formatting
 cargo fmt --all -- --check
 
-# 2. Clippy across feature matrix
-cargo clippy --no-default-features -- -D warnings
+# 2. Clippy across core library and auxiliary crates
+cargo clippy -p rs-fints --no-default-features -- -D warnings
+cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# 3. Rustdoc (no warnings in either default-off or all-features builds)
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+# 3. Pure-Rust TLS check (entire workspace)
+! cargo tree --workspace --all-features | grep -E '\b(openssl|openssl-sys|native-tls)\b'
 
-# 4. Pure-Rust TLS check
-! cargo tree --all-features | grep -E '\b(openssl|openssl-sys|native-tls)\b'
+# 4. Functional tests (core library + auxiliary crates)
+cargo test -p rs-fints --lib --tests --no-default-features -- --skip doc_check_
+cargo test -p rs-fints --lib --tests -- --skip doc_check_
+cargo test -p rs-fints --lib --tests --no-default-features --features trace -- --skip doc_check_
+cargo test -p rs-fints --lib --tests --all-features -- --skip doc_check_
+cargo test -p dummybank --lib --tests --all-features -- --skip doc_check_
+cargo test -p fints-diagnose --lib --bins --tests --no-default-features -- --skip doc_check_
+cargo test -p fints-diagnose --lib --bins --tests --all-features -- --skip doc_check_
 
-# 5. Full test & doctest matrix
-cargo test --no-default-features
-cargo test
-cargo test --no-default-features --features trace
-cargo test --workspace --all-features
+# 5. Documentation checks (rustdoc, doctests including Markdown guides, doc_check_* sync tests)
+RUSTDOCFLAGS="-D warnings" cargo doc -p rs-fints --no-deps --no-default-features
+RUSTDOCFLAGS="-D warnings" cargo doc -p fints-diagnose --no-deps --no-default-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo test --doc -p rs-fints --no-default-features
+cargo test --doc -p rs-fints
+cargo test --doc -p rs-fints --no-default-features --features trace
+cargo test --doc --workspace --all-features
+cargo test --workspace --all-features --tests doc_check_
 ```
 
 ## Testing Patterns

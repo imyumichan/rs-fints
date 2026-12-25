@@ -295,3 +295,22 @@ pub use types::{
     Iban, Money, ProductId, ProductVersion, SecurityFunction, SystemClock, SystemId, UserId,
 };
 pub use wire::WireError;
+
+// Compile-check Rust examples in top-level Markdown guides during `cargo test --doc`.
+// Feature gates match each guide's snippets (`README.md`/`getting-started.md` require `http`;
+// `troubleshooting.md` requires `http` + `trace`), so all guides are exercised under default
+// and `--all-features` doctest runs.
+#[cfg(doctest)]
+mod external_docs {
+    #[cfg(feature = "http")]
+    #[doc = include_str!("../README.md")]
+    mod readme {}
+
+    #[cfg(feature = "http")]
+    #[doc = include_str!("../docs/getting-started.md")]
+    mod getting_started {}
+
+    #[cfg(all(feature = "http", feature = "trace"))]
+    #[doc = include_str!("../docs/troubleshooting.md")]
+    mod troubleshooting {}
+}

@@ -15,12 +15,15 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  lint-and-docs:
-    name: Format, Clippy & Docs
+  lint:
+    name: "Core: Format, Clippy & TLS"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -31,37 +34,25 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Check formatting (rs-fints)
+        run: cargo fmt -p rs-fints -- --check
 
-      - name: Clippy (no default features)
-        run: cargo clippy --no-default-features -- -D warnings
+      - name: Clippy (rs-fints, no default features)
+        run: cargo clippy -p rs-fints --no-default-features -- -D warnings
 
-      - name: Clippy (fints-diagnose, no default features)
-        run: cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings
-
-      - name: Clippy (workspace, all targets & features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-      - name: Rustdoc (no default features)
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps --no-default-features
-
-      - name: Rustdoc (all features)
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps --all-features
+      - name: Clippy (rs-fints, all targets & features)
+        run: cargo clippy -p rs-fints --all-targets --all-features -- -D warnings
 
       - name: Verify pure-Rust TLS (no OpenSSL / native-tls)
         run: |
-          if cargo tree --workspace --all-features | grep -E '\b(openssl|openssl-sys|native-tls)\b'; then
+          tree_out="$(cargo tree -p rs-fints --all-features)"
+          if printf '%s\n' "$tree_out" | grep -E '\b(openssl|openssl-sys|native-tls)\b'; then
             echo "Forbidden native TLS / OpenSSL dependency detected!"
             exit 1
           fi
 
   test:
-    name: Test (${{ matrix.os }})
+    name: "Core: Test (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -75,19 +66,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check sans-I/O library (--no-default-features)
-        run: cargo check --no-default-features
+        run: cargo check -p rs-fints --no-default-features
 
       - name: Test sans-I/O (--no-default-features)
-        run: cargo test --no-default-features
+        run: cargo test -p rs-fints --lib --tests --no-default-features -- --skip doc_check_
 
       - name: Test default features (http)
-        run: cargo test
+        run: cargo test -p rs-fints --lib --tests -- --skip doc_check_
 
       - name: Test trace feature (--no-default-features --features trace)
-        run: cargo test --no-default-features --features trace
+        run: cargo test -p rs-fints --lib --tests --no-default-features --features trace -- --skip doc_check_
 
-      - name: Test fints-diagnose offline-only (--no-default-features)
-        run: cargo test -p fints-diagnose --no-default-features
-
-      - name: Test workspace (--all-features)
-        run: cargo test --workspace --all-features
+      - name: Test all features (--all-features)
+        run: cargo test -p rs-fints --lib --tests --all-features -- --skip doc_check_

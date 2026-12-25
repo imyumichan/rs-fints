@@ -23,3 +23,8 @@ pub use fixtures::{
     TestMt940Page, TestSepaAccountFixture, TestTanMediumFixture, build_matrix_hhduc,
 };
 pub use server::{DummyBank, RecordedRequest};
+
+// Compile-check Rust examples in `crates/dummybank/README.md` during `cargo test --doc`.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
