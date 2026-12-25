@@ -609,7 +609,7 @@ where
 }
 
 fn split_flag(token: &str) -> (&str, Option<&str>) {
-    if token.starts_with("--")
+    if token.starts_with('-')
         && let Some((flag, val)) = token.split_once('=')
     {
         return (flag, Some(val));

@@ -289,6 +289,19 @@ async fn unknown_flags_reject_without_echoing_inline_or_following_values_in_text
         ),
         (&["diagnose", "--tan", "654321"], "654321", "--tan"),
         (&["diagnose", "--tan=654321"], "654321", "--tan"),
+        (&["diagnose", "-p=TopSecretPin99"], "TopSecretPin99", "-p"),
+        (
+            &["diagnose", "-pin=TopSecretPin99"],
+            "TopSecretPin99",
+            "-pin",
+        ),
+        (&["diagnose", "-t=654321"], "654321", "-t"),
+        (&["diagnose", "-=TopSecretPin99"], "TopSecretPin99", "-"),
+        (
+            &["diagnose", "--unknown=TopSecretPin99"],
+            "TopSecretPin99",
+            "--unknown",
+        ),
     ];
 
     let sleeper = RecordingSleeper::default();
@@ -331,6 +344,12 @@ async fn unknown_flags_reject_without_echoing_inline_or_following_values_in_text
         assert_eq!(err.kind, "cli_error");
         assert!(err.message.contains(&expected_phrase));
     }
+
+    // Non-flag positional tokens containing '=' must not be split as flags.
+    assert_eq!(
+        parse_args_from(&args(&["foo=bar"]), empty_env),
+        Err(CliError::UnknownSubcommand("foo=bar".to_owned()))
+    );
 }
 
 #[test]
