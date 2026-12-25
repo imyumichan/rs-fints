@@ -39,12 +39,16 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use quick_xml::events::{BytesDecl, BytesText, Event};
+use jiff::Timestamp;
+use jiff::civil::{Date, DateTime};
+use quick_xml::events::{BytesDecl, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{FinTSError, Result, TransportError, TransportErrorKind};
+use crate::segments::tan::{TanMedia, decode_hhduc};
 use crate::transport::{BoxFuture, Transport};
+use crate::types::{Currency, SecurityFunction};
 use crate::wire::encoding::decode_windows_1252;
 use crate::wire::{Element, RawSegment, serialize, tokenize};
 
@@ -140,8 +144,9 @@ impl MaskedExchange {
 /// Stateful per-trace pseudonymizer maintaining deterministic mappings across exchanges.
 ///
 /// Ensures request/response correlation (`dialog_id`, `system_id`, `user_id`, account keys,
-/// IBANs, TAN media) remains internally consistent for offline replay while stripping all
-/// real customer identifiers and financial figures.
+/// IBANs, TAN media, pagination touchdowns, TAN task references, and order hashes) remains
+/// internally consistent for offline replay while applying best-effort structural masking to
+/// customer identifiers and financial figures.
 #[derive(Debug, Default, Clone)]
 pub struct TraceMasker {
     users: HashMap<String, String>,
@@ -152,6 +157,9 @@ pub struct TraceMasker {
     names: HashMap<String, String>,
     refs: HashMap<String, String>,
     tan_media: HashMap<String, String>,
+    touchdowns: HashMap<String, String>,
+    task_refs: HashMap<String, String>,
+    order_hashes: HashMap<Vec<u8>, Vec<u8>>,
 }
 
 impl TraceMasker {
@@ -259,16 +267,49 @@ impl TraceMasker {
             .or_insert_with(|| format!("TAN_MEDIUM_{next:03}"))
             .clone()
     }
+
+    /// Map a `3040` pagination touchdown (`Aufsetzpunkt`) to a deterministic pseudonym
+    /// (`TD_001`, ...), preserving correlation between `HIRMS` `3040` and `HKCAZ`/`HKKAZ`.
+    pub fn mask_touchdown(&mut self, raw: &str) -> String {
+        let key = raw.trim().to_owned();
+        let next = self.touchdowns.len() + 1;
+        self.touchdowns
+            .entry(key)
+            .or_insert_with(|| format!("TD_{next:03}"))
+            .clone()
+    }
+
+    /// Map a `HITAN`/`HKTAN` task reference (`Auftragsreferenz`) to a deterministic pseudonym
+    /// (`TASK_001`, ...).
+    pub fn mask_task_ref(&mut self, raw: &str) -> String {
+        let key = raw.trim().to_owned();
+        let next = self.task_refs.len() + 1;
+        self.task_refs
+            .entry(key)
+            .or_insert_with(|| format!("TASK_{next:03}"))
+            .clone()
+    }
+
+    /// Map a binary `HITAN`/`HKTAN` order hash (`Auftrags-Hashwert`) to a deterministic
+    /// placeholder (`b"HASH_001"`, ...).
+    fn mask_order_hash(&mut self, raw: &[u8]) -> Vec<u8> {
+        let next = self.order_hashes.len() + 1;
+        self.order_hashes
+            .entry(raw.to_vec())
+            .or_insert_with(|| format!("HASH_{next:03}").into_bytes())
+            .clone()
+    }
 }
 
 /// Structurally mask a complete FinTS 3.0 wire message (request or response).
 ///
 /// Rewrites sensitive elements across outer envelope segments (`HNHBK`, `HNVSK`, `HNVSD`),
-/// inner PIN/TAN & business segments (`HNSHK`, `HNSHA`, `HKIDN`, `HISYN`, `HKEND`, `HIUPA`,
-/// `HIUPD`, `HISPA`, `HKSAL`, `HISAL`, `HKCAZ`, `HICAZ`, `HKKAZ`, `HIKAZ`, `HKTAN`, `HITAN`,
-/// `HITAB`, `HIRMG`/`HIRMS` `3072`), CAMT.052 XML binary blobs, and MT940/MT942 binary blobs,
-/// then re-serializes `HNVSD` and backpatches the 12-digit `HNHBK` byte length so the output
-/// remains a valid FinTS 3.0 wire message.
+/// inner PIN/TAN & known business segments (`HNSHK`, `HNSHA`, `HKIDN`, `HKVVB`, `HISYN`,
+/// `HKEND`, `HIUPA`, `HIUPD`, `HISPA`, `HKSAL`, `HISAL`, `HKCAZ`, `HICAZ`, `HKKAZ`, `HIKAZ`,
+/// `HKTAN`, `HITAN`, `HITAB`, `HIRMG`/`HIRMS`), recursively redacts non-empty elements in
+/// unrecognized segments, applies allowlist-based masking to CAMT.052 XML binary blobs and
+/// structural masking to MT940/MT942 binary blobs, then re-serializes `HNVSD` and backpatches
+/// the 12-digit `HNHBK` byte length so the output remains a valid FinTS 3.0 wire message.
 pub fn mask_fints_message(raw: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
     let mut outer = tokenize(raw)?;
 
@@ -294,6 +335,7 @@ pub fn mask_fints_message(raw: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8
                     *inner_bytes = serialize(&inner_segs)?;
                 }
             }
+            "HNHBS" => {}
             _ => {
                 mask_inner_segment(seg, masker)?;
             }
@@ -373,15 +415,26 @@ fn mask_inner_segment(seg: &mut RawSegment, masker: &mut TraceMasker) -> Result<
                 mask_deg_component(Some(elem), 3, |v| masker.mask_account_number(v));
             }
         }
-        "HKSAL" | "HKKAZ" => {
+        "HKSAL" => {
             if seg.version <= 6 {
                 mask_ktv_element(seg.elements.get_mut(0), masker);
             } else {
                 mask_kti_element(seg.elements.get_mut(0), masker);
             }
         }
+        "HKKAZ" => {
+            if seg.version <= 6 {
+                mask_ktv_element(seg.elements.get_mut(0), masker);
+            } else {
+                mask_kti_element(seg.elements.get_mut(0), masker);
+            }
+            // DE 6 (index 5): optional 3040 pagination touchdown token.
+            mask_text_element(seg.elements.get_mut(5), |v| masker.mask_touchdown(v));
+        }
         "HKCAZ" => {
             mask_kti_element(seg.elements.get_mut(0), masker);
+            // DE 7 (index 6): optional 3040 pagination touchdown token.
+            mask_text_element(seg.elements.get_mut(6), |v| masker.mask_touchdown(v));
         }
         "HISAL" => {
             if seg.version <= 6 {
@@ -438,16 +491,39 @@ fn mask_inner_segment(seg: &mut RawSegment, masker: &mut TraceMasker) -> Result<
         }
         "HKTAN" => {
             mask_kti_element(seg.elements.get_mut(2), masker);
+            mask_order_hash_element(seg.elements.get_mut(3), masker);
+            mask_text_element(seg.elements.get_mut(4), |v| masker.mask_task_ref(v));
+            if let Some(elem) = seg.elements.get_mut(7) {
+                redact_element(elem);
+            }
+            if let Some(elem) = seg.elements.get_mut(9) {
+                redact_element(elem);
+            }
             mask_text_element(seg.elements.get_mut(10), |v| masker.mask_tan_medium(v));
+            for elem in seg.elements.iter_mut().skip(11) {
+                redact_element(elem);
+            }
         }
         "HITAN" => {
-            if let Some(Element::Text(s)) = seg.elements.get_mut(3)
-                && !s.is_empty()
-                && !s.trim().eq_ignore_ascii_case("nochallenge")
-            {
-                *s = "REDACTED CHALLENGE".to_owned();
+            mask_order_hash_element(seg.elements.get_mut(1), masker);
+            mask_text_element(seg.elements.get_mut(2), |v| masker.mask_task_ref(v));
+            if let Some(elem) = seg.elements.get_mut(3) {
+                match elem {
+                    Element::Text(s) => {
+                        if !s.is_empty() && !s.trim().eq_ignore_ascii_case("nochallenge") {
+                            *s = "REDACTED CHALLENGE".to_owned();
+                        }
+                    }
+                    other => redact_element(other),
+                }
+            }
+            if let Some(elem) = seg.elements.get_mut(4) {
+                mask_hhduc_element(elem);
             }
             mask_text_element(seg.elements.get_mut(6), |v| masker.mask_tan_medium(v));
+            for elem in seg.elements.iter_mut().skip(7) {
+                redact_element(elem);
+            }
         }
         "HITAB" => {
             for elem in seg.elements.iter_mut().skip(1) {
@@ -488,19 +564,188 @@ fn mask_inner_segment(seg: &mut RawSegment, masker: &mut TraceMasker) -> Result<
             }
         }
         "HIRMG" | "HIRMS" => {
-            // Return code 3072 carries a changed user ID in parameter 0 (DEG index 3).
             for elem in &mut seg.elements {
-                if let Element::Group(comps) = elem
-                    && comps.first().and_then(Element::as_text) == Some("3072")
-                {
-                    mask_text_element(comps.get_mut(3), |v| masker.mask_user_id(v));
-                    mask_text_element(comps.get_mut(4), |v| masker.mask_user_id(v));
+                mask_return_code_deg(elem, masker);
+            }
+        }
+        // Known non-PII structural outgoing and BPD parameter segments.
+        "HKSYN" | "HKTAB" | "HKSPA" | "HIBPA" | "HIKOM" | "HIPINS" | "HITANS" | "HISPAS"
+        | "HISALS" | "HICAZS" | "HIKAZS" | "HITABS" => {}
+        // Unlisted / bank-specific segments: recursively redact all non-empty payloads while
+        // preserving valid segment headers and FinTS framing.
+        _ => {
+            for elem in &mut seg.elements {
+                redact_element(elem);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn redact_element(elem: &mut Element) {
+    match elem {
+        Element::Empty => {}
+        Element::Text(s) => {
+            if !s.is_empty() {
+                *s = "REDACTED".to_owned();
+            }
+        }
+        Element::Binary(b) => {
+            if !b.is_empty() {
+                *b = b"REDACTED".to_vec();
+            }
+        }
+        Element::Group(items) => {
+            for item in items {
+                redact_element(item);
+            }
+        }
+    }
+}
+
+fn mask_order_hash_element(elem: Option<&mut Element>, masker: &mut TraceMasker) {
+    match elem {
+        Some(Element::Binary(b)) if !b.is_empty() => {
+            *b = masker.mask_order_hash(b);
+        }
+        Some(Element::Text(s)) if !s.is_empty() => {
+            let masked = masker.mask_order_hash(s.as_bytes());
+            *s = String::from_utf8_lossy(&masked).into_owned();
+        }
+        Some(other @ Element::Group(_)) => redact_element(other),
+        _ => {}
+    }
+}
+
+fn mask_hhduc_element(elem: &mut Element) {
+    match elem {
+        Element::Empty => {}
+        Element::Binary(bytes) => {
+            if bytes.is_empty() {
+                return;
+            }
+            match decode_hhduc(bytes) {
+                Some(TanMedia::Image { mime_type, .. }) => {
+                    *bytes = encode_masked_hhduc_image(&mime_type);
+                }
+                Some(TanMedia::Flicker(_)) => {
+                    *bytes = b"00000000".to_vec();
+                }
+                None => {
+                    *bytes = vec![0x00; 4];
                 }
             }
         }
-        _ => {}
+        Element::Text(text) => {
+            if text.is_empty() {
+                return;
+            }
+            match decode_hhduc(text.as_bytes()) {
+                Some(TanMedia::Image { mime_type, .. }) => {
+                    *elem = Element::Binary(encode_masked_hhduc_image(&mime_type));
+                }
+                Some(TanMedia::Flicker(_)) => {
+                    *text = "00000000".to_owned();
+                }
+                None => {
+                    *elem = Element::Binary(vec![0x00; 4]);
+                }
+            }
+        }
+        Element::Group(_) => redact_element(elem),
     }
-    Ok(())
+}
+
+fn encode_masked_hhduc_image(mime_type: &str) -> Vec<u8> {
+    const PLACEHOLDER: &[u8] = b"REDACTED_IMAGE";
+    let mime_bytes = mime_type.as_bytes();
+    let mime_len = u16::try_from(mime_bytes.len()).unwrap_or(u16::MAX);
+    let safe_mime = &mime_bytes[..usize::from(mime_len)];
+    let data_len = u16::try_from(PLACEHOLDER.len()).unwrap_or(u16::MAX);
+    let mut out = Vec::with_capacity(4 + safe_mime.len() + PLACEHOLDER.len());
+    out.extend_from_slice(&mime_len.to_be_bytes());
+    out.extend_from_slice(safe_mime);
+    out.extend_from_slice(&data_len.to_be_bytes());
+    out.extend_from_slice(PLACEHOLDER);
+    out
+}
+
+fn mask_return_code_deg(elem: &mut Element, masker: &mut TraceMasker) {
+    let Element::Group(comps) = elem else {
+        redact_element(elem);
+        return;
+    };
+
+    // Keep DEG [0] (return code) and DEG [1] (reference element).
+    // Redact non-empty DEG [2] (bank free-text notice).
+    if let Some(notice) = comps.get_mut(2) {
+        redact_element(notice);
+    }
+
+    let code = comps.first().and_then(Element::as_text).unwrap_or("");
+    match code {
+        "3040" => {
+            if let Some(td) = comps.get_mut(3) {
+                match td {
+                    Element::Text(s) if !s.is_empty() => *s = masker.mask_touchdown(s),
+                    Element::Text(_) | Element::Empty => {}
+                    other => redact_element(other),
+                }
+            }
+            for param in comps.iter_mut().skip(4) {
+                redact_element(param);
+            }
+        }
+        "3072" => {
+            for idx in [3usize, 4usize] {
+                if let Some(uid) = comps.get_mut(idx) {
+                    match uid {
+                        Element::Text(s) if !s.is_empty() => *s = masker.mask_user_id(s),
+                        Element::Text(_) | Element::Empty => {}
+                        other => redact_element(other),
+                    }
+                }
+            }
+            for param in comps.iter_mut().skip(5) {
+                redact_element(param);
+            }
+        }
+        "3920" => {
+            for param in comps.iter_mut().skip(3) {
+                match param {
+                    Element::Text(s) if !s.is_empty() => {
+                        if SecurityFunction::new(s.trim()).is_err() {
+                            *s = "REDACTED".to_owned();
+                        }
+                    }
+                    Element::Text(_) | Element::Empty => {}
+                    other => redact_element(other),
+                }
+            }
+        }
+        "9941" => {
+            for param in comps.iter_mut().skip(3) {
+                match param {
+                    Element::Text(s) if !s.is_empty() => {
+                        let t = s.trim();
+                        let valid_u32 = !t.is_empty()
+                            && t.bytes().all(|b| b.is_ascii_digit())
+                            && t.parse::<u32>().is_ok();
+                        if !valid_u32 {
+                            *s = "REDACTED".to_owned();
+                        }
+                    }
+                    Element::Text(_) | Element::Empty => {}
+                    other => redact_element(other),
+                }
+            }
+        }
+        _ => {
+            for param in comps.iter_mut().skip(3) {
+                redact_element(param);
+            }
+        }
+    }
 }
 
 fn mask_ktv_element(elem: Option<&mut Element>, masker: &mut TraceMasker) {
@@ -650,7 +895,16 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
             }
             Ok(Event::Start(e)) => {
                 stack.push(local_xml_name(e.name().as_ref()));
-                writer.write_event(Event::Start(e)).map_err(xml_write_err)?;
+                let masked = mask_xml_attributes(&e)?;
+                writer
+                    .write_event(Event::Start(masked))
+                    .map_err(xml_write_err)?;
+            }
+            Ok(Event::Empty(e)) => {
+                let masked = mask_xml_attributes(&e)?;
+                writer
+                    .write_event(Event::Empty(masked))
+                    .map_err(xml_write_err)?;
             }
             Ok(Event::End(e)) => {
                 stack.pop();
@@ -660,9 +914,7 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
                 let raw = e
                     .unescape()
                     .map_err(|err| FinTSError::Parse(format!("CAMT XML unescape error: {err}")))?;
-                if let Some(masked) =
-                    mask_xml_text_for_tag(stack.last().map(String::as_str), &raw, masker)
-                {
+                if let Some(masked) = mask_xml_text_for_path(&stack, &raw, masker) {
                     writer
                         .write_event(Event::Text(BytesText::new(&masked)))
                         .map_err(xml_write_err)?;
@@ -672,15 +924,16 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
             }
             Ok(Event::CData(e)) => {
                 let raw = String::from_utf8_lossy(e.as_ref());
-                if let Some(masked) =
-                    mask_xml_text_for_tag(stack.last().map(String::as_str), &raw, masker)
-                {
+                if let Some(masked) = mask_xml_text_for_path(&stack, &raw, masker) {
                     writer
                         .write_event(Event::Text(BytesText::new(&masked)))
                         .map_err(xml_write_err)?;
                 } else {
                     writer.write_event(Event::CData(e)).map_err(xml_write_err)?;
                 }
+            }
+            Ok(Event::Comment(_) | Event::PI(_)) => {
+                // Drop XML comments and non-declaration processing instructions.
             }
             Ok(Event::Eof) => break,
             Ok(other) => {
@@ -697,8 +950,44 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
     Ok(writer.into_inner())
 }
 
-fn mask_xml_text_for_tag(
-    tag: Option<&str>,
+fn mask_xml_attributes(e: &BytesStart<'_>) -> Result<BytesStart<'static>> {
+    let qname = e.name();
+    let name = std::str::from_utf8(qname.as_ref()).map_err(|err| {
+        FinTSError::Parse(format!(
+            "CAMT XML non-UTF-8 tag name during trace masking: {err}"
+        ))
+    })?;
+    let mut out = BytesStart::new(name.to_owned());
+
+    for attr_res in e.attributes() {
+        let attr = attr_res.map_err(|err| {
+            FinTSError::Parse(format!(
+                "CAMT XML malformed attribute during trace masking: {err}"
+            ))
+        })?;
+        let key_bytes = attr.key.as_ref();
+        let key_str = std::str::from_utf8(key_bytes).map_err(|err| {
+            FinTSError::Parse(format!(
+                "CAMT XML non-UTF-8 attribute key during trace masking: {err}"
+            ))
+        })?;
+        let local_key = key_str.rsplit(':').next().unwrap_or(key_str);
+        let preserve = key_str == "xmlns"
+            || key_str.starts_with("xmlns:")
+            || key_str.starts_with("xsi:")
+            || local_key == "Ccy";
+        if preserve {
+            out.push_attribute(attr);
+        } else {
+            out.push_attribute((key_bytes, b"REDACTED".as_slice()));
+        }
+    }
+
+    Ok(out)
+}
+
+fn mask_xml_text_for_path(
+    stack: &[String],
     raw_text: &str,
     masker: &mut TraceMasker,
 ) -> Option<String> {
@@ -706,17 +995,67 @@ fn mask_xml_text_for_tag(
     if trimmed.is_empty() {
         return None;
     }
-    match tag? {
-        "IBAN" => Some(masker.mask_iban(trimmed)),
-        "Nm" => Some(masker.mask_name(trimmed)),
-        "Ustrd" => Some("REDACTED REMITTANCE".to_owned()),
-        "Amt" | "TtlChrgsAndTaxAmt" => Some("10.00".to_owned()),
-        "EndToEndId" | "AcctSvcrRef" | "MndtId" | "Id" | "MsgId" | "TxId" | "InstrId"
-        | "NtryRef" | "Ref" => Some(masker.mask_ref(trimmed)),
-        "AddtlNtryInf" | "AddtlTxInf" | "AddtlRmtInf" | "BldgNb" | "Dept" | "SubDept"
-        | "StrtNm" | "PstCd" | "TwnNm" | "AdrLine" => Some("REDACTED".to_owned()),
-        _ => None,
+
+    let tag = stack.last().map(String::as_str);
+    let parent = stack
+        .len()
+        .checked_sub(2)
+        .and_then(|idx| stack.get(idx))
+        .map(String::as_str);
+
+    // Typed masking for known financial and party fields.
+    match tag {
+        Some("IBAN") => return Some(masker.mask_iban(trimmed)),
+        Some("Nm") => return Some(masker.mask_name(trimmed)),
+        Some("Ustrd") => return Some("REDACTED REMITTANCE".to_owned()),
+        Some("Amt" | "TtlChrgsAndTaxAmt") => return Some("10.00".to_owned()),
+        Some(
+            "EndToEndId" | "AcctSvcrRef" | "MndtId" | "Id" | "MsgId" | "TxId" | "InstrId"
+            | "NtryRef" | "Ref",
+        ) => return Some(masker.mask_ref(trimmed)),
+        Some("BIC" | "BICFI") => return Some("BANKDEFFXXX".to_owned()),
+        _ => {}
     }
+
+    // Allowlist of verified structural paths read by `formats::camt052`.
+    let preserve = match (parent, tag) {
+        (Some("Acct"), Some("Ccy")) => Currency::new(trimmed).is_ok(),
+        (_, Some("CdtDbtInd")) => matches!(trimmed, "CRDT" | "DBIT"),
+        (_, Some("RvslInd")) => {
+            trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed == "1"
+                || trimmed == "0"
+        }
+        (Some("Ntry"), Some("Sts")) | (Some("Sts"), Some("Cd")) => is_short_upper_code(trimmed, 16),
+        (Some("Purp"), Some("Cd")) => is_short_upper_code(trimmed, 4),
+        (Some("BookgDt" | "ValDt"), Some("Dt" | "DtTm")) | (Some("Rpt"), Some("CreDtTm")) => {
+            is_iso_date_or_datetime(trimmed)
+        }
+        _ => false,
+    };
+
+    if preserve {
+        None
+    } else {
+        Some("REDACTED".to_owned())
+    }
+}
+
+fn is_short_upper_code(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn is_iso_date_or_datetime(s: &str) -> bool {
+    if !s.bytes().all(|b| {
+        b.is_ascii_digit() || matches!(b, b'-' | b'T' | b't' | b':' | b'.' | b'Z' | b'z' | b'+')
+    }) {
+        return false;
+    }
+    s.parse::<Date>().is_ok() || s.parse::<DateTime>().is_ok() || s.parse::<Timestamp>().is_ok()
 }
 
 fn local_xml_name(raw: &[u8]) -> String {
@@ -756,7 +1095,14 @@ fn mask_mt940_bytes(raw: &[u8], masker: &mut TraceMasker) -> Vec<u8> {
             let masked_body = match code {
                 "20" => "MASKED".to_owned(),
                 "25" => mask_mt940_account(body, masker),
-                "28C" => body.trim().to_owned(),
+                "28C" => {
+                    let t = body.trim();
+                    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b'/') {
+                        t.to_owned()
+                    } else {
+                        "00001/001".to_owned()
+                    }
+                }
                 "60F" | "60M" | "62F" | "62M" | "64" | "65" => mask_mt940_balance(body),
                 "61" => mask_mt940_tag61(body, masker),
                 "86" => mask_mt940_tag86(body),
@@ -804,16 +1150,40 @@ fn parse_mt940_tag_header(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn is_ascii_blz(s: &str) -> bool {
+    s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_ascii_currency(s: &str) -> bool {
+    s.len() == 3 && s.bytes().all(|b| b.is_ascii_uppercase())
+}
+
 fn mask_mt940_account(body: &str, masker: &mut TraceMasker) -> String {
     let trimmed = body.trim();
-    if let Some((blz, rest)) = trimmed.split_once('/') {
-        let mut parts = rest.split_whitespace();
-        let acct = parts.next().unwrap_or("");
-        let masked_acct = masker.mask_account_number(acct);
-        if let Some(ccy) = parts.next() {
-            format!("{blz}/{masked_acct} {ccy}")
+    if let Some((left, rest)) = trimmed.split_once('/') {
+        if is_ascii_blz(left) {
+            let mut parts = rest.split_whitespace();
+            let acct = parts.next().unwrap_or("");
+            let masked_acct = masker.mask_account_number(acct);
+            if let Some(ccy) = parts.next()
+                && is_ascii_currency(ccy)
+            {
+                format!("{left}/{masked_acct} {ccy}")
+            } else {
+                format!("{left}/{masked_acct}")
+            }
         } else {
-            format!("{blz}/{masked_acct}")
+            let masked_left = if looks_like_iban(left) {
+                masker.mask_iban(left)
+            } else {
+                masker.mask_account_number(left)
+            };
+            let rest_trimmed = rest.trim();
+            if is_ascii_currency(rest_trimmed) {
+                format!("{masked_left}/{rest_trimmed}")
+            } else {
+                masked_left
+            }
         }
     } else if looks_like_iban(trimmed) {
         masker.mask_iban(trimmed)
@@ -839,7 +1209,7 @@ fn mask_mt940_balance(body: &str) -> String {
 fn mask_mt940_tag61(body: &str, masker: &mut TraceMasker) -> String {
     let line = body.trim();
     let b = line.as_bytes();
-    if b.len() < 10 {
+    if b.len() < 10 || !b[..6].iter().all(u8::is_ascii_digit) {
         return "260101C10,00NMSCNONREF".to_owned();
     }
 
@@ -1287,5 +1657,509 @@ mod tests {
         let bad_json = r#"{"format":"wrong/99","exchanges":[]}"#;
         let err = ReplayTransport::from_json(bad_json).unwrap_err();
         assert!(matches!(err, FinTSError::StateFormat(_)));
+    }
+
+    fn deg(parts: &[&str]) -> Element {
+        Element::group(
+            parts
+                .iter()
+                .map(|s| {
+                    if s.is_empty() {
+                        Element::Empty
+                    } else {
+                        Element::text(*s)
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn wrap_inner(inner_segs: &[RawSegment]) -> Vec<u8> {
+        let inner = serialize(inner_segs).unwrap();
+        let outer = vec![
+            RawSegment::new(
+                "HNHBK",
+                1,
+                3,
+                vec![
+                    Element::text("000000000000"),
+                    Element::text("300"),
+                    Element::text("DLG_RAW"),
+                    Element::text("1"),
+                ],
+            ),
+            RawSegment::new("HNVSD", 999, 1, vec![Element::binary(inner)]),
+            RawSegment::new("HNHBS", 99, 1, vec![Element::text("1")]),
+        ];
+        let mut out = serialize(&outer).unwrap();
+        backpatch_hnhbk_length(&mut out).unwrap();
+        out
+    }
+
+    fn unwrap_inner(raw: &[u8]) -> (Vec<RawSegment>, Vec<RawSegment>) {
+        let outer = tokenize(raw).unwrap();
+        let declared: usize = outer[0]
+            .element(0)
+            .unwrap()
+            .as_text()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(declared, raw.len());
+        let hnvsd = outer.iter().find(|s| s.code == "HNVSD").unwrap();
+        let inner = tokenize(hnvsd.element(0).unwrap().as_binary().unwrap()).unwrap();
+        (outer, inner)
+    }
+
+    #[test]
+    fn masks_unknown_segments_recursively_while_preserving_allowlisted_structural_segments() {
+        const ALLOWLISTED: &[&str] = &[
+            "HKSYN", "HKTAB", "HKSPA", "HIBPA", "HIKOM", "HIPINS", "HITANS", "HISPAS", "HISALS",
+            "HICAZS", "HIKAZS", "HITABS",
+        ];
+
+        let mut inner: Vec<RawSegment> = ALLOWLISTED
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                RawSegment::new(*c, (i as u16) + 2, 1, vec![Element::text(format!("S_{c}"))])
+            })
+            .collect();
+        inner.push(
+            RawSegment::new(
+                "HKXZZ",
+                50,
+                3,
+                vec![
+                    Element::text("SECRET_TEXT"),
+                    Element::Empty,
+                    Element::binary(b"SECRET_BIN".to_vec()),
+                    Element::group(vec![
+                        Element::text("SECRET_G1"),
+                        Element::Empty,
+                        Element::binary(b"SECRET_G2".to_vec()),
+                    ]),
+                ],
+            )
+            .with_reference(7),
+        );
+
+        let mut masker = TraceMasker::new();
+        let masked = mask_fints_message(&wrap_inner(&inner), &mut masker).unwrap();
+        let masked_str = String::from_utf8_lossy(&masked);
+        for s in ["SECRET_TEXT", "SECRET_BIN", "SECRET_G1", "SECRET_G2"] {
+            assert!(!masked_str.contains(s), "leaked {s}");
+        }
+
+        let (outer, masked_inner) = unwrap_inner(&masked);
+        assert_eq!(outer.last().unwrap().code, "HNHBS");
+        assert_eq!(
+            outer.last().unwrap().element(0).and_then(Element::as_text),
+            Some("1")
+        );
+        for (i, c) in ALLOWLISTED.iter().enumerate() {
+            assert_eq!(masked_inner[i].code, *c);
+            assert_eq!(
+                masked_inner[i].element(0).and_then(Element::as_text),
+                Some(format!("S_{c}").as_str())
+            );
+        }
+        let u = masked_inner.last().unwrap();
+        assert_eq!(
+            (u.code.as_str(), u.number, u.version, u.reference),
+            ("HKXZZ", 50, 3, Some(7))
+        );
+        assert_eq!(
+            u.elements,
+            vec![
+                Element::text("REDACTED"),
+                Element::Empty,
+                Element::binary(b"REDACTED".to_vec()),
+                Element::group(vec![
+                    Element::text("REDACTED"),
+                    Element::Empty,
+                    Element::binary(b"REDACTED".to_vec())
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn masks_hirmg_and_hirms_parameters_by_code_and_correlates_touchdowns() {
+        let resp = wrap_inner(&[
+            RawSegment::new(
+                "HIRMG",
+                2,
+                2,
+                vec![
+                    deg(&[
+                        "3072",
+                        "",
+                        "Benutzer geaendert",
+                        "new_uid",
+                        "new_cid",
+                        "EXTRA_3072",
+                    ]),
+                    deg(&["3060", "2", "Warnung", "SECRET_3060"]),
+                ],
+            ),
+            RawSegment::new(
+                "HIRMS",
+                3,
+                2,
+                vec![
+                    deg(&["3040", "1", "Weitere Daten", "REAL_TD_99", "EXTRA_3040"]),
+                    deg(&[
+                        "3920",
+                        "",
+                        "Zugelassene Verfahren",
+                        "921",
+                        "922",
+                        "BAD_SF",
+                        "12345",
+                    ]),
+                    deg(&["9941", "", "TAN falsch", "2", "SECRET_HINT"]),
+                    deg(&["0940", "4", "Bankhinweis", "SECRET_0940"]),
+                ],
+            ),
+        ]);
+        let req = wrap_inner(&[
+            RawSegment::new(
+                "HKCAZ",
+                3,
+                1,
+                vec![
+                    deg(&["DE89370400440532013000"]),
+                    Element::text("urn:iso:std:iso:20022:tech:xsd:camt.052.001.08"),
+                    Element::text("N"),
+                    Element::Empty,
+                    Element::Empty,
+                    Element::Empty,
+                    Element::text("REAL_TD_99"),
+                ],
+            ),
+            RawSegment::new(
+                "HKKAZ",
+                4,
+                7,
+                vec![
+                    deg(&["DE89370400440532013000"]),
+                    Element::text("N"),
+                    Element::Empty,
+                    Element::Empty,
+                    Element::Empty,
+                    Element::text("REAL_TD_99"),
+                ],
+            ),
+        ]);
+
+        let mut masker = TraceMasker::new();
+        let masked_resp = mask_fints_message(&resp, &mut masker).unwrap();
+        let masked_req = mask_fints_message(&req, &mut masker).unwrap();
+        let resp_str = String::from_utf8_lossy(&masked_resp);
+        for s in [
+            "new_uid",
+            "new_cid",
+            "EXTRA_3072",
+            "SECRET_3060",
+            "REAL_TD_99",
+            "EXTRA_3040",
+            "BAD_SF",
+            "12345",
+            "SECRET_HINT",
+            "SECRET_0940",
+        ] {
+            assert!(!resp_str.contains(s), "leaked {s}");
+        }
+
+        let (_, ri) = unwrap_inner(&masked_resp);
+        assert_eq!(
+            ri[0].elements,
+            vec![
+                deg(&["3072", "", "REDACTED", "USER_001", "USER_002", "REDACTED"]),
+                deg(&["3060", "2", "REDACTED", "REDACTED"]),
+            ]
+        );
+        assert_eq!(
+            ri[1].elements,
+            vec![
+                deg(&["3040", "1", "REDACTED", "TD_001", "REDACTED"]),
+                deg(&["3920", "", "REDACTED", "921", "922", "REDACTED", "REDACTED"]),
+                deg(&["9941", "", "REDACTED", "2", "REDACTED"]),
+                deg(&["0940", "4", "REDACTED", "REDACTED"]),
+            ]
+        );
+        let (_, qi) = unwrap_inner(&masked_req);
+        assert_eq!(qi[0].element(6).and_then(Element::as_text), Some("TD_001"));
+        assert_eq!(qi[1].element(5).and_then(Element::as_text), Some("TD_001"));
+    }
+
+    #[test]
+    fn masks_hitan_and_hktan_fields_hhduc_variants_and_correlates_hashes_and_task_refs() {
+        let mut raw_img = Vec::new();
+        raw_img.extend_from_slice(&(9u16).to_be_bytes());
+        raw_img.extend_from_slice(b"image/png");
+        raw_img.extend_from_slice(&(11u16).to_be_bytes());
+        raw_img.extend_from_slice(b"SECRET_PNG!");
+
+        let resp = wrap_inner(&[
+            RawSegment::new(
+                "HITAN",
+                2,
+                7,
+                vec![
+                    Element::text("4"),
+                    Element::binary(b"SECRET_HASH_99".to_vec()),
+                    Element::text("SECRET_TASK_42"),
+                    Element::text("Confirm 999 EUR to Bob"),
+                    Element::binary(raw_img),
+                    Element::Empty,
+                    Element::text("My-Secret-Phone"),
+                    Element::text("SECRET_HITAN_EXT"),
+                ],
+            ),
+            RawSegment::new(
+                "HITAN",
+                3,
+                7,
+                vec![
+                    Element::text("4"),
+                    Element::Empty,
+                    Element::text("SECRET_TASK_42"),
+                    Element::text("NoChallenge"),
+                    Element::binary(b"0F8105123456041234".to_vec()),
+                ],
+            ),
+            RawSegment::new(
+                "HITAN",
+                4,
+                7,
+                vec![
+                    Element::text("4"),
+                    Element::Empty,
+                    Element::Empty,
+                    Element::Empty,
+                    Element::text("0F8105123456041234"),
+                ],
+            ),
+            RawSegment::new(
+                "HITAN",
+                5,
+                7,
+                vec![
+                    Element::text("4"),
+                    Element::Empty,
+                    Element::Empty,
+                    Element::Empty,
+                    Element::binary(vec![0xFF, 0xFE, 0x01, 0x02, 0x03]),
+                ],
+            ),
+        ]);
+        let req = wrap_inner(&[RawSegment::new(
+            "HKTAN",
+            3,
+            7,
+            vec![
+                Element::text("2"),
+                Element::Empty,
+                deg(&["DE89370400440532013000"]),
+                Element::binary(b"SECRET_HASH_99".to_vec()),
+                Element::text("SECRET_TASK_42"),
+                Element::text("N"),
+                Element::Empty,
+                Element::text("SECRET_SMS"),
+                Element::text("1"),
+                Element::text("SECRET_CPARAM"),
+                Element::text("My-Secret-Phone"),
+                Element::text("SECRET_HKTAN_EXT"),
+            ],
+        )]);
+
+        let mut masker = TraceMasker::new();
+        let (_, ri) = unwrap_inner(&mask_fints_message(&resp, &mut masker).unwrap());
+        let (_, qi) = unwrap_inner(&mask_fints_message(&req, &mut masker).unwrap());
+
+        assert_eq!(
+            ri[0].element(1),
+            Some(&Element::binary(b"HASH_001".to_vec()))
+        );
+        assert_eq!(
+            ri[0].element(2).and_then(Element::as_text),
+            Some("TASK_001")
+        );
+        assert_eq!(
+            ri[0].element(3).and_then(Element::as_text),
+            Some("REDACTED CHALLENGE")
+        );
+        assert_eq!(
+            decode_hhduc(ri[0].element(4).and_then(Element::as_binary).unwrap()),
+            Some(TanMedia::Image {
+                mime_type: "image/png".into(),
+                data: b"REDACTED_IMAGE".to_vec()
+            })
+        );
+        assert_eq!(
+            ri[0].element(6).and_then(Element::as_text),
+            Some("TAN_MEDIUM_001")
+        );
+        assert_eq!(
+            ri[0].element(7).and_then(Element::as_text),
+            Some("REDACTED")
+        );
+
+        assert_eq!(
+            ri[1].element(3).and_then(Element::as_text),
+            Some("NoChallenge")
+        );
+        assert_eq!(
+            ri[1].element(4),
+            Some(&Element::binary(b"00000000".to_vec()))
+        );
+        assert_eq!(ri[2].element(4), Some(&Element::text("00000000")));
+
+        let raw_undef = ri[3].element(4).and_then(Element::as_binary).unwrap();
+        assert_eq!(raw_undef, &[0x00; 4]);
+        assert_eq!(decode_hhduc(raw_undef), None);
+        assert_eq!(
+            crate::segments::tan::decode_hitan(&ri[3])
+                .unwrap()
+                .challenge_hhduc,
+            Some(vec![0x00; 4])
+        );
+
+        let hk = &qi[0];
+        assert_eq!(hk.element(3), Some(&Element::binary(b"HASH_001".to_vec())));
+        assert_eq!(hk.element(4).and_then(Element::as_text), Some("TASK_001"));
+        assert_eq!(hk.element(7).and_then(Element::as_text), Some("REDACTED"));
+        assert_eq!(hk.element(9).and_then(Element::as_text), Some("REDACTED"));
+        assert_eq!(
+            hk.element(10).and_then(Element::as_text),
+            Some("TAN_MEDIUM_001")
+        );
+        assert_eq!(hk.element(11).and_then(Element::as_text), Some("REDACTED"));
+    }
+
+    #[test]
+    fn masks_camt052_xml_allowlist_attributes_cdata_comments_pi_and_date_validation() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- SECRET_COMMENT --><?bank-pi secret="SECRET_PI"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:keep" data-bank="SECRET_DOC_ATTR">
+  <BkToCstmrAcctRpt>
+    <GrpHdr><MsgId>MSG-1</MsgId><CreDtTm>2026-03-15T09:00:00Z</CreDtTm></GrpHdr>
+    <Rpt custom="SECRET_START_ATTR"><Id>RPT-1</Id><CreDtTm>2026-03-15T10:00:00Z</CreDtTm>
+      <CustomEmpty secret="SECRET_EMPTY_ATTR" Ccy="EUR"/>
+      <Acct><Id><IBAN>DE89370400440532013000</IBAN></Id><Ccy>EUR</Ccy></Acct>
+      <Ntry>
+        <Amt Ccy="EUR">4219.95</Amt><CdtDbtInd>DBIT</CdtDbtInd><RvslInd>false</RvslInd>
+        <Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-03-14</Dt></BookgDt><ValDt><DtTm>2026-03-14T12:30:00</DtTm></ValDt>
+        <BkTxCd><Domn><Cd>PMNT</Cd></Domn></BkTxCd><Other><Dt>2026-03-14</Dt></Other>
+        <AddtlNtryInf><![CDATA[SECRET_CDATA_NOTE]]></AddtlNtryInf>
+        <NtryDtls><TxDtls>
+          <Refs><EndToEndId>E2E-SECRET</EndToEndId></Refs>
+          <RltdPties><Cdtr><Pty><Nm>Secret Merchant</Nm><CtctDtls><EmailAdr>alice@secret.example</EmailAdr></CtctDtls></Pty></Cdtr></RltdPties>
+          <RltdAgts><CdtrAgt><FinInstnId><BICFI>BYLADEM1001</BICFI><Othr><SchmeNm><Prtry>SECRET_PRTRY</Prtry></SchmeNm></Othr></FinInstnId></CdtrAgt></RltdAgts>
+          <Purp><Cd>SALA</Cd></Purp><RmtInf><Ustrd><![CDATA[SECRET_CDATA_REMIT]]></Ustrd></RmtInf>
+        </TxDtls></NtryDtls>
+      </Ntry>
+      <Ntry>
+        <Amt Ccy="EUR">55.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Sts>PDNG</Sts><BookgDt><Dt>2026-03-15</Dt></BookgDt>
+        <NtryDtls><TxDtls><RltdAgts><DbtrAgt><FinInstnId><BIC>COBADEFFXXX</BIC></FinInstnId></DbtrAgt></RltdAgts></TxDtls></NtryDtls>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#;
+
+        let mut masker = TraceMasker::new();
+        let masked = mask_camt052_xml(xml, &mut masker).unwrap();
+        let s = String::from_utf8(masked.clone()).unwrap();
+        for secret in [
+            "SECRET_COMMENT",
+            "SECRET_PI",
+            "SECRET_DOC_ATTR",
+            "SECRET_START_ATTR",
+            "SECRET_EMPTY_ATTR",
+            "SECRET_CDATA_NOTE",
+            "SECRET_CDATA_REMIT",
+            "alice@secret.example",
+            "SECRET_PRTRY",
+            "PMNT",
+            "2026-03-15T09:00:00Z",
+            "BYLADEM1001",
+            "COBADEFFXXX",
+        ] {
+            assert!(!s.contains(secret), "leaked {secret}");
+        }
+        assert!(s.contains(r#"xsi:schemaLocation="urn:keep""#));
+        assert!(s.contains(r#"<Rpt custom="REDACTED">"#));
+        assert!(s.contains(r#"<CustomEmpty secret="REDACTED" Ccy="EUR"/>"#));
+        assert!(s.contains("<GrpHdr><MsgId>REF_001</MsgId><CreDtTm>REDACTED</CreDtTm></GrpHdr>"));
+        assert!(s.contains("<Other><Dt>REDACTED</Dt></Other>"));
+        assert!(s.contains("<CreDtTm>2026-03-15T10:00:00Z</CreDtTm>"));
+        assert!(s.contains("<BICFI>BANKDEFFXXX</BICFI>") && s.contains("<BIC>BANKDEFFXXX</BIC>"));
+
+        let txns = parse_camt052(&masked, false, BookingIdSource::CamtEntryAcctSvcrRef).unwrap();
+        assert_eq!(txns.len(), 2);
+        assert_eq!(txns[0].currency.as_ref().map(|c| c.as_str()), Some("EUR"));
+        assert_eq!(txns[0].purpose_code.as_deref(), Some("SALA"));
+        assert_eq!(
+            txns[0].booking_date.map(|d| d.to_string()).as_deref(),
+            Some("2026-03-14")
+        );
+        assert_eq!(
+            txns[0].value_date.map(|d| d.to_string()).as_deref(),
+            Some("2026-03-14")
+        );
+        assert_eq!(
+            txns[0].counterparty.as_ref().and_then(|c| c.bic.as_deref()),
+            Some("BANKDEFFXXX")
+        );
+        assert_eq!(txns[0].remittance.as_deref(), Some("REDACTED REMITTANCE"));
+        assert_eq!(
+            txns[1].counterparty.as_ref().and_then(|c| c.bic.as_deref()),
+            Some("BANKDEFFXXX")
+        );
+
+        let bad_date = br#"<?xml version="1.0" encoding="UTF-8"?><Rpt><CreDtTm>BAD_TS</CreDtTm><BookgDt><Dt>NOT_ISO</Dt></BookgDt><ValDt><DtTm>BAD_DT</DtTm></ValDt></Rpt>"#;
+        assert_eq!(
+            String::from_utf8(mask_camt052_xml(bad_date, &mut masker).unwrap()).unwrap(),
+            r#"<?xml version="1.0" encoding="UTF-8"?><Rpt><CreDtTm>REDACTED</CreDtTm><BookgDt><Dt>REDACTED</Dt></BookgDt><ValDt><DtTm>REDACTED</DtTm></ValDt></Rpt>"#
+        );
+    }
+
+    #[test]
+    fn masks_mt940_edge_cases_for_tag25_tag28c_and_tag61() {
+        let mt = concat!(
+            ":25:DE89370400440532013000/EUR\r\n",
+            ":25:CUSTOMACCT99/EUR\r\n",
+            ":25:12030000/0012345678 SECRET_TRAIL\r\n",
+            ":25:CUSTOMACCT88/NOT_CCY\r\n",
+            ":28C:SECRET/ABC\r\n",
+            ":61:SECRETD100,00NMSCBADREF\r\n-\r\n",
+        );
+        let mut masker = TraceMasker::new();
+        let masked = String::from_utf8(mask_mt940_bytes(mt.as_bytes(), &mut masker)).unwrap();
+        for s in [
+            "DE89370400440532013000",
+            "CUSTOMACCT99",
+            "0012345678",
+            "SECRET_TRAIL",
+            "CUSTOMACCT88",
+            "NOT_CCY",
+            "SECRET",
+            "ABC",
+            "BADREF",
+        ] {
+            assert!(!masked.contains(s), "leaked {s}");
+        }
+        for exp in [
+            ":25:DE00000000000000000001/EUR\r\n",
+            ":25:ACCT_001/EUR\r\n",
+            ":25:12030000/ACCT_002\r\n",
+            ":25:ACCT_003\r\n",
+            ":28C:00001/001\r\n",
+            ":61:260101C10,00NMSCNONREF\r\n",
+        ] {
+            assert!(masked.contains(exp), "missing {exp} in:\n{masked}");
+        }
     }
 }
