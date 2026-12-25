@@ -15,7 +15,7 @@
 //! | [`ErrorCategory::WrongTan`] | `9941` | When retryable, `Dialog::submit_tan` returns `Step::NeedTan` with `challenge.rejected`; only fatal `9941` surfaces here. |
 //! | [`ErrorCategory::TanExpired`] / [`ErrorCategory::TanAlreadyUsed`] | `9951`, `9943` | Restart the order to obtain a fresh TAN challenge. |
 //! | [`ErrorCategory::InvalidSystemId`] | `9391` | Reset `system_id` and re-run [`crate::synchronise`]. |
-//! | [`ErrorCategory::ScaRequired`] | `9075` | `rs-fints` retries once automatically and learns the requirement; if accompanied by `9800`, reopen dialog with updated [`crate::SessionState`]. |
+//! | [`ErrorCategory::ScaRequired`] | `9075` | `rs-fints` retries once automatically and learns the requirement (except in PIN-only `"999"` dialogs such as the `ing` preset, which neither learn nor retry); if accompanied by `9800`, reopen dialog with updated [`crate::SessionState`]. |
 //! | [`ErrorCategory::Temporary`] | `9040`, `9955`, `9999` | Retry later with backoff. |
 //! | [`ErrorCategory::OutcomeUnknown`] | `9000` | Treat status as indeterminate; do not assume success or failure blindly. |
 //!
