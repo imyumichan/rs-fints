@@ -86,7 +86,7 @@ impl ReturnCode {
     #[must_use]
     pub fn kind(&self) -> ReturnCodeKind {
         match self.code.as_bytes().first() {
-            Some(b'0' | b'1' | b'2') => ReturnCodeKind::Success,
+            Some(b'0'..=b'2') => ReturnCodeKind::Success,
             Some(b'3') => ReturnCodeKind::Warning,
             _ => ReturnCodeKind::Error,
         }
@@ -427,7 +427,7 @@ fn parse_return_segment(
 fn is_valid_return_code(code: &str) -> bool {
     let bytes = code.as_bytes();
     bytes.len() == 4
-        && matches!(bytes[0], b'0' | b'1' | b'2' | b'3' | b'9')
+        && matches!(bytes[0], b'0'..=b'3' | b'9')
         && bytes[1..].iter().all(u8::is_ascii_digit)
 }
 
