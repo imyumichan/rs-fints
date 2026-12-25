@@ -94,7 +94,7 @@ cargo test -p rs-fints --lib --tests --all-features -- --skip doc_check_
 cargo test -p dummybank --lib --tests --all-features -- --skip doc_check_
 cargo test -p fints-diagnose --lib --bins --tests --no-default-features -- --skip doc_check_
 cargo test -p fints-diagnose --lib --bins --tests --all-features -- --skip doc_check_
-cargo test -p xtask --bins --tests --all-features -- --skip doc_check_
+cargo test -p xtask --lib --bins --tests --all-features -- --skip doc_check_
 
 # 5. Documentation checks (rustdoc, doctests including Markdown guides, doc_check_* sync tests)
 RUSTDOCFLAGS="-D warnings" cargo doc -p rs-fints --no-deps --no-default-features

@@ -81,4 +81,4 @@ jobs:
         run: cargo test -p fints-diagnose --lib --bins --tests --all-features -- --skip doc_check_
 
       - name: Test xtask
-        run: cargo test -p xtask --bins --tests --all-features -- --skip doc_check_
+        run: cargo test -p xtask --lib --bins --tests --all-features -- --skip doc_check_

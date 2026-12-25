@@ -1,24 +1,17 @@
-//! Documentation synchronization and integrity checks (`doc_check_*`).
-//!
-//! All tests in this suite share the `doc_check_` prefix so CI can run them in the
-//! dedicated `docs.yml` workflow while functional workflows (`ci.yml`, `crates.yml`)
-//! exclude them via `-- --skip doc_check_`. Local `cargo test` runs everything by default.
+//! Workspace documentation synchronization and integrity checks (`doc_check_*`).
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use fints_diagnose::{ParseOutcome, parse_args_from, usage_text};
 use rs_fints::banks::BUILTIN_PROFILES;
 
-#[path = "support/profiles_table.rs"]
-mod profiles_table;
-
-fn crate_root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+fn repo_root() -> PathBuf {
+    xtask::workspace_root().expect("workspace root must resolve")
 }
 
-fn collect_markdown_files() -> Vec<PathBuf> {
-    let root = crate_root();
+fn collect_markdown_files(root: &Path) -> Vec<PathBuf> {
     let mut files = vec![
         root.join("README.md"),
         root.join("CONTRIBUTING.md"),
@@ -45,7 +38,6 @@ fn collect_markdown_files() -> Vec<PathBuf> {
     files
 }
 
-/// Extract relative link targets from Markdown outside fenced code blocks and inline code.
 fn extract_markdown_link_targets(content: &str) -> Vec<(usize, String)> {
     let mut targets = Vec::new();
     let mut in_fence = false;
@@ -137,7 +129,7 @@ fn doc_check_builtin_profiles_slice_is_complete_and_unique() {
         );
     }
 
-    let path = crate_root().join("src/banks/mod.rs");
+    let path = repo_root().join("src/banks/mod.rs");
     let content = fs::read_to_string(&path)
         .expect("src/banks/mod.rs must exist")
         .replace("\r\n", "\n");
@@ -160,15 +152,15 @@ fn doc_check_builtin_profiles_slice_is_complete_and_unique() {
 
 #[test]
 fn doc_check_builtin_profiles_table_matches_code() {
-    let path = crate_root().join("docs/troubleshooting.md");
+    let path = repo_root().join("docs/troubleshooting.md");
     let content = fs::read_to_string(&path)
         .expect("docs/troubleshooting.md must exist")
         .replace("\r\n", "\n");
 
-    let (_, documented, _) = profiles_table::split_profiles_block(&content)
+    let (_, documented, _) = xtask::split_profiles_block(&content)
         .expect("docs/troubleshooting.md must contain a single valid generated profiles block");
 
-    let expected = profiles_table::render_profiles_table(BUILTIN_PROFILES);
+    let expected = xtask::render_profiles_table(BUILTIN_PROFILES);
     assert_eq!(
         documented, expected,
         "docs/troubleshooting.md built-in profiles table is out of sync; run `cargo xtask update-docs`"
@@ -177,19 +169,17 @@ fn doc_check_builtin_profiles_table_matches_code() {
 
 #[test]
 fn doc_check_banks_rustdoc_lists_all_builtin_profiles() {
-    let path = crate_root().join("src/banks/mod.rs");
+    let path = repo_root().join("src/banks/mod.rs");
     let content = fs::read_to_string(&path)
         .expect("src/banks/mod.rs must exist")
         .replace("\r\n", "\n");
 
-    // Collect every inner doc comment line before the first non-comment item.
     let module_doc_lines: Vec<&str> = content
         .lines()
         .take_while(|line| line.starts_with("//!") || line.trim().is_empty())
         .filter(|line| line.starts_with("//!"))
         .collect();
 
-    // Parse table rows in the Built-In Bank Profiles table (`| ... (`"<id>"`) | `<Maturity>` | ...`).
     let mut documented_rows: Vec<(String, String)> = Vec::new();
     for line in &module_doc_lines {
         let stripped = line.trim_start_matches("//!").trim();
@@ -204,7 +194,6 @@ fn doc_check_banks_rustdoc_lists_all_builtin_profiles() {
         if cols.len() < 2 {
             continue;
         }
-        // Extract `"<id>"` from the first column if present (skips header and separator rows).
         if let Some((_, rest)) = cols[0].split_once("(`\"")
             && let Some((id, _)) = rest.split_once("\"`)")
         {
@@ -225,8 +214,84 @@ fn doc_check_banks_rustdoc_lists_all_builtin_profiles() {
 }
 
 #[test]
+fn doc_check_diagnose_readme_help_matches_usage_text() {
+    let readme_path = repo_root().join("crates/diagnose/README.md");
+    let readme = fs::read_to_string(readme_path)
+        .expect("diagnostic CLI README must exist")
+        .replace("\r\n", "\n");
+    let (_, documented, _) = xtask::split_help_block(&readme)
+        .expect("crates/diagnose/README.md must contain a single valid generated help block");
+
+    let expected = usage_text();
+    assert_eq!(
+        documented,
+        expected.replace("\r\n", "\n").trim_end_matches('\n'),
+        "crates/diagnose/README.md generated help block is out of sync; run `cargo xtask update-docs`"
+    );
+}
+
+#[test]
+fn doc_check_diagnose_profile_presets_cover_builtin_profiles() {
+    let help = usage_text();
+    let profile_line = help
+        .lines()
+        .find(|line| line.trim_start().starts_with("--profile "))
+        .expect("fints-diagnose --help must contain a --profile option line");
+    let (_, after_colon) = profile_line
+        .split_once("preset: ")
+        .expect("--profile help line must list presets after 'preset: '");
+    let listed_presets: Vec<&str> = after_colon
+        .split_whitespace()
+        .next()
+        .expect("--profile help line must include pipe-separated preset names")
+        .split('|')
+        .collect();
+    let builtin_ids: Vec<&str> = BUILTIN_PROFILES.iter().map(|p| p.id).collect();
+    assert_eq!(
+        listed_presets, builtin_ids,
+        "fints-diagnose --help --profile preset list must match rs_fints::banks::BUILTIN_PROFILES"
+    );
+
+    for profile in BUILTIN_PROFILES {
+        let cli_args: Vec<String> = [
+            "--blz",
+            "12030000",
+            "--url",
+            "https://fints.example/fints",
+            "--user",
+            "alice",
+            "--product-id",
+            "TESTPROD01",
+            "--profile",
+            profile.id,
+            "diagnose",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let parsed = parse_args_from(&cli_args, |_| None).unwrap_or_else(|e| {
+            panic!(
+                "fints-diagnose --profile {} must parse cleanly: {e}",
+                profile.id
+            )
+        });
+        let ParseOutcome::Run(cli) = parsed else {
+            panic!("expected ParseOutcome::Run for --profile {}", profile.id);
+        };
+        assert_eq!(
+            cli.profile.to_bank_profile(),
+            *profile,
+            "fints-diagnose --profile {} must resolve to rs_fints built-in profile",
+            profile.id
+        );
+    }
+}
+
+#[test]
 fn doc_check_markdown_relative_links_exist() {
-    let files = collect_markdown_files();
+    let root = repo_root();
+    let files = collect_markdown_files(&root);
     for required in [
         "README.md",
         "CONTRIBUTING.md",
@@ -235,8 +300,11 @@ fn doc_check_markdown_relative_links_exist() {
         "docs/architecture.md",
         "docs/sca-and-session-lifecycle.md",
         "docs/troubleshooting.md",
+        "crates/diagnose/README.md",
+        "crates/dummybank/README.md",
+        "crates/xtask/README.md",
     ] {
-        let path = crate_root().join(required);
+        let path = root.join(required);
         assert!(
             files.contains(&path),
             "required documentation file missing: {required}"
@@ -257,7 +325,7 @@ fn doc_check_markdown_relative_links_exist() {
                 continue;
             }
             let resolved = if let Some(repo_rel) = path_part.strip_prefix('/') {
-                crate_root().join(repo_rel)
+                root.join(repo_rel)
             } else {
                 base_dir.join(path_part)
             };
@@ -281,6 +349,7 @@ fn doc_check_markdown_relative_links_exist() {
 
 #[test]
 fn doc_check_no_removed_profile_identifiers_in_docs() {
+    let root = repo_root();
     let removed = [
         "profile_for_blz",
         "sparkasse_fi",
@@ -290,7 +359,7 @@ fn doc_check_no_removed_profile_identifiers_in_docs() {
     ];
 
     let mut hits = Vec::new();
-    for file in collect_markdown_files() {
+    for file in collect_markdown_files(&root) {
         if file.file_name().and_then(|n| n.to_str()) == Some("CHANGELOG.md") {
             continue;
         }
