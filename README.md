@@ -260,7 +260,7 @@ See the [diagnostic CLI guide](crates/diagnose/README.md) for all subcommands, o
 
 ## Development & Testing
 
-The repository includes an in-process synthetic FinTS 3.0 bank server (`crates/dummybank`) for deterministic integration tests with zero external network dependencies.
+The repository includes an in-process synthetic FinTS 3.0 bank server ([`crates/dummybank`](crates/dummybank/README.md)) for deterministic integration tests with zero external network dependencies.
 
 ```bash
 # Formatting & clippy

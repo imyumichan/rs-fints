@@ -1,4 +1,14 @@
 //! Unpublished in-process synthetic FinTS 3.0 dummybank server for `rs-fints`.
+//!
+//! [`DummyBank`] implements [`rs_fints::Transport`] in memory, validating outer and
+//! inner FinTS 3.0 framing, dialog lifecycle, and PIN/TAN rules while serving
+//! configurable BPD/UPD, SCA, balance, and paginated statement fixtures from
+//! [`DummyBankConfig`].
+//!
+//! Inspect captured traffic with [`DummyBank::recorded_requests`] (returning
+//! [`RecordedRequest`] summaries) and verify clean dialog teardown with
+//! [`DummyBank::all_dialogs_ended`]. See `crates/dummybank/README.md` for a
+//! walkthrough and defaults table.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
