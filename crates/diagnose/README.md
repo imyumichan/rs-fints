@@ -75,7 +75,6 @@ FETCH OPTIONS:
   --include-raw                Include Base64-encoded raw statement documents in JSON output
 
 SECRETS & PRIVACY:
-  --pin and --tan CLI flags are intentionally forbidden.
   Supply secrets via FINTS_PIN / FINTS_TAN environment variables or interactive stdin prompt.
   Review user-chosen TAN device names before posting `diagnose` output publicly.
 
@@ -97,7 +96,7 @@ In non-interactive mode, live connections require `FINTS_PIN`. Decoupled approva
 
 ## Credentials and Privacy
 
-The CLI rejects `--pin` and `--tan`. Prefer the interactive PIN prompt over entering a PIN in a shell command: an inline `FINTS_PIN=...` assignment can be saved in shell history, and environment variables can be exposed to local processes or diagnostics. `FINTS_PIN` and `FINTS_TAN` are supported for automation; protect their delivery and environment. If `FINTS_PIN` is already set, it is used instead of prompting. Unlike the PIN prompt, manual TAN input may be echoed by the terminal.
+Prefer the interactive PIN prompt over entering a PIN in a shell command: an inline `FINTS_PIN=...` assignment can be saved in shell history, and environment variables can be exposed to local processes or diagnostics. `FINTS_PIN` and `FINTS_TAN` are supported for automation; protect their delivery and environment. If `FINTS_PIN` is already set, it is used instead of prompting. Unlike the PIN prompt, manual TAN input may be echoed by the terminal.
 
 The default HTTP transport sends the PIN in the FinTS request over HTTPS using `rustls` with certificate verification. It rejects non-HTTPS URLs and blocks redirects. Base64 framing is not encryption. Verify the bank endpoint independently; a compromised machine or a trusted TLS-intercepting proxy can still expose credentials. The PIN is held in process memory while needed, and secret wrappers are zeroized when dropped; this is not a guarantee that every copy is erased.
 

@@ -1,8 +1,6 @@
 //! Zero-dependency CLI argument and environment parser for `fints-diagnose`.
 //!
-//! Global options may appear either before or after the subcommand. Secret flags
-//! (`--pin`, `--tan`) are explicitly rejected so credentials never enter argv, shell
-//! history, or process listings.
+//! Global options may appear either before or after the subcommand.
 
 use std::path::PathBuf;
 
@@ -34,17 +32,6 @@ pub const DEFAULT_MAX_PAGES: usize = 100;
 /// Errors returned while parsing CLI flags or environment variables.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CliError {
-    /// Caller attempted to pass a secret (`--pin` or `--tan`) via CLI arguments.
-    #[error(
-        "passing '{flag}' on the command line is forbidden to keep secrets out of shell history and process listings; use {env_var} or an interactive stdin prompt instead"
-    )]
-    ForbiddenSecretFlag {
-        /// Rejected CLI flag (`--pin` or `--tan`).
-        flag: String,
-        /// Recommended environment variable (`FINTS_PIN` or `FINTS_TAN`).
-        env_var: &'static str,
-    },
-
     /// Required flag or environment variable was omitted.
     #[error("missing required option: {0}")]
     MissingRequired(String),
@@ -271,7 +258,6 @@ pub fn usage_text() -> String {
         "  --include-raw                Include Base64-encoded raw statement documents in JSON output\n",
         "\n",
         "SECRETS & PRIVACY:\n",
-        "  --pin and --tan CLI flags are intentionally forbidden.\n",
         "  Supply secrets via FINTS_PIN / FINTS_TAN environment variables or interactive stdin prompt.\n",
         "  Review user-chosen TAN device names before posting `diagnose` output publicly.\n",
         "\n",
@@ -329,18 +315,6 @@ where
 
         match flag {
             "-h" | "--help" => return Ok(ParseOutcome::Help(usage_text())),
-            "--pin" => {
-                return Err(CliError::ForbiddenSecretFlag {
-                    flag: "--pin".to_owned(),
-                    env_var: "FINTS_PIN",
-                });
-            }
-            "--tan" => {
-                return Err(CliError::ForbiddenSecretFlag {
-                    flag: "--tan".to_owned(),
-                    env_var: "FINTS_TAN",
-                });
-            }
             "--blz" => blz = Some(take_value(args, &mut idx, flag, inline_val)?),
             "--url" => url = Some(take_value(args, &mut idx, flag, inline_val)?),
             "--directory" => directory = Some(take_value(args, &mut idx, flag, inline_val)?),

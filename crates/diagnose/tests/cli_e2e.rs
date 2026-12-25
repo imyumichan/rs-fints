@@ -15,7 +15,7 @@ use fints_diagnose::{
     AccountsReport, BalanceReport, BoxFuture, CliEnvelope, CliError, CliExitCode, Command,
     DEFAULT_MAX_PAGES, DEFAULT_PRODUCT_VERSION, DEFAULT_REPLAY_PRODUCT_ID, DEFAULT_REPLAY_URL,
     DEFAULT_REPLAY_USER, DiagnoseReport, FetchReport, FormatPreference, IoError, OUTPUT_SCHEMA,
-    OutputStatus, ParseOutcome, Prompt, Sleeper, parse_args_from, run_with_env,
+    OutputStatus, ParseOutcome, Prompt, Sleeper, parse_args_from, run_with_env, usage_text,
 };
 use jiff::Timestamp;
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
@@ -275,31 +275,38 @@ fn base_cli_args(subcommand_args: &[&str]) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn rejects_pin_and_tan_cli_flags_in_text_and_json_modes_without_echoing_secret() {
-    let forbidden_cases = [
+async fn unknown_flags_reject_without_echoing_inline_or_following_values_in_text_and_json_modes() {
+    let cases: &[(&[&str], &str, &str)] = &[
         (
-            vec!["diagnose", "--pin", "TopSecretPin99"],
+            &["diagnose", "--pin", "TopSecretPin99"],
             "TopSecretPin99",
             "--pin",
         ),
         (
-            vec!["diagnose", "--pin=TopSecretPin99"],
+            &["diagnose", "--pin=TopSecretPin99"],
             "TopSecretPin99",
             "--pin",
         ),
-        (vec!["diagnose", "--tan", "654321"], "654321", "--tan"),
-        (vec!["diagnose", "--tan=654321"], "654321", "--tan"),
+        (&["diagnose", "--tan", "654321"], "654321", "--tan"),
+        (&["diagnose", "--tan=654321"], "654321", "--tan"),
     ];
 
     let sleeper = RecordingSleeper::default();
-    for (raw_args, secret, flag_name) in forbidden_cases {
+    for &(raw_args, secret, flag_name) in cases {
+        let raw = args(raw_args);
+        assert_eq!(
+            parse_args_from(&raw, empty_env),
+            Err(CliError::UnknownFlag(flag_name.to_owned()))
+        );
+        let expected_phrase = format!("unknown option: '{flag_name}'");
+
         // Plain-text mode
         let mut prompt = MockPrompt::default();
-        let text_out = run_with_env(&args(&raw_args), empty_env, None, &mut prompt, &sleeper).await;
+        let text_out = run_with_env(&raw, empty_env, None, &mut prompt, &sleeper).await;
         assert_eq!(text_out.exit_code, CliExitCode::Error);
         assert!(
-            text_out.stdout.contains(flag_name),
-            "expected text error to mention {flag_name}, got: {}",
+            text_out.stdout.contains(&expected_phrase),
+            "expected text error to contain {expected_phrase:?}, got: {}",
             text_out.stdout
         );
         assert!(
@@ -308,7 +315,7 @@ async fn rejects_pin_and_tan_cli_flags_in_text_and_json_modes_without_echoing_se
         );
 
         // JSON mode
-        let mut json_args = args(&raw_args);
+        let mut json_args = raw;
         json_args.push("--json".to_owned());
         let json_out = run_with_env(&json_args, empty_env, None, &mut prompt, &sleeper).await;
         assert_eq!(json_out.exit_code, CliExitCode::Error);
@@ -322,7 +329,7 @@ async fn rejects_pin_and_tan_cli_flags_in_text_and_json_modes_without_echoing_se
         assert_eq!(env.status, OutputStatus::Error);
         let err = env.error.unwrap();
         assert_eq!(err.kind, "cli_error");
-        assert!(err.message.contains(flag_name));
+        assert!(err.message.contains(&expected_phrase));
     }
 }
 
@@ -439,6 +446,16 @@ async fn validates_invalid_flags_dates_max_pages_and_help_exit_zero() {
         assert!(out.stdout.contains("COMMANDS:"));
         assert!(out.stdout.contains("EXIT CODES:"));
     }
+
+    let usage = usage_text();
+    assert!(usage.contains("FINTS_PIN"));
+    assert!(usage.contains("FINTS_TAN"));
+    assert!(
+        usage
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .all(|token| token != "--pin" && token != "--tan"),
+        "usage_text() must not mention --pin or --tan"
+    );
 
     // Invalid flag / missing subcommand / invalid dates / from > to / max-pages 0
     assert!(matches!(
