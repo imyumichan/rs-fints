@@ -85,8 +85,10 @@ cargo clippy -p rs-fints --no-default-features -- -D warnings
 cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# 3. Pure-Rust TLS check (entire workspace)
+# 3. Pure-Rust TLS & dependency policy checks (entire workspace)
 ! cargo tree --workspace --all-features | grep -E '\b(openssl|openssl-sys|native-tls)\b'
+# Optional locally (enforced in CI via deny.toml; requires `cargo install cargo-deny`):
+cargo deny check --all-features
 
 # 4. Functional tests (core library + auxiliary crates)
 cargo test -p rs-fints --lib --tests --no-default-features -- --skip doc_check_

@@ -51,6 +51,12 @@ jobs:
             exit 1
           fi
 
+      - name: Enforce deny.toml policies (licenses, bans, sources, advisories)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+
   test:
     name: "Core: Test (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
