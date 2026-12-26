@@ -1,0 +1,90 @@
+name: Bank Compatibility Report
+description: Report a live read-only test result (working or failing) against a German FinTS 3.0 bank
+title: "[Bank] <Bank Name> (<BLZ>)"
+labels: ["bank-compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping expand live German bank coverage for `rs-fints`!
+
+        **Safety & Privacy Reminders:**
+        - `rs-fints` is strictly read-only (`DialogCore` blocks non-read-only segments before network I/O).
+        - **Never** paste PINs, TANs, raw FinTS logs, IBANs, account numbers, balances, or unmasked traces.
+        - Use your own existing DK-registered Product ID; **do not** submit throwaway DK registrations named `rs-fints`.
+
+  - type: input
+    id: bank
+    attributes:
+      label: Bank Name & Backend Family
+      placeholder: "e.g., GLS Bank (Atruvia), ING-DiBa, Sparkasse KölnBonn (Finanz Informatik)"
+    validations:
+      required: true
+
+  - type: input
+    id: blz
+    attributes:
+      label: BLZ (8-digit German Bankleitzahl)
+      placeholder: "e.g., 43060967"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Bank Profile Used
+      options:
+        - default (default_profile)
+        - ing
+        - consorsbank
+        - dkb
+        - Custom BankProfile / Quirk
+    validations:
+      required: true
+
+  - type: input
+    id: tan_method
+    attributes:
+      label: TAN / SCA Method Tested
+      description: Security function code and flow (e.g., 921 decoupled pushTAN, photoTAN/QR, chipTAN flicker, 999 PIN-only, 3076 exemption)
+      placeholder: "e.g., 921 decoupled pushTAN (HKTAN:7 process S)"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: operations
+    attributes:
+      label: Operations Verified Successfully
+      options:
+        - label: Synchronisation (`HKSYN`) & BPD/UPD
+        - label: TAN media discovery (`HKTAB`)
+        - label: Dialog open & Login SCA (`open`)
+        - label: Account discovery (`HIUPD` / `HKSPA`)
+        - label: Account balances (`HKSAL`)
+        - label: Transactions via CAMT.052 (`HKCAZ`)
+        - label: Transactions via MT940 (`HKKAZ`)
+        - label: Offline trace replay (`fints-diagnose --replay`)
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Observations, Return Codes, or Failure Details
+      description: Share sanitized `fints-diagnose diagnose` output, return codes (`3xxx` / `9xxx`), or bank-specific quirks observed.
+      placeholder: |
+        - `rs-fints` commit or version:
+        - Summary of what worked / what failed:
+        - Relevant return codes / sanitized `fints-diagnose` output:
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: Privacy & Registration Checklist
+      options:
+        - label: I confirmed this report (and any attached masked trace) contains NO PIN, TAN, user ID, IBAN, account number, personal name, or financial amounts.
+          required: true
+        - label: I inspected any user-chosen TAN device names (e.g. "Max's iPhone") and bank free-text notices before posting.
+          required: true
+        - label: I used my own authorized Product ID (not a throwaway registration named `rs-fints`).
+          required: true
