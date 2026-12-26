@@ -8,5 +8,5 @@ publish = false
 description = "Internal workspace maintenance tasks for rs-fints"
 
 [dependencies]
-fints-diagnose = { version = "0.1.0", path = "../diagnose", default-features = false }
-rs-fints = { version = "0.1.0", path = "../..", default-features = false }
+fints-diagnose = { path = "../diagnose", default-features = false }
+rs-fints = { path = "../..", default-features = false }

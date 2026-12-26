@@ -20,6 +20,8 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Allow path-only workspace dev/unpublished deps while still denying external "*" wildcards and publishable non-dev path deps.
+allow-wildcard-paths = true
 deny = [
     { crate = "openssl", reason = "Pure-Rust TLS via rustls is required; OpenSSL is forbidden." },
     { crate = "openssl-sys", reason = "Pure-Rust TLS via rustls is required; OpenSSL is forbidden." },

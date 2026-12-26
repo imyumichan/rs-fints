@@ -47,5 +47,6 @@ zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 proptest = "1"
-dummybank = { version = "0.1.0", path = "crates/dummybank" }
+# Path-only dev-dependency so Cargo strips it on `cargo package` / `cargo publish` (RFC 2052).
+dummybank = { path = "crates/dummybank" }
 tokio = { version = "1", features = ["macros", "rt", "net", "io-util"] }
