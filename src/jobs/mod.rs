@@ -613,6 +613,10 @@ impl Dialog {
     ///
     /// Consumes `self` by value so the old [`Dialog`] cannot reuse `message_number`, and drops
     /// the in-memory [`Credentials`] (zeroizing the `Pin`).
+    ///
+    /// Sets [`PausedDialog::expires_at`] as an advisory timestamp derived strictly from `HIBPA`
+    /// `min_timeout.or(max_timeout)` relative to `last_activity_at` (ignoring
+    /// [`TanChallenge::valid_until`]).
     pub fn freeze(self) -> Result<PausedDialog> {
         if self.core.is_ended() || self.core.dialog_id() == "0" {
             return Err(FinTSError::InvalidState(
@@ -651,7 +655,10 @@ impl Dialog {
     /// [`PausedDialog`] frozen earlier in the same or another process.
     ///
     /// Verifies format tags and requires exact match on `blz`, `url`, and `user_id`
-    /// ([`FinTSError::ThawMismatch`] on any mismatch).
+    /// ([`FinTSError::ThawMismatch`] on any mismatch). Does **not** enforce expiry: callers
+    /// should check both `paused.expires_at` and
+    /// `paused.pending_job.as_ref().and_then(|j| j.challenge().valid_until)` before resuming,
+    /// and handle bank-side `9951` ([`crate::ErrorCategory::TanExpired`]) rejections.
     pub fn thaw(
         paused: PausedDialog,
         client: &BankClient,

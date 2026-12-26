@@ -405,7 +405,13 @@ pub struct PausedDialog {
     pub pending_job: Option<PendingJobState>,
     /// Timestamp of the last completed message exchange on this dialog.
     pub last_activity_at: Timestamp,
-    /// Advisory expiration timestamp derived from bank `HIBPA` timeout metadata, if known.
+    /// Advisory expiration timestamp derived strictly from bank `HIBPA` timeout metadata
+    /// (`min_timeout.or(max_timeout)`) relative to `last_activity_at`, if known.
+    ///
+    /// Ignores [`TanChallenge::valid_until`] and is not enforced by [`crate::Dialog::thaw`].
+    /// Callers should check both `paused.expires_at` and
+    /// `paused.pending_job.as_ref().and_then(|j| j.challenge().valid_until)` before resuming,
+    /// and handle bank-side `9951` ([`crate::ErrorCategory::TanExpired`]) rejections.
     pub expires_at: Option<Timestamp>,
 }
 

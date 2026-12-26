@@ -111,7 +111,7 @@ Stateless web servers, background workers, and mobile apps can suspend an open d
 1. Call `let paused: PausedDialog = dialog.freeze()?;`
    - Consumes `dialog` by value so the old process cannot reuse `next_message_number`.
    - Drops in-memory `Credentials`, zeroizing `Pin`.
-   - Computes an advisory `paused.expires_at` from bank `HIBPA` timeout metadata (`min_timeout` / `max_timeout`).
+   - Computes an advisory `paused.expires_at` strictly from bank `HIBPA` timeout metadata (`min_timeout.or(max_timeout)`) relative to `last_activity_at` — it does **not** incorporate `TanChallenge::valid_until`.
    - Preserves `Dialog::accounts()` (including `HKSPA`-enriched and dialog-only UPD v0 accounts) and any mid-pagination `PendingTransactionsState` (already-fetched pages and seen touchdown tokens).
    - Never serializes UPD v0 wire data into `paused.session_state.upd_wire`.
 2. Serialize with `paused.to_json()?`, encrypt + authenticate the blob (AEAD / HMAC bound to user and tenant ID), and store it in your session store (Redis, database, keychain).
@@ -129,7 +129,7 @@ Stateless web servers, background workers, and mobile apps can suspend an open d
        Ok((dialog, pending))
    }
    ```
-   - `Dialog::thaw` rejects mismatched `blz`, `url`, or `user_id` with `FinTSError::ThawMismatch`.
+   - `Dialog::thaw` rejects mismatched `blz`, `url`, or `user_id` with `FinTSError::ThawMismatch`. It does **not** enforce expiry: callers should check both `paused.expires_at` and `paused.pending_job.as_ref().and_then(|j| j.challenge().valid_until)` before resuming, and still handle bank-side `9951` (`ErrorCategory::TanExpired`) rejections.
    - `pending` is `Option<PendingResume>` (`Open`, `SepaAccounts`, `Balance`, or `Transactions`), carrying the exact typed `Resume<T>` token needed for `submit_tan`, `poll`, or `cancel`. `PendingResume::TanMedia` (and `PendingJobState::TanMedia`) is reserved: `fetch_tan_media` currently does not pause for interactive TAN and instead returns `FinTSError::UnsupportedOperation` if a bank challenges `HKTAB`.
 
 ### Security Contract for Persisted State
