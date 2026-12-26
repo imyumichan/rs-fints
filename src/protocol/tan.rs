@@ -102,9 +102,10 @@ pub struct TanChallenge {
 /// 1. If `sec_func` is `"999"` (PIN-only) → always `false`.
 /// 2. For dialog initialization (`"HKIDN"`):
 ///    - If `profile.init_mode` is [`InitMode::DirectPinOnly`] → `false`.
-///    - Else if `profile.tan_overrides` explicitly specifies `HKIDN` → honor override
-///      (requiring negotiated `HKTAN >= 6` for `Always`).
-///    - Else → `true` when BPD advertises `HKTAN >= 6`.
+///    - If `profile.tan_overrides` sets `"HKIDN"` to [`TanOverride::Never`] → `false`.
+///    - Otherwise (`Some(TanOverride::Always)` or `None`) → `true` only when BPD
+///      advertises `HKTAN >= 6` (`open()` negotiates the `HKTAN` version per selected
+///      [`SecurityFunction`]).
 /// 3. For business orders (`HKSAL`, `HKCAZ`, `HKKAZ`, `HKSPA`, ...):
 ///    - Check `profile.tan_overrides` → else `session.tan_required_learned`
 ///      → else `bpd.tan_required_by_hipins(order_code)` (default `false`).

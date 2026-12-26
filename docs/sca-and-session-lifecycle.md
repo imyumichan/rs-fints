@@ -36,8 +36,8 @@ For every dialog init or business order, `rs-fints` decides whether to attach `H
 1. **PIN-only (`"999"`):** never attaches `HKTAN`.
 2. **Dialog init (`HKIDN`):**
    - `InitMode::DirectPinOnly` (e.g., the opt-in `ing` preset) → never attaches `HKTAN`. With `"999"` (as in `ing`), the whole dialog is PIN-only, so rule 1 also applies to every business order.
-   - Explicit `BankProfile::tan_overrides` for `"HKIDN"` → honored.
-   - Otherwise → attaches `HKTAN:4` whenever BPD advertises `HKTAN >= 6`.
+   - `BankProfile::tan_overrides` for `"HKIDN"` set to `TanOverride::Never` → suppresses `HKTAN`.
+   - `TanOverride::Always` or no override → attaches `HKTAN` process `4` only when BPD advertises `HKTAN >= 6`; `open()` negotiates the `HKTAN` version per selected `SecurityFunction` (and returns `FinTSError::NoBpd` when cached BPD is missing).
 3. **Business orders (`HKSAL`, `HKCAZ`, `HKKAZ`, `HKSPA`):**
    1. `BankProfile::tan_overrides` (e.g., the opt-in `consorsbank` preset forces `HKTAN` on `HKSAL`/`HKKAZ`).
    2. `SessionState::tan_required_learned` (order codes learned from prior `9075` responses).
