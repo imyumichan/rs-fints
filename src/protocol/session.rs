@@ -281,7 +281,10 @@ pub enum PendingJobState {
         /// Active TAN continuation metadata.
         tan: PendingTanMeta,
     },
-    /// TAN media discovery (`HKTAB`) awaiting SCA completion.
+    /// Reserved for TAN media discovery (`HKTAB`) awaiting SCA completion.
+    ///
+    /// Currently unreachable: [`crate::fetch_tan_media`] does not pause for interactive TAN
+    /// and instead returns [`FinTSError::UnsupportedOperation`] if a bank challenges `HKTAB`.
     TanMedia {
         /// Active TAN continuation metadata.
         tan: PendingTanMeta,

@@ -120,7 +120,7 @@ Stateless web servers, background workers, and mobile apps can suspend an open d
    let (mut dialog, pending) = Dialog::thaw(paused, &client, &creds)?;
    ```
    - `Dialog::thaw` rejects mismatched `blz`, `url`, or `user_id` with `FinTSError::ThawMismatch`.
-   - `pending` is `Option<PendingResume>` (`Open`, `TanMedia`, `SepaAccounts`, `Balance`, or `Transactions`), carrying the exact typed `Resume<T>` token needed for `submit_tan`, `poll`, or `cancel`.
+   - `pending` is `Option<PendingResume>` (`Open`, `SepaAccounts`, `Balance`, or `Transactions`), carrying the exact typed `Resume<T>` token needed for `submit_tan`, `poll`, or `cancel`. `PendingResume::TanMedia` (and `PendingJobState::TanMedia`) is reserved: `fetch_tan_media` currently does not pause for interactive TAN and instead returns `FinTSError::UnsupportedOperation` if a bank challenges `HKTAB`.
 
 ### Security Contract for Persisted State
 

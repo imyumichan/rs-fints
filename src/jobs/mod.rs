@@ -132,7 +132,11 @@ impl<T> fmt::Debug for Resume<T> {
 pub enum PendingResume {
     /// Paused dialog initialization (`open`).
     Open(Resume<Opened>),
-    /// Paused TAN media discovery (`HKTAB`).
+    /// Reserved for paused TAN media discovery (`HKTAB`).
+    ///
+    /// Currently unreachable: [`crate::fetch_tan_media`] does not pause for interactive TAN
+    /// and instead returns [`FinTSError::UnsupportedOperation`] if a bank challenges `HKTAB`,
+    /// so nothing currently constructs [`PendingJobState::TanMedia`].
     TanMedia(Resume<Vec<TanMedium>>),
     /// Paused SEPA account discovery (`HKSPA`).
     SepaAccounts(Resume<Vec<Account>>),

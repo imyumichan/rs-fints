@@ -286,6 +286,11 @@ pub async fn open(
 ///
 /// Sends `HKIDN` + `HKVVB` + `HKTAB` (+ `HKTAN` process `4` with `order_code = "HKTAB"` and
 /// **no** `tan_medium_name` in DE 11, per FinTS 3.0 PIN/TAN specification).
+///
+/// Currently does not pause for interactive TAN challenges: if the bank responds to `HKTAB`
+/// with a non-exempt `0030`/`3955` challenge, this function closes the temporary dialog and
+/// returns [`FinTSError::UnsupportedOperation`] (leaving [`crate::PendingResume::TanMedia`]
+/// and [`PendingJobState::TanMedia`] reserved).
 pub async fn fetch_tan_media(
     client: &BankClient,
     creds: &Credentials,
