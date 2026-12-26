@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use dummybank::{DummyBank, DummyBankConfig, LoginScaMode, build_matrix_hhduc};
 use jiff::Timestamp;
-use rs_fints::banks::{BankProfile, consorsbank, ing};
+use rs_fints::banks::{BankProfile, consorsbank, default_profile, ing};
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
     BankClient, BankConfig, Blz, BoxFuture, CancelOutcome, Clock, Credentials, Dialog,
     ErrorCategory, FinTSError, OrderKind, PausedDialog, PendingResume, Pin, ProductId,
-    ProductVersion, SecurityFunction, SessionState, Step, Tan, TanMedia, Transport, TransportError,
-    UserId, fetch_tan_media, open, synchronise,
+    ProductVersion, SecurityFunction, SessionState, Step, Tan, TanMedia, TanOverride, Transport,
+    TransportError, UserId, fetch_tan_media, open, synchronise,
 };
 
 struct FakeClock(AtomicI64);
@@ -1043,4 +1043,78 @@ async fn synchronise_sends_zero_hkvvb_versions_when_wire_caches_are_none() {
     );
     assert!(resynced.upd_wire.is_some());
     assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn open_returns_no_bpd_for_two_step_tan_without_cached_bpd_but_allows_pin_only() {
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_login_sca(LoginScaMode::Exempt),
+    ));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client(
+        Arc::clone(&bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        Arc::clone(&clock),
+    );
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    // 1. Two-step TAN method without cached BPD fails with NoBpd before any network exchange.
+    let mut unsynced_two_step =
+        SessionState::new(Blz::new("12030000").unwrap(), creds.user_id.clone());
+    unsynced_two_step.tan_method = Some(SecurityFunction::new("921").unwrap());
+
+    let err = open(&client, &creds, &unsynced_two_step).await.unwrap_err();
+    assert!(matches!(err, FinTSError::NoBpd));
+    assert!(bank.recorded_requests().is_empty());
+
+    // 2. PIN-only (999 / default None) without cached BPD succeeds.
+    let unsynced_pin_only =
+        SessionState::new(Blz::new("12030000").unwrap(), creds.user_id.clone());
+    let (pin_dialog, pin_step) = open(&client, &creds, &unsynced_pin_only).await.unwrap();
+    assert!(matches!(pin_step, Step::Done(_)));
+    pin_dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+
+    // 3. DirectPinOnly profile (e.g. opt-in `ing` preset) without cached BPD also succeeds,
+    //    even if `state.tan_method` holds a two-step code.
+    let ing_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_login_sca(LoginScaMode::Exempt),
+    ));
+    let ing_client = make_client_with_profile(
+        Arc::clone(&ing_bank),
+        "50010517",
+        "https://dummybank.invalid/fints",
+        Arc::clone(&clock),
+        Some(ing()),
+    );
+    let mut ing_state = SessionState::new(Blz::new("50010517").unwrap(), creds.user_id.clone());
+    ing_state.tan_method = Some(SecurityFunction::new("921").unwrap());
+    let (ing_dialog, ing_step) = open(&ing_client, &creds, &ing_state).await.unwrap();
+    assert!(matches!(ing_step, Step::Done(_)));
+    ing_dialog.end().await.unwrap();
+    assert!(ing_bank.all_dialogs_ended());
+
+    // 4. Explicit HKIDN TanOverride::Never suppresses HKTAN and succeeds without cached BPD.
+    let no_hkidn_tan_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_login_sca(LoginScaMode::Exempt),
+    ));
+    let no_hkidn_tan_profile = BankProfile {
+        id: "no-hkidn-tan",
+        tan_overrides: &[("HKIDN", TanOverride::Never)],
+        ..default_profile()
+    };
+    let no_hkidn_tan_client = make_client_with_profile(
+        Arc::clone(&no_hkidn_tan_bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+        Some(no_hkidn_tan_profile),
+    );
+    let (override_dialog, override_step) = open(&no_hkidn_tan_client, &creds, &unsynced_two_step)
+        .await
+        .unwrap();
+    assert!(matches!(override_step, Step::Done(_)));
+    override_dialog.end().await.unwrap();
+    assert!(no_hkidn_tan_bank.all_dialogs_ended());
 }

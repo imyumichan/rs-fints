@@ -3,7 +3,7 @@
 
 use jiff::Timestamp;
 
-use crate::banks::InitMode;
+use crate::banks::{InitMode, TanOverride};
 use crate::error::{FinTSError, OrderKind, Result};
 use crate::jobs::{Completed, Dialog, Resume, Step};
 use crate::protocol::params::{Bpd, TanMedium, Upd, accounts_from_upd};
@@ -141,6 +141,14 @@ pub async fn open(
             .clone()
             .unwrap_or_else(SecurityFunction::pin_only),
     };
+
+    if !sec_func.is_pin_only()
+        && !matches!(client.profile().init_mode, InitMode::DirectPinOnly { .. })
+        && client.profile().tan_override_for("HKIDN") != Some(TanOverride::Never)
+        && cached_bpd.is_none()
+    {
+        return Err(FinTSError::NoBpd);
+    }
 
     let wire_customer_id = client
         .profile()
