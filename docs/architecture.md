@@ -6,6 +6,7 @@
 
 ```mermaid
 flowchart TB
+    ROOT["Crate Root: Public API & Feature Gates (src/lib.rs)"]
     L3J["Layer 3b: High-Level Jobs & Dialog (src/jobs/)"]
     L3P["Layer 3a: Protocol Core, BPD/UPD, Session & TAN Engine (src/protocol/)"]
     L4["Layer 4: Exact-Decimal Statement Parsers (src/formats/)"]
@@ -13,7 +14,9 @@ flowchart TB
     L5["Layer 5: Bank Profiles, QuirkPipeline, Return Codes & Errors (src/banks/, src/return_code.rs, src/error.rs)"]
     L1["Layer 1: FinTS 3.0 Wire Codec & PIN/TAN Envelope (src/wire/)"]
     L6["Layer 6: Transport, Secrets & Masked Trace Recorder (src/transport.rs, src/secret.rs, src/trace.rs)"]
+    TYPES["Shared Domain Types (src/types.rs)"]
 
+    ROOT --> L3J
     L3J --> L3P
     L3J --> L4
     L3J --> L2
@@ -22,10 +25,17 @@ flowchart TB
     L3P --> L1
     L3P --> L6
     L2 --> L1
+    L1 --> L5
     L1 --> L6
+    L1 --> TYPES
 ```
 
 ## Layer-by-Layer Responsibilities
+
+### Crate Root & Shared Domain Types (`src/lib.rs`, `src/types.rs`)
+
+- **Crate Root (`src/lib.rs`):** Enforces crate-wide safety lints (`#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`, `#![warn(missing_docs)]`), defines Cargo feature gates (`http`, `trace`, `tooling`), re-exports the public API surface, and compiles external Markdown guide doctests under `#[cfg(doctest)]`.
+- **Shared Domain Types (`src/types.rs`):** Cross-cutting validated value types (`Blz`, `Iban`, `Bic`, `Currency`, `Money`, `DateRange`, `UserId`, `SystemId`, `SecurityFunction`, `ProductId`, `ProductVersion`, `Account`, `AccountKey`, `AccountCapabilities`, `Credentials`, `Clock`, `SystemClock`) used across all six layers, including Layer 1's envelope builder.
 
 ### Layer 1: Wire Codec & PIN/TAN Envelope (`src/wire/`)
 
@@ -33,11 +43,11 @@ Exposed publicly only under the `tooling` feature (with `WireError` re-exported 
 
 - **Tokenizer & Serializer (`src/wire/mod.rs`):** Implements the FinTS 3.0 grammar (`'` segment terminator, `+` data element delimiter, `:` DEG component delimiter, `?` escape marker, `@<len>@<bytes>` binary payloads). Rejects invalid escapes, out-of-bounds binary lengths, and non-ISO-8859-1 outgoing characters. Automatically trims trailing empty DEs/DEGs per Formals H.1.5.
 - **Character Encoding (`src/wire/encoding.rs`):** Strict ISO-8859-1 encoding for outgoing wire segments; lossless ISO-8859-1 decoding; UTF-8-with-Windows-1252-fallback decoding (`decode_bank_text`) for bank free-text notices and MT940 payloads.
-- **PIN/TAN Envelope (`src/wire/envelope.rs`):** Frames outgoing business segments into `HNHBK:1:3` → `HNVSK:998:3` → `HNVSD:999:1` (`HNSHK:2:4`, business segments `3..=K`, `HNSHA:<K+1>:2`) → `HNHBS:<K+2>:1`, backpatching the exact 12-digit zero-padded `HNHBK` byte length. Wraps inner plaintext and outer wire buffers in `zeroize::Zeroizing<Vec<u8>>` so PIN/TAN bytes are wiped on drop.
+- **PIN/TAN Envelope (`src/wire/envelope.rs`):** Frames outgoing business segments into `HNHBK:1:3` → `HNVSK:998:3` → `HNVSD:999:1` (`HNSHK:2:4`, business segments `3..=K`, `HNSHA:<K+1>:2`) → `HNHBS:<K+2>:1`, backpatching the exact 12-digit zero-padded `HNHBK` byte length. Wraps inner plaintext and outer wire buffers in `zeroize::Zeroizing<Vec<u8>>` so PIN/TAN bytes are wiped on drop. Depends on `src/error.rs` (`FinTSError`, `Result`), `src/types.rs` (`Blz`, `SecurityFunction`, `SystemId`, `UserId`), and `src/secret.rs` (`Pin`, `Tan`).
 
 ### Layer 2: Typed Segment Codecs (`src/segments/`)
 
-Exposed publicly under `tooling`; selected output types (`AccountBalance`, `BalanceEntry`, `TanMedia`, `TanProcess`, `SepaAccount`) are re-exported at crate root.
+Exposed publicly under `tooling`; selected output types (`AccountBalance`, `BalanceEntry`, `TanMedia`, `TanMedium`, `TanProcess`, `SepaAccount`) are re-exported at crate root.
 
 - Implements encoders/decoders for dialog (`HKIDN`, `HKVVB`, `HKSYN`, `HISYN`, `HKEND`), parameter (`HIBPA`, `HIKOM`, `HIPINS`, `HITANS:5–7`, `HIUPA`, `HIUPD`, `HISPAS`, `HISALS`, `HICAZS`, `HIKAZS`, `HITABS`), TAN (`HKTAN:6–7`, `HITAN:6–7`, `HKTAB:4–5`, `HITAB:4–5`, `HHD_UC`), balance (`HKSAL:5–7`, `HISAL:5–7`), and SEPA/statement (`HKSPA`/`HISPA`, `HKCAZ:1`/`HICAZ:1`, `HKKAZ:5–7`/`HIKAZ:5–7`) segments.
 - Uses a **"parse what you can, keep the rest"** pattern (`ParsedSegment<T>`) for non-critical BPD extensions so unknown bank segments never break dialog initialization, while failing closed on malformed financial fields (balances, dates, currencies, return codes).

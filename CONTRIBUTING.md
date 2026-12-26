@@ -12,6 +12,8 @@ Thank you for contributing to `rs-fints`. This guide covers local setup, coding 
 ```text
 rs-fints/
 ├── src/                  # Core library crate
+│   ├── lib.rs            # Crate root: public API re-exports, feature gates, and Markdown doctests
+│   ├── types.rs          # Shared validated domain types (Blz, Iban, Bic, Money, Account, Credentials, Clock)
 │   ├── wire/             # Layer 1: FinTS 3.0 tokenizer, serializer, ISO-8859-1/CP1252, PIN/TAN envelope
 │   ├── segments/         # Layer 2: Typed FinTS segment codecs
 │   ├── protocol/         # Layer 3: BankClient, DialogCore, BPD/UPD, SessionState, TAN decision engine
