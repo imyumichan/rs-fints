@@ -113,6 +113,64 @@ cargo test --workspace --all-features --tests doc_check_
 - **Masked trace replay (`trace` feature):** When fixing a real-bank parsing or protocol bug, capture a structurally masked trace via `RecordingTransport`, manually inspect the JSON (and Base64 payloads if needed) for any unexpected bank-specific PII before sharing or committing, and add an offline regression test using `ReplayTransport::from_json` (asserting `replay.remaining() == 0`). Note that `RecordingTransport` only records completed transport responses (not HTTP/TLS/network errors), and offline replay verifies protocol flow, canonical request structure, and statement parser structure — not exact financial arithmetic or live bank acceptance.
 - **Property/fuzz tests (`proptest`):** Add property tests for wire tokenization, statement parsers, and trace masking edge cases (UTF-8 boundaries, escape sequences, malformed binary lengths).
 
+## Testing with Your Bank
+
+Real German FinTS 3.0 servers vary across banking backends in ways the specification does not always capture. Live read-only test reports — both working confirmations and failure reports — are one of the most valuable contributions you can make.
+
+Reports are especially welcome for bank backends that are not yet live-verified, including:
+
+- **Atruvia** (Volks- und Raiffeisenbanken, GLS Bank, Sparda-Banken, PSD Banken)
+- **ING-DiBa** (including testing the opt-in `ing` preset)
+- **Consorsbank** (including testing the opt-in `consorsbank` preset)
+- **DKB** (including cross-fetch stability checks for the opt-in `dkb` preset)
+- **Sparkassen** (Finanz Informatik), **Commerzbank**, and **HypoVereinsbank**
+
+### Safety & Prerequisites
+
+- **Strictly read-only:** `rs-fints` contains no payment or state-changing segments, and `DialogCore` enforces a wire-level read-only segment allowlist (`FinTSError::ReadOnlyViolation`) before network I/O.
+- **Product ID policy:** `rs-fints` does not ship a FinTS Product ID. Only run live tests if you already have an authorized DK-registered Product ID (for example, for your own application or script) or your bank permits testing without one. Please **do not** file throwaway DK product registrations named `rs-fints`.
+
+### How to Run a Read-Only Bank Probe
+
+Use the workspace [`fints-diagnose`](crates/diagnose/README.md) CLI from the `rs-fints/` directory (it prompts for your PIN without echoing it on a terminal):
+
+```bash
+# 1. Probe BPD/UPD capabilities, TAN methods, and dialog open while saving a masked trace (0600 on Unix).
+cargo run -p fints-diagnose -- \
+  --blz <8-DIGIT-BLZ> --url <HTTPS-FINTS-URL> \
+  --user <USER-ID> --product-id <YOUR-PRODUCT-ID> \
+  --trace-out masked-trace.json \
+  diagnose
+
+# 2. Optional: also check accounts, balances, and a short transaction window.
+cargo run -p fints-diagnose -- \
+  --blz <8-DIGIT-BLZ> --url <HTTPS-FINTS-URL> \
+  --user <USER-ID> --product-id <YOUR-PRODUCT-ID> \
+  balance
+
+cargo run -p fints-diagnose -- \
+  --blz <8-DIGIT-BLZ> --url <HTTPS-FINTS-URL> \
+  --user <USER-ID> --product-id <YOUR-PRODUCT-ID> \
+  fetch --from 2026-12-01 --to 2026-12-26
+
+# 3. Verify any saved masked trace replays cleanly offline without credentials.
+cargo run -p fints-diagnose -- \
+  --blz <8-DIGIT-BLZ> --replay masked-trace.json diagnose
+```
+
+### Privacy Check & Submitting Your Report
+
+Before sharing anything publicly, inspect both the terminal output and any `masked-trace.json` file (see [docs/troubleshooting.md](docs/troubleshooting.md) for trace masking details):
+
+- Confirm **no** PIN, TAN, user ID, IBAN, account number, personal name, or financial amounts remain.
+- Review user-chosen **TAN device names** (such as `"Max's iPhone"`) and **bank free-text notices**, and redact them manually if they identify you.
+- Do not intentionally test wrong PINs or wrong TANs against a real account (repeated failures can lock your online banking access).
+
+Open a [Bank Compatibility Report](.github/ISSUE_TEMPLATE/bank-compatibility.yml) issue in either tier:
+
+1. **Summary report (no trace file):** Bank name and BLZ, profile used, TAN/SCA method, which operations succeeded or failed, and sanitized `fints-diagnose diagnose` output / return codes.
+2. **Reviewed masked trace (for offline CI replay):** Attach a manually inspected `masked-trace.json` that passes `--replay`. Promoting a built-in `BankProfile` from `ProfileMaturity::Provisional` to `ProfileMaturity::Verified` requires a reviewed offline replay fixture in CI.
+
 ## Commit Message Style
 
 - Keep one logical change per commit.
