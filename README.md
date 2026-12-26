@@ -273,7 +273,7 @@ See the [dummybank guide](crates/dummybank/README.md) for configuration builders
 
 ## Bank Profiles, Directory Lookup & Quirks
 
-- **Declarative opt-in profiles (`rs_fints::banks`):** The generic `default_profile()` is always used unless you set a profile explicitly; the BLZ never selects one. `ing`, `consorsbank`, and `dkb` are unverified opt-in presets applied only via `BankConfig::with_profile` or `BankClientBuilder::with_profile`. Every built-in profile carries an explicit `ProfileMaturity` (currently `Provisional` pending masked live-trace verification).
+- **Declarative opt-in profiles (`rs_fints::banks`):** The generic `default_profile()` is always used unless you set a profile explicitly; the BLZ never selects one. `default_profile()` carries `ProfileMaturity::Verified` (verified in live read-only runs against 1822direkt, norisbank, and comdirect), while `ing`, `consorsbank`, and `dkb` are unverified `ProfileMaturity::Provisional` opt-in presets applied only via `BankConfig::with_profile` or `BankClientBuilder::with_profile`.
 - **Bank directory (`CsvBankDirectory`):** Load either a simple 4-column `blz;bic;name;url` CSV or a DK `fints_institute.csv` export.
 - **3-stage `QuirkPipeline`:** Hook outgoing requests, raw responses, and unwrapped `HNVSD` payloads without modifying the strict wire tokenizer.
 

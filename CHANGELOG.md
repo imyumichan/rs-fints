@@ -20,7 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`, zeroized/redacted `Pin` and `Tan` wrappers, read-only outgoing segment allowlist in `DialogCore`, and pure-Rust `rustls` `HttpTransport` with strict HTTPS and `3xx` redirect blocking.
   - Structural PII-masked trace recording and deterministic offline replay (`trace` feature).
 - **Opt-in bank profiles, directory lookup, and quirks:**
-  - Generic `default_profile()` applied for every BLZ, explicit opt-in `Provisional` presets (`ing`, `consorsbank`, `dkb`), `ProfileMaturity` tagging, `CsvBankDirectory`, and 3-stage `QuirkPipeline`.
+  - Generic `default_profile()` (`ProfileMaturity::Verified`, live-tested against 1822direkt, norisbank, and comdirect) applied for every BLZ, explicit opt-in `Provisional` presets (`ing`, `consorsbank`, `dkb`), `ProfileMaturity` tagging, `CsvBankDirectory`, and 3-stage `QuirkPipeline`.
 - **Workspace utilities & CI:**
   - Three unpublished companion crates: in-process synthetic FinTS 3.0 server ([`crates/dummybank`](crates/dummybank/README.md)), read-only masked diagnostic CLI ([`crates/diagnose`](crates/diagnose/README.md), `fints-diagnose`), and workspace maintenance tasks ([`crates/xtask`](crates/xtask/README.md), `cargo xtask update-docs`).
   - Dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).

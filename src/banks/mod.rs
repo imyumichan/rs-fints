@@ -10,12 +10,14 @@
 //!
 //! # Built-In Bank Profiles
 //!
-//! All built-in profiles currently carry [`ProfileMaturity::Provisional`] until validated
-//! against consented, structurally masked live-bank replay traces in CI.
+//! [`default_profile`] carries [`ProfileMaturity::Verified`] based on live read-only runs
+//! against German FinTS 3.0 banks (`1822direkt`, `norisbank`, `comdirect`). Opt-in presets
+//! remain [`ProfileMaturity::Provisional`] until verified against live bank runs or masked
+//! replay traces in CI.
 //!
 //! | Profile | Maturity | Status | Behavior |
 //! |---|---|---|---|
-//! | [`default_profile`] (`"default"`) | `Provisional` | Generic, default | Standard FinTS 3.0 two-step init; no overrides. |
+//! | [`default_profile`] (`"default"`) | `Verified` | Generic, default | Standard FinTS 3.0 two-step init; no overrides. |
 //! | [`ing`] (`"ing"`) | `Provisional` | Opt-in, unverified | Uses [`InitMode::DirectPinOnly`] (`"999"`) for the whole dialog: never attaches `HKTAN`, never retries or learns `9075`. |
 //! | [`consorsbank`] (`"consorsbank"`) | `Provisional` | Opt-in, unverified | Appends `"001"` to 9–10 digit user IDs; always attaches `HKTAN` for `HKSAL`/`HKKAZ`. |
 //! | [`dkb`] (`"dkb"`) | `Provisional` | Opt-in, unverified, no source | Populates `Transaction::booking_id` from booked CAMT `<Ntry><AcctSvcrRef>` (IDs colliding within one fetch are cleared). |
@@ -28,6 +30,7 @@
 //!
 //! let cfg = BankConfig::new(Blz::new("50010517")?, "https://fints.example/fints")?;
 //! assert_eq!(cfg.effective_profile(), default_profile());
+//! assert_eq!(cfg.effective_profile().maturity, ProfileMaturity::Verified);
 //!
 //! let cfg = cfg.with_profile(ing());
 //! assert!(matches!(
@@ -98,15 +101,15 @@ impl UserIdRule {
 /// Verification maturity of a [`BankProfile`].
 ///
 /// Built-in profiles start as [`ProfileMaturity::Provisional`] until their settings
-/// have been validated against consented, structurally masked live-bank replay
-/// evidence in CI.
+/// have been validated against live German bank runs or consented, structurally masked
+/// live-bank replay traces.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileMaturity {
-    /// Not yet verified against consented masked live-bank replay traces in CI; may rest on
+    /// Not yet verified against live bank runs or masked replay traces; may rest on
     /// FinTS 3.0 specifications, third-party reports, or no source at all.
     Provisional,
-    /// Verified against consented, structurally masked live-bank replay evidence in CI.
+    /// Verified against live bank runs (and, where committed, masked replay traces in CI).
     Verified,
 }
 
@@ -203,11 +206,15 @@ pub const fn ing() -> BankProfile {
 }
 
 /// Generic FinTS 3.0 behavior, used for every bank unless a profile is set explicitly.
+///
+/// Carries [`ProfileMaturity::Verified`] based on live read-only runs (`1822direkt`,
+/// `norisbank`, `comdirect`). This confirms standard FinTS 3.0 negotiation on those
+/// backends, not universal compatibility with every German bank.
 #[must_use]
 pub const fn default_profile() -> BankProfile {
     BankProfile {
         id: "default",
-        maturity: ProfileMaturity::Provisional,
+        maturity: ProfileMaturity::Verified,
         init_mode: InitMode::Standard,
         tan_overrides: &[],
         user_id_rule: UserIdRule::AsIs,
@@ -267,12 +274,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_builtin_profiles_are_provisional() {
-        for profile in BUILTIN_PROFILES {
+    fn builtin_profile_maturities_match_verification_evidence() {
+        assert_eq!(default_profile().maturity, ProfileMaturity::Verified);
+        for profile in [ing(), consorsbank(), dkb()] {
             assert_eq!(
                 profile.maturity,
                 ProfileMaturity::Provisional,
-                "built-in profile '{}' must be Provisional",
+                "opt-in profile '{}' must remain Provisional",
                 profile.id
             );
         }

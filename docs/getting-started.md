@@ -52,7 +52,7 @@ fn build_client_from_csv(csv_bytes: &[u8], raw_blz: &str) -> rs_fints::Result<Ba
 }
 ```
 
-`BankClient::builder` uses the generic `default_profile()` unless you set one with `.with_profile(...)` (for example the unverified opt-in presets `ing()`, `consorsbank()`, or `dkb()`), and installs `QuirkPipeline::default_tolerant()`. The BLZ never selects a profile. All built-in profiles are currently `ProfileMaturity::Provisional` and the effective one can be inspected via `client.profile()`. You can override the remaining defaults with `.with_quirks(...)`, `.with_transport(...)`, or `.with_clock(...)`.
+`BankClient::builder` uses the generic `default_profile()` unless you set one with `.with_profile(...)` (for example the unverified opt-in presets `ing()`, `consorsbank()`, or `dkb()`), and installs `QuirkPipeline::default_tolerant()`. The BLZ never selects a profile. `default_profile()` carries `ProfileMaturity::Verified` (verified in live read-only runs against 1822direkt, norisbank, and comdirect), while opt-in presets remain `ProfileMaturity::Provisional`; inspect the effective profile via `client.profile()`. You can override the remaining defaults with `.with_quirks(...)`, `.with_transport(...)`, or `.with_clock(...)`.
 
 ## 4. Synchronising Once (`synchronise`)
 

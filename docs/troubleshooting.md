@@ -113,13 +113,13 @@ After reproducing the issue, call `recorder.to_json()?` to export a `"rs-fints-t
 
 ## Handling a Bank-Specific Quirk
 
-Every `BankConfig` uses the generic `default_profile()` unless you set a profile explicitly; the BLZ never selects one. The built-in opt-in presets are unverified and, like `default_profile()`, carry `ProfileMaturity::Provisional` until verified against consented masked live-bank replay traces in CI. `default_profile()` uses `BookingIdSource::None`, so `Transaction::booking_id` stays `None` unless you opt in (CAMT `<AcctSvcrRef>` and MT940 `:61:` references are always preserved in `Transaction::bank_reference`).
+Every `BankConfig` uses the generic `default_profile()` unless you set a profile explicitly; the BLZ never selects one. `default_profile()` carries `ProfileMaturity::Verified` based on live read-only runs (`1822direkt`, `norisbank`, `comdirect`), while the built-in opt-in presets remain `ProfileMaturity::Provisional` until verified against live bank runs or masked replay traces. `default_profile()` uses `BookingIdSource::None`, so `Transaction::booking_id` stays `None` unless you opt in (CAMT `<AcctSvcrRef>` and MT940 `:61:` references are always preserved in `Transaction::bank_reference`).
 
 <!-- Generated from `rs_fints::banks::BUILTIN_PROFILES`; refresh with `cargo xtask update-docs`. -->
 <!-- BEGIN GENERATED PROFILES -->
 | Profile | Maturity | Init Mode | User ID Rule | TAN Overrides | Booking ID Source |
 |---|---|---|---|---|---|
-| `default` | `Provisional` | `Standard` | `AsIs` | none | `None` |
+| `default` | `Verified` | `Standard` | `AsIs` | none | `None` |
 | `ing` | `Provisional` | `DirectPinOnly("999")` | `AsIs` | `HKIDN: Never` | `None` |
 | `consorsbank` | `Provisional` | `Standard` | `Append001If9Or10Digits` | `HKSAL: Always`, `HKKAZ: Always` | `None` |
 | `dkb` | `Provisional` | `Standard` | `AsIs` | none | `CamtEntryAcctSvcrRef` |

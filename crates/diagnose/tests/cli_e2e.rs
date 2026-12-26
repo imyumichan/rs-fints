@@ -791,7 +791,7 @@ async fn diagnose_full_and_sync_only_emit_capabilities_and_redact_all_pii_canari
 
     let report = parsed.data.unwrap();
     assert_eq!(report.profile.id, "default");
-    assert_eq!(report.profile.maturity, "provisional");
+    assert_eq!(report.profile.maturity, "verified");
     assert!(report.session.has_user_id);
     assert!(report.session.has_system_id);
     assert_eq!(
@@ -878,7 +878,7 @@ async fn diagnose_full_and_sync_only_emit_capabilities_and_redact_all_pii_canari
             "PII/secret canary '{canary}' leaked into diagnose plain-text stdout"
         );
     }
-    assert!(out_text.stdout.contains("maturity: provisional"));
+    assert!(out_text.stdout.contains("maturity: verified"));
     assert!(out_text.stdout.contains("Order Capabilities:"));
     assert!(out_text.stdout.contains("TAN Methods (HITANS x 3920):"));
     assert!(
@@ -988,7 +988,7 @@ async fn diagnose_retains_bpd_and_profile_report_when_open_fails_or_hits_action_
     let report = err_env
         .data
         .expect("DiagnoseReport must be retained when open fails");
-    assert_eq!(report.profile.maturity, "provisional");
+    assert_eq!(report.profile.maturity, "verified");
     assert!(report.capabilities.is_some());
     assert_eq!(report.dialog_open.unwrap().status, "error");
     let err = err_env.error.unwrap();
@@ -2748,7 +2748,7 @@ async fn diagnose_preserves_bpd_and_profile_when_tan_media_discovery_fails_for_r
         .data
         .expect("DiagnoseReport must be retained when required HKTAB fails");
     assert_eq!(req_report.profile.id, "default");
-    assert_eq!(req_report.profile.maturity, "provisional");
+    assert_eq!(req_report.profile.maturity, "verified");
     let req_caps = req_report
         .capabilities
         .expect("BPD capability matrix must be retained when required HKTAB fails");
