@@ -212,12 +212,13 @@ async fn resume_after_user_input(
 
 ## Developer & Testing Tools
 
-The workspace ships two companion crates (`publish = false`) covering both sides of debugging and testing — keeping the published `rs-fints` crate a pure protocol library with zero CLI or test-server dependencies:
+The workspace ships three unpublished companion crates (`publish = false`) covering debugging, testing, and documentation maintenance — keeping the published `rs-fints` crate a pure protocol library with zero CLI, test-server, or maintenance-script dependencies:
 
 | Tool | Role | Use Case | Guide |
 |---|---|---|---|
 | **`fints-diagnose`** (`crates/diagnose`) | Client-side probe & replay CLI | Inspect a real bank's BPD/UPD capabilities, test `accounts`/`balance`/`fetch`, record masked traces, and replay traces offline without credentials | [crates/diagnose/README.md](crates/diagnose/README.md) |
 | **`dummybank`** (`crates/dummybank`) | Server-side synthetic FinTS 3.0 bank | Run deterministic, 100% offline integration tests in memory covering SCA, `9075`/`9370`/`9941`/`9800`, `3040` pagination, and strict wire validation | [crates/dummybank/README.md](crates/dummybank/README.md) |
+| **`xtask`** (`crates/xtask`) | Workspace maintenance tasks | Refresh generated Markdown documentation sections (`cargo xtask update-docs`) and check doc synchronization in CI | [crates/xtask/README.md](crates/xtask/README.md) |
 
 ### Client-Side Debugging: Diagnostic CLI (`fints-diagnose`)
 
@@ -314,6 +315,7 @@ Other German FinTS 3.0 PIN/TAN banks often work out of the box through dynamic B
 - **Tools:**
   - [Diagnostic CLI (`fints-diagnose`)](crates/diagnose/README.md) — client-side bank probing, masked traces, and offline replay
   - [Synthetic Bank (`dummybank`)](crates/dummybank/README.md) — server-side in-process FinTS 3.0 test harness
+  - [Workspace Maintenance (`xtask`)](crates/xtask/README.md) — generated documentation refresh (`cargo xtask update-docs`)
 - **Changelog:** see [CHANGELOG.md](CHANGELOG.md)
 - **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md)
 
