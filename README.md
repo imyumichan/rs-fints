@@ -249,19 +249,23 @@ See the [diagnostic CLI guide](crates/diagnose/README.md) for all subcommands, o
 [`crates/dummybank`](crates/dummybank/README.md) implements `rs_fints::Transport` in memory so you can test dialog flows, SCA transitions (`0030`, `3076`, `3955`/`3956`, `9075`, `9370`, `9941`, `9800`), `freeze`/`thaw`, and multi-page `3040` CAMT/MT940 pagination offline with zero network calls or real bank credentials. It also strictly validates outgoing `HNHBK` lengths, `HNVSK`/`HNVSD` envelopes, sequential segment numbering, `HNSHK`/`HNSHA` control references, and `HNHBS` message numbers.
 
 ```bash
-# Run the full offline verification suite (including dummybank-backed integration tests)
+# Run the offline verification suite (including dummybank-backed integration tests)
 cargo fmt --all -- --check
-cargo clippy --no-default-features -- -D warnings
+cargo clippy -p rs-fints --no-default-features -- -D warnings
+cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
-cargo test --no-default-features
-cargo test
-cargo test --no-default-features --features trace
+RUSTDOCFLAGS="-D warnings" cargo doc -p rs-fints --no-deps --no-default-features
+RUSTDOCFLAGS="-D warnings" cargo doc -p fints-diagnose --no-deps --no-default-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo test -p rs-fints --no-default-features
+cargo test -p rs-fints
+cargo test -p rs-fints --no-default-features --features trace
+cargo test -p fints-diagnose --no-default-features
 cargo test --workspace --all-features
+cargo test --workspace --all-features --tests doc_check_
 ```
 
-See the [dummybank guide](crates/dummybank/README.md) for configuration builders, default fixtures, and assertion helpers (`recorded_requests()`, `all_dialogs_ended()`).
+See the [dummybank guide](crates/dummybank/README.md) for configuration builders, default fixtures, and assertion helpers (`recorded_requests()`, `all_dialogs_ended()`), and [CONTRIBUTING.md](CONTRIBUTING.md#running-the-full-ci-verification-suite-locally) for the full split CI matrix.
 
 ---
 
