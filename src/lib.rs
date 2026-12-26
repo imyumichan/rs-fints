@@ -147,22 +147,51 @@
 //! for a user to enter a TAN or approve a pushTAN notification:
 //!
 //! ```no_run
-//! use rs_fints::{BankClient, Credentials, Dialog, PausedDialog, PendingResume, Tan};
+//! use rs_fints::{
+//!     BankClient, Credentials, Dialog, FinTSError, PausedDialog, PendingResume, ResumableJob,
+//!     Resume, Step, Tan,
+//! };
+//!
+//! async fn advance<T: ResumableJob>(
+//!     dialog: &mut Dialog,
+//!     resume: Resume<T>,
+//!     tan: Option<&Tan>,
+//! ) -> rs_fints::Result<bool> {
+//!     let step = match tan {
+//!         Some(tan) => dialog.submit_tan(resume, tan).await?,
+//!         None => dialog.poll(resume).await?,
+//!     };
+//!     Ok(matches!(step, Step::NeedTan { .. }))
+//! }
 //!
 //! async fn resume_in_next_request(
 //!     paused_json: &str,
 //!     client: &BankClient,
 //!     creds: &Credentials,
-//!     tan: &Tan,
-//! ) -> rs_fints::Result<()> {
+//!     tan: Option<&Tan>,
+//! ) -> rs_fints::Result<Option<String>> {
 //!     let paused = PausedDialog::from_json(paused_json)?;
 //!     let (mut dialog, pending) = Dialog::thaw(paused, client, creds)?;
 //!
-//!     if let Some(PendingResume::Balance(resume)) = pending {
-//!         let _step = dialog.submit_tan(resume, tan).await?;
+//!     let still_pending = match pending {
+//!         // After Open completes, callers can also run jobs before closing.
+//!         Some(PendingResume::Open(resume)) => advance(&mut dialog, resume, tan).await?,
+//!         Some(PendingResume::SepaAccounts(resume)) => advance(&mut dialog, resume, tan).await?,
+//!         Some(PendingResume::Balance(resume)) => advance(&mut dialog, resume, tan).await?,
+//!         Some(PendingResume::Transactions(resume)) => advance(&mut dialog, resume, tan).await?,
+//!         None => false,
+//!         _ => {
+//!             return Err(FinTSError::UnsupportedOperation(
+//!                 "unsupported pending resume variant".into(),
+//!             ));
+//!         }
+//!     };
+//!
+//!     if still_pending {
+//!         return Ok(Some(dialog.freeze()?.to_json()?));
 //!     }
 //!     let _state = dialog.end().await?;
-//!     Ok(())
+//!     Ok(None)
 //! }
 //! ```
 //!

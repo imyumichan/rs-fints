@@ -180,7 +180,10 @@ async fn fetch_account_data() -> rs_fints::Result<SessionState> {
 For web APIs, serverless functions, or mobile apps where the process cannot stay open while waiting for a user TAN or pushTAN approval:
 
 ```rust
-use rs_fints::{BankClient, Credentials, Dialog, PausedDialog, PendingResume, Tan};
+use rs_fints::{
+    BankClient, Credentials, Dialog, FinTSError, PausedDialog, PendingResume, ResumableJob,
+    Resume, Step, Tan,
+};
 
 // Request 1: freeze the open dialog when Step::NeedTan is returned.
 fn pause_for_user(dialog: Dialog) -> rs_fints::Result<String> {
@@ -189,21 +192,48 @@ fn pause_for_user(dialog: Dialog) -> rs_fints::Result<String> {
     paused.to_json()
 }
 
-// Request 2: thaw on another worker and submit the user's TAN (or poll decoupled status).
+async fn advance<T: ResumableJob>(
+    dialog: &mut Dialog,
+    resume: Resume<T>,
+    tan: Option<&Tan>,
+) -> rs_fints::Result<bool> {
+    let step = match tan {
+        Some(tan) => dialog.submit_tan(resume, tan).await?,
+        None => dialog.poll(resume).await?,
+    };
+    Ok(matches!(step, Step::NeedTan { .. }))
+}
+
+// Request 2: thaw on another worker, submit the user's TAN (Some) or poll decoupled status (None).
+// Returns Ok(Some(re_frozen_json)) if another TAN / poll round is still needed, or Ok(None) once closed.
 async fn resume_after_user_input(
     paused_json: &str,
     client: &BankClient,
     creds: &Credentials,
-    tan: &Tan,
-) -> rs_fints::Result<()> {
+    tan: Option<&Tan>,
+) -> rs_fints::Result<Option<String>> {
     let paused = PausedDialog::from_json(paused_json)?;
     let (mut dialog, pending) = Dialog::thaw(paused, client, creds)?;
 
-    if let Some(PendingResume::Transactions(resume)) = pending {
-        let _step = dialog.submit_tan(resume, tan).await?;
+    let still_pending = match pending {
+        // After Open completes, callers can also run jobs (e.g., balance/transactions) before closing.
+        Some(PendingResume::Open(resume)) => advance(&mut dialog, resume, tan).await?,
+        Some(PendingResume::SepaAccounts(resume)) => advance(&mut dialog, resume, tan).await?,
+        Some(PendingResume::Balance(resume)) => advance(&mut dialog, resume, tan).await?,
+        Some(PendingResume::Transactions(resume)) => advance(&mut dialog, resume, tan).await?,
+        None => false,
+        _ => {
+            return Err(FinTSError::UnsupportedOperation(
+                "unsupported pending resume variant".into(),
+            ));
+        }
+    };
+
+    if still_pending {
+        return Ok(Some(dialog.freeze()?.to_json()?));
     }
     let _updated_session = dialog.end().await?;
-    Ok(())
+    Ok(None)
 }
 ```
 
