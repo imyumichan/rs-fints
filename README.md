@@ -6,9 +6,20 @@
 [![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-blue.svg)](Cargo.toml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#license)
 
-Pure-Rust **FinTS 3.0 PIN/TAN** client library for German banks.
+Clean-room, pure-Rust **FinTS 3.0 PIN/TAN** client library for German banks — **default to read-only by design**, **cross-platform**, **sans-I/O**, **zero `unsafe`**, and **dual-licensed `MIT OR Apache-2.0`**.
 
-`rs-fints` provides a sans-I/O FinTS 3.0 protocol core, a pluggable async `Transport` trait, exact `Decimal` financial parsing, zeroized secret handling, and caller-driven Strong Customer Authentication (SCA) that suspends and resumes cleanly across HTTP requests or process boundaries.
+Built for **cross-platform desktop** (Linux, macOS, Windows), **mobile** (iOS/Android via FFI), **multi-tenant SaaS backends**, **local-first finance apps**, and **AI / accounting automation** that need exact German banking data without copyleft restrictions, C/OpenSSL build toolchains, or unintended money-moving capability.
+
+---
+
+## Why `rs-fints`?
+
+- **Default to read-only by design:** Read-only out of the box, enforced by a wire-level outgoing segment allowlist in `DialogCore` (`FinTSError::ReadOnlyViolation`). Future write/payment operations will require explicit opt-in configuration, keeping default builds safe for AI agents, MCP servers, and automated reconciliation pipelines.
+- **Cross-platform, permissive & embeddable:** Dual-licensed `MIT OR Apache-2.0` (commercial & App Store friendly), pure Rust (`rustls` TLS — no OpenSSL or C compiler, compiling cleanly across Linux, macOS, Windows, Android, and iOS), and runtime-agnostic sans-I/O (`default-features = false`) with a minimal async `Transport` trait.
+- **Stateless SCA across restarts (`freeze` / `thaw`):** Caller-driven `Step<T>` state machine with zero internal sleeps, hidden callbacks, or stdin prompts. Suspend an active dialog mid-pushTAN or mid-pagination into a serializable `PausedDialog` (without storing `Pin`) and resume on another worker or after mobile OS suspension.
+- **Exact financial parsing — no silent truncation or guessed defaults:** Exact `rust_decimal::Decimal` amounts throughout (zero floats); charset-aware ISO 20022 `CAMT.052` (UTF-8, UTF-16, ISO-8859-1, Windows-1252, ISO-8859-15) with multi-`<TxDtls>` batch preservation and verbatim `RawDocument` bytes; `MT940`/`MT942` fallback; and explicit `FetchCompleteness` (`Complete`, `TruncatedByBankHistory`, `PartialFailure`) instead of silently dropping pages.
+- **Hardened secret & transport hygiene:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]`, `zeroize`-on-drop `Pin`/`Tan` with redacted `Debug`/`Display`, strict `https://`, HTTP `3xx` redirect blocking (so PINs are never replayed), and no silent `HIKOM` URL switching.
+- **Clean legal & operational boundaries:** Never ships a hardcoded DK Product ID or redistributed DK `fints_institute.csv` — callers inject their own `ProductId` and optional directory via `CsvBankDirectory`.
 
 ---
 
@@ -25,13 +36,22 @@ Pure-Rust **FinTS 3.0 PIN/TAN** client library for German banks.
 
 ---
 
-## Prerequisites: DK FinTS Product ID
+## Supported Segments & Statement Formats
 
-German FinTS 3.0 servers require every client application to send a **Deutsche Kreditwirtschaft (DK)** registered Product ID (`ProductId`, 1–25 chars) and version (`ProductVersion`, 1–5 chars) in `HKVVB:3`. Register your application with the DK FinTS registration service before connecting to production bank endpoints.
+| Area | FinTS Segments | Details |
+|---|---|---|
+| Dialog & Sync | `HKIDN:2`, `HKVVB:3`, `HKSYN:3`/`HISYN:4`, `HKEND:1` | Automatic BPD/UPD version tracking; UPD v0 is never persisted to disk |
+| SCA / TAN | `HKTAN:6–7`/`HITAN:6–7`, `HKTAB:4–5`/`HITAB:4–5`, `HITANS:5–7` | Manual TAN, matrix/photoTAN & chipTAN flicker (`HHD_UC`), decoupled pushTAN polling, `9941` retries, `9075` single retry + learning, `3076` exemptions |
+| Accounts | `HIUPD:6`, `HKSPA:1–3`/`HISPA:1–3` | Canonical `AccountKey` preserving subaccounts (`Unterkontomerkmal`) |
+| Balances | `HKSAL:5–7`/`HISAL:5–7` | Exact `Decimal` booked, pending, credit line, and available amounts |
+| Statements (CAMT) | `HKCAZ:1`/`HICAZ:1` | Streaming ISO 20022 `camt.052.001.02`–`.08`, UTF-8/UTF-16/ISO-8859-1/Windows-1252/ISO-8859-15 XML charset transcoding (verbatim `RawDocument` bytes), batch `<TxDtls>` preservation, opt-in collision-checked `booking_id` |
+| Statements (MT940) | `HKKAZ:5–7`/`HIKAZ:5–7` | Windows-1252 `MT940`/`MT942`, cross-page chunk concatenation, DK `:86:` SEPA subtags (`EREF+`, `MREF+`, `CRED+`, `SVWZ+`, etc.) |
+
+**Scope notes:** Write/payment operations are not yet implemented and will require explicit opt-in configuration when added. Legacy HBCI 2.x chipcard/RDH keyfiles, GUI/prompt widgets, credential vaults, and shipping a DK Product ID are out of scope.
 
 ---
 
-## Installation
+## Installation & Prerequisites
 
 Minimum Supported Rust Version (MSRV): **Rust 1.88** (Edition 2024).
 
@@ -55,6 +75,10 @@ rs-fints = { version = "0.1", default-features = false }
 | `http` | **Yes** | Built-in `HttpTransport` (`reqwest` + `rustls`, Base64 framing, redirect blocking, strict `https://`). |
 | `trace` | No | Enables `rs_fints::trace`: best-effort structural trace masker (`mask_fints_message`, `TraceMasker`), `RecordingTransport`, and `ReplayTransport`. |
 | `tooling` | No | Exposes low-level `protocol`, `segments`, and `wire` modules for diagnostics, custom codecs, and test harnesses. |
+
+### Prerequisite: DK FinTS Product ID
+
+German FinTS 3.0 servers require every end-user application to send a **Deutsche Kreditwirtschaft (DK)** registered Product ID (`ProductId`, 1–25 chars) and version (`ProductVersion`, 1–5 chars) in `HKVVB:3`. Register your application with the DK FinTS registration service before connecting to production bank endpoints — `rs-fints` requires callers to pass their own `ProductId` and never hardcodes one.
 
 ---
 
@@ -186,36 +210,18 @@ async fn resume_after_user_input(
 
 ---
 
-## Supported Segments & Statement Formats
+## Developer & Testing Tools
 
-| Area | FinTS Segments | Details |
-|---|---|---|
-| Dialog & Sync | `HKIDN:2`, `HKVVB:3`, `HKSYN:3`/`HISYN:4`, `HKEND:1` | Automatic BPD/UPD version tracking; UPD v0 is never persisted to disk |
-| SCA / TAN | `HKTAN:6–7`/`HITAN:6–7`, `HKTAB:4–5`/`HITAB:4–5`, `HITANS:5–7` | Manual TAN, matrix/photoTAN & chipTAN flicker (`HHD_UC`), decoupled pushTAN polling, `9941` retries, `9075` single retry + learning, `3076` exemptions |
-| Accounts | `HIUPD:6`, `HKSPA:1–3`/`HISPA:1–3` | Canonical `AccountKey` preserving subaccounts (`Unterkontomerkmal`) |
-| Balances | `HKSAL:5–7`/`HISAL:5–7` | Exact `Decimal` booked, pending, credit line, and available amounts |
-| Statements (CAMT) | `HKCAZ:1`/`HICAZ:1` | Streaming ISO 20022 `camt.052.001.02`–`.08`, UTF-8/UTF-16/ISO-8859-1/Windows-1252/ISO-8859-15 XML charset transcoding (verbatim `RawDocument` bytes), batch `<TxDtls>` preservation, opt-in collision-checked `booking_id` |
-| Statements (MT940) | `HKKAZ:5–7`/`HIKAZ:5–7` | Windows-1252 `MT940`/`MT942`, cross-page chunk concatenation, DK `:86:` SEPA subtags (`EREF+`, `MREF+`, `CRED+`, `SVWZ+`, etc.) |
+The workspace ships two companion crates (`publish = false`) covering both sides of debugging and testing — keeping the published `rs-fints` crate a pure protocol library with zero CLI or test-server dependencies:
 
----
+| Tool | Role | Use Case | Guide |
+|---|---|---|---|
+| **`fints-diagnose`** (`crates/diagnose`) | Client-side probe & replay CLI | Inspect a real bank's BPD/UPD capabilities, test `accounts`/`balance`/`fetch`, record masked traces, and replay traces offline without credentials | [crates/diagnose/README.md](crates/diagnose/README.md) |
+| **`dummybank`** (`crates/dummybank`) | Server-side synthetic FinTS 3.0 bank | Run deterministic, 100% offline integration tests in memory covering SCA, `9075`/`9370`/`9941`/`9800`, `3040` pagination, and strict wire validation | [crates/dummybank/README.md](crates/dummybank/README.md) |
 
-## Tested Banks
+### Client-Side Debugging: Diagnostic CLI (`fints-diagnose`)
 
-| Bank (Backend) | Profile | Sync & `HKTAB` | Login SCA | Accounts | Balance | Transactions | Last Tested |
-|---|---|---|---|---|---|---|---|
-| **1822direkt** *(Finanz Informatik)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
-| **norisbank** *(Deutsche Bank)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
-| **comdirect** *(comdirect)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
-
-`✅` indicates a live read-only run using `default_profile()` covering synchronisation and TAN media discovery (`HKSYN`/`HKTAB`), login SCA (`open`), account discovery (`HIUPD`/`HKSPA`), balances (`HKSAL`), and statement retrieval (`HKCAZ`/`HKKAZ`).
-
-Other German FinTS 3.0 PIN/TAN banks often work out of the box through dynamic BPD/UPD negotiation. If you test `rs-fints` with another bank, please share your result using the [live bank testing guide](CONTRIBUTING.md#testing-with-your-bank).
-
----
-
-## Diagnostic CLI (`fints-diagnose`)
-
-The workspace includes an unpublished read-only CLI for probing bank capabilities, retrieving accounts, balances and transactions, and recording or replaying masked traces. Run these examples from the workspace root with your own bank settings and registered product ID. The CLI prompts for the PIN.
+Probe bank capabilities, export versioned `"fints-diagnose/1"` JSON, capture best-effort structurally masked traces (`0600` on Unix, flushed even on error), and replay them offline. Run from the workspace root with your own bank settings and registered Product ID (the CLI prompts for the PIN without echoing it):
 
 ```bash
 # Inspect capabilities and save a masked trace (0600 on Unix).
@@ -231,15 +237,36 @@ cargo run -p fints-diagnose -- \
   --user alice --product-id MYAPP0001 --json \
   fetch --from 2026-01-01 --to 2026-03-31
 
+# Replay a captured masked trace offline without credentials.
+cargo run -p fints-diagnose -- --blz 12030000 --replay masked-trace.json diagnose
 ```
 
-See the [diagnostic CLI guide](crates/diagnose/README.md) for all subcommands, options, examples, and credential guidance, or run `cargo run -p fints-diagnose -- --help`.
+See the [diagnostic CLI guide](crates/diagnose/README.md) for all subcommands, options, exit codes, and privacy guidance, or run `cargo run -p fints-diagnose -- --help`.
+
+### Server-Side Testing: Synthetic Bank (`dummybank`)
+
+[`crates/dummybank`](crates/dummybank/README.md) implements `rs_fints::Transport` in memory so you can test dialog flows, SCA transitions (`0030`, `3076`, `3955`/`3956`, `9075`, `9370`, `9941`, `9800`), `freeze`/`thaw`, and multi-page `3040` CAMT/MT940 pagination offline with zero network calls or real bank credentials. It also strictly validates outgoing `HNHBK` lengths, `HNVSK`/`HNVSD` envelopes, sequential segment numbering, `HNSHK`/`HNSHA` control references, and `HNHBS` message numbers.
+
+```bash
+# Run the full offline verification suite (including dummybank-backed integration tests)
+cargo fmt --all -- --check
+cargo clippy --no-default-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+cargo test --no-default-features
+cargo test
+cargo test --no-default-features --features trace
+cargo test --workspace --all-features
+```
+
+See the [dummybank guide](crates/dummybank/README.md) for configuration builders, default fixtures, and assertion helpers (`recorded_requests()`, `all_dialogs_ended()`).
 
 ---
 
 ## Bank Profiles, Directory Lookup & Quirks
 
-- **Declarative profiles (`rs_fints::banks`):** The generic `default_profile()` is always used unless you set a profile explicitly; the BLZ never selects one. `ing`, `consorsbank`, and `dkb` are unverified opt-in presets, applied only via `BankConfig::with_profile` or `BankClientBuilder::with_profile`. Every built-in profile carries an explicit `ProfileMaturity` (currently `Provisional` pending masked live-trace verification).
+- **Declarative opt-in profiles (`rs_fints::banks`):** The generic `default_profile()` is always used unless you set a profile explicitly; the BLZ never selects one. `ing`, `consorsbank`, and `dkb` are unverified opt-in presets applied only via `BankConfig::with_profile` or `BankClientBuilder::with_profile`. Every built-in profile carries an explicit `ProfileMaturity` (currently `Provisional` pending masked live-trace verification).
 - **Bank directory (`CsvBankDirectory`):** Load either a simple 4-column `blz;bic;name;url` CSV or a DK `fints_institute.csv` export.
 - **3-stage `QuirkPipeline`:** Hook outgoing requests, raw responses, and unwrapped `HNVSD` payloads without modifying the strict wire tokenizer.
 
@@ -259,6 +286,20 @@ See the [diagnostic CLI guide](crates/diagnose/README.md) for all subcommands, o
 
 ---
 
+## Tested Banks
+
+| Bank (Backend) | Profile | Sync & `HKTAB` | Login SCA | Accounts | Balance | Transactions | Last Tested |
+|---|---|---|---|---|---|---|---|
+| **1822direkt** *(Finanz Informatik)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
+| **norisbank** *(Deutsche Bank)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
+| **comdirect** *(comdirect)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
+
+`✅` indicates a live read-only run using `default_profile()` covering synchronisation and TAN media discovery (`HKSYN`/`HKTAB`), login SCA (`open`), account discovery (`HIUPD`/`HKSPA`), balances (`HKSAL`), and statement retrieval (`HKCAZ`/`HKKAZ`).
+
+Other German FinTS 3.0 PIN/TAN banks often work out of the box through dynamic BPD/UPD negotiation. If you test `rs-fints` with another bank, please share your result using the [live bank testing guide](CONTRIBUTING.md#testing-with-your-bank).
+
+---
+
 ## Documentation
 
 - **API Reference (local rustdoc preview):**
@@ -270,31 +311,11 @@ See the [diagnostic CLI guide](crates/diagnose/README.md) for all subcommands, o
   - [SCA & Session Lifecycle](docs/sca-and-session-lifecycle.md) — TAN state machine, decoupled polling, `9075`/`9941` handling, and `freeze`/`thaw`
   - [Architecture](docs/architecture.md) — 6-layer crate topology, sans-I/O boundary, wire/envelope framing, and statement parsers
   - [Troubleshooting & Return Codes](docs/troubleshooting.md) — FinTS return-code reference, masked trace recording, and bank quirks
+- **Tools:**
+  - [Diagnostic CLI (`fints-diagnose`)](crates/diagnose/README.md) — client-side bank probing, masked traces, and offline replay
+  - [Synthetic Bank (`dummybank`)](crates/dummybank/README.md) — server-side in-process FinTS 3.0 test harness
 - **Changelog:** see [CHANGELOG.md](CHANGELOG.md)
 - **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md)
-
----
-
-## Development & Testing
-
-The repository includes an in-process synthetic FinTS 3.0 bank server ([`crates/dummybank`](crates/dummybank/README.md)) for deterministic integration tests with zero external network dependencies.
-
-```bash
-# Formatting & clippy
-cargo fmt --all -- --check
-cargo clippy --no-default-features -- -D warnings
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-# Rustdoc (warnings denied)
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
-
-# Full feature-matrix tests (unit, integration, proptest, and doctests)
-cargo test --no-default-features
-cargo test
-cargo test --no-default-features --features trace
-cargo test --workspace --all-features
-```
 
 ---
 
