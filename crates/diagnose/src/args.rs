@@ -271,7 +271,7 @@ pub fn usage_text() -> String {
         "EXIT CODES:\n",
         "  0  Success\n",
         "  1  Error (configuration, transport, protocol, or bank error)\n",
-        "  2  Action required (TAN or decoupled approval needed in --non-interactive mode)\n",
+        "  2  Action required (TAN/decoupled approval in --non-interactive mode, or auto_polling_allowed=false)\n",
         "  3  Partial result (some accounts failed or pagination ended with PartialFailure)\n",
     )
     .to_owned()

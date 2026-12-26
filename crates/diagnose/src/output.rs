@@ -32,7 +32,8 @@ pub enum OutputStatus {
     Ok,
     /// Command completed with partial results (exit code `3`).
     Partial,
-    /// Interactive TAN or decoupled approval is required in `--non-interactive` mode (exit code `2`).
+    /// TAN or decoupled approval is required in `--non-interactive` mode, or a decoupled
+    /// challenge disallows automatic polling (`auto_polling_allowed == Some(false)`) (exit code `2`).
     ActionRequired,
     /// Command failed with a configuration, transport, protocol, or bank error (exit code `1`).
     Error,

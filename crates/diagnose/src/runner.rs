@@ -35,7 +35,8 @@ pub enum CliExitCode {
     Ok = 0,
     /// Fatal configuration, transport, protocol, or bank error (`status == "error"`).
     Error = 1,
-    /// Interactive TAN or decoupled approval needed in `--non-interactive` mode (`status == "action_required"`).
+    /// TAN or decoupled approval needed in `--non-interactive` mode, or decoupled challenge
+    /// disallows automatic polling (`auto_polling_allowed == Some(false)`) (`status == "action_required"`).
     ActionRequired = 2,
     /// Partial result: some accounts failed or statement fetch returned `PartialFailure` (`status == "partial"`).
     Partial = 3,

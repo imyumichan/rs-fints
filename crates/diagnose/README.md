@@ -82,7 +82,7 @@ SECRETS & PRIVACY:
 EXIT CODES:
   0  Success
   1  Error (configuration, transport, protocol, or bank error)
-  2  Action required (TAN or decoupled approval needed in --non-interactive mode)
+  2  Action required (TAN/decoupled approval in --non-interactive mode, or auto_polling_allowed=false)
   3  Partial result (some accounts failed or pagination ended with PartialFailure)
 ```
 <!-- END GENERATED HELP -->
@@ -93,7 +93,7 @@ Global options can appear before or after the subcommand. Command-specific optio
 
 For `fetch`, omitted date bounds are unbounded and supplied dates are inclusive. Format `auto` prefers CAMT.052 when advertised, falling back to MT940. Page and entry limits must be positive. `--include-raw` adds Base64-encoded statement payloads to JSON output.
 
-In non-interactive mode, live connections require `FINTS_PIN`. Decoupled approval, or a manual TAN without `FINTS_TAN`, produces an action-required result instead of prompting.
+In non-interactive mode, live connections require `FINTS_PIN`. Decoupled approval, or a manual TAN without `FINTS_TAN`, produces an `action_required` result (exit code `2`) instead of prompting. In interactive mode, decoupled challenges where the bank disallows automatic polling (`auto_polling_allowed = false`) also exit `2` (`action_required`) instead of polling automatically.
 
 ## Credentials and Privacy
 
