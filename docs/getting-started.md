@@ -10,8 +10,6 @@ This guide walks through integrating `rs-fints` into a Rust application from ini
 
 ## 2. Adding the Dependency
 
-> **Pre-release note:** `v0.1.0` is currently `[Unreleased]` and not yet published on crates.io. Until it is published, depend on the Git repository instead: `rs-fints = { git = "https://github.com/imyumichan/rs-fints" }` (add `, default-features = false` for a sans-I/O build).
-
 Default build with built-in pure-Rust HTTPS (`reqwest` + `rustls`):
 
 ```toml
