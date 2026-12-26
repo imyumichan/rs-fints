@@ -310,7 +310,7 @@ Other German FinTS 3.0 PIN/TAN banks often work out of the box through dynamic B
   - [Getting Started](docs/getting-started.md) — end-to-end integration walkthrough
   - [SCA & Session Lifecycle](docs/sca-and-session-lifecycle.md) — TAN state machine, decoupled polling, `9075`/`9941` handling, and `freeze`/`thaw`
   - [Architecture](docs/architecture.md) — 6-layer crate topology, sans-I/O boundary, wire/envelope framing, and statement parsers
-  - [Troubleshooting & Return Codes](docs/troubleshooting.md) — FinTS return-code reference, masked trace recording, and bank quirks
+  - [Troubleshooting `rs-fints` Integrations](docs/troubleshooting.md) — selected return-code handling, integration errors, masked trace recording, and bank quirks
 - **Tools:**
   - [Diagnostic CLI (`fints-diagnose`)](crates/diagnose/README.md) — client-side bank probing, masked traces, and offline replay
   - [Synthetic Bank (`dummybank`)](crates/dummybank/README.md) — server-side in-process FinTS 3.0 test harness

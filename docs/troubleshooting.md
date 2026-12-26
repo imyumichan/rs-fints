@@ -1,10 +1,10 @@
-# Troubleshooting & FinTS Return Codes
+# Troubleshooting `rs-fints` Integrations
 
-This guide covers common FinTS 3.0 return codes, error recovery patterns, capturing structurally masked diagnostic traces, and adding custom bank profiles or wire quirks.
+This guide helps callers troubleshoot `rs-fints` integrations: it covers selected return-code handling, common integration errors, diagnostic traces, and bank profiles or wire quirks. FinTS return codes are defined by the FinTS specifications and banks, not by this library. The table below is a non-exhaustive integration aid, not an authoritative protocol glossary: code descriptions are common interpretations, while the handling column describes `rs-fints` behavior. Bank-provided text and bank documentation remain authoritative for a specific response.
 
-## Common FinTS Return Codes
+## Selected Return Codes and Library Behavior
 
-| Code | Severity | Meaning & How `rs-fints` Handles It | Recommended Caller Action |
+| Code | `rs-fints` class | Common interpretation (non-authoritative) & Library behavior | Recommended Caller Action |
 |---|---|---|---|
 | `0010` / `0020` | Success | Message received / order executed. | Normal completion. |
 | `0030` | Success | Interactive TAN challenge issued (`HITAN` attached). | Prompt user using `TanChallenge` and call `Dialog::submit_tan`. |
