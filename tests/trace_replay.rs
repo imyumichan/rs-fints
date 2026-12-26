@@ -713,18 +713,29 @@ impl Transport for CanaryEnrichingTransport {
                             // Append trailing bank-specific custom extension text.
                             seg.elements.push(Element::text("CANARY_HIUPD_EXT_SECRET"));
                         }
+                        "HIUPA" => {
+                            // Enrich HIUPA:4 with DE 4 Benutzername and DE 5 extension.
+                            while seg.elements.len() < 5 {
+                                seg.elements.push(Element::Empty);
+                            }
+                            seg.elements[3] = Element::text("Canary Full Customer Name");
+                            seg.elements[4] = Element::text("CANARY_HIUPA_EXT_SECRET");
+                        }
                         "HITAB" => {
-                            // Enrich first TAN medium DEG with card [3], list [8], masked mobile [10],
-                            // unmasked mobile [11], and SMS account IBAN [12].
+                            // Enrich first HITAB:5 TAN medium DEG with card [3], KtvV3 acct [6],
+                            // TAN list [12], masked mobile [14], unmasked mobile [15],
+                            // SMS IBAN [16], and SMS account number [18].
                             if let Some(Element::Group(comps)) = seg.elements.get_mut(1) {
-                                while comps.len() < 13 {
+                                while comps.len() < 19 {
                                     comps.push(Element::Empty);
                                 }
                                 comps[3] = Element::text("CANARY-CARD-4444");
-                                comps[8] = Element::text("CANARY-LIST-5555");
-                                comps[10] = Element::text("+49***7788");
-                                comps[11] = Element::text("+491716655443");
-                                comps[12] = Element::text("DE44500105175407324931");
+                                comps[6] = Element::text("9988776655");
+                                comps[12] = Element::text("CANARY-LIST-5555");
+                                comps[14] = Element::text("+49***7788");
+                                comps[15] = Element::text("+491716655443");
+                                comps[16] = Element::text("DE44500105175407324931");
+                                comps[18] = Element::text("5407324931");
                             }
                         }
                         _ => {}
@@ -864,12 +875,17 @@ async fn records_and_redacts_expanded_pii_and_product_id_canaries_across_segment
         "CANARY_REF_DLG_999",
         // HKVVB DE 4 Product ID
         canary_product_id,
-        // HITAB card [3], TAN list [8], masked mobile [10], unmasked mobile [11], SMS IBAN [12]
+        // HIUPA DE 4 Benutzername and DE 5 extension
+        "Canary Full Customer Name",
+        "CANARY_HIUPA_EXT_SECRET",
+        // HITAB:5 card [3], KtvV3 acct [6], TAN list [12], mobiles [14]/[15], SMS IBAN [16]/acct [18]
         "CANARY-CARD-4444",
+        "9988776655",
         "CANARY-LIST-5555",
         "+49***7788",
         "+491716655443",
         "DE44500105175407324931",
+        "5407324931",
         // HIUPD DE 9 account limit, per-order limit, trailing extension
         "98765,43",
         "54321,00",

@@ -731,23 +731,30 @@ impl DummyBankConfig {
     pub fn build_hitab_segment(&self, seg_num: u16, version: u16, ref_num: u16) -> RawSegment {
         let mut elems = vec![Element::text("0")];
         for m in &self.tan_media {
-            elems.push(Element::group(vec![
+            let mut comps = vec![
                 Element::text(m.class.as_str()),
                 Element::text(m.status.to_string()),
-                m.security_function
-                    .as_deref()
-                    .map_or(Element::Empty, Element::text),
-                Element::Empty,
-                Element::Empty,
-                Element::Empty,
-                Element::text("20240101"),
-                Element::text("20281231"),
-                Element::Empty,
-                Element::text(m.name.as_str()),
+            ];
+            if version >= 5 {
+                comps.push(
+                    m.security_function
+                        .as_deref()
+                        .map_or(Element::Empty, Element::text),
+                );
+            }
+            // Kartennummer, Kartenfolgenummer, Kartenart, Kontoverbindung Auftraggeber (KtvV3: 4 fields)
+            comps.extend(std::iter::repeat_n(Element::Empty, 7));
+            // Gültig ab, Gültig bis, TAN-Listennummer, Bezeichnung, Mobiltelefonnummer verschleiert
+            comps.push(Element::text("20240101"));
+            comps.push(Element::text("20281231"));
+            comps.push(Element::Empty);
+            comps.push(Element::text(m.name.as_str()));
+            comps.push(
                 m.mobile_masked
                     .as_deref()
                     .map_or(Element::Empty, Element::text),
-            ]));
+            );
+            elems.push(Element::group(comps));
         }
         RawSegment::new("HITAB", seg_num, version, elems).with_reference(ref_num)
     }

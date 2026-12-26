@@ -430,7 +430,13 @@ fn mask_inner_segment(seg: &mut RawSegment, masker: &mut TraceMasker) -> Result<
             mask_text_element(seg.elements.get_mut(0), |v| masker.mask_dialog_id(v));
         }
         "HIUPA" => {
-            mask_text_element(seg.elements.get_mut(0), |v| masker.mask_user_id(v));
+            // HIUPA:4 — DE 1 user_id, DE 2 upd_version, DE 3 upd_usage,
+            // DE 4 Benutzername (customer full name), DE 5+ Erweiterung, allgemein.
+            mask_text_or_redact(seg.elements.get_mut(0), |v| masker.mask_user_id(v));
+            mask_text_or_redact(seg.elements.get_mut(3), |v| masker.mask_name(v));
+            for elem in seg.elements.iter_mut().skip(4) {
+                redact_element(elem);
+            }
         }
         "HIUPD" => {
             mask_ktv_element(seg.elements.get_mut(0), masker);
@@ -573,39 +579,61 @@ fn mask_inner_segment(seg: &mut RawSegment, masker: &mut TraceMasker) -> Result<
             }
         }
         "HITAB" => {
-            for elem in seg.elements.iter_mut().skip(1) {
-                mask_deg_component(Some(elem), 3, |v| masker.mask_ref(v));
-                mask_deg_component(Some(elem), 8, |v| masker.mask_ref(v));
-                mask_deg_component(Some(elem), 9, |v| masker.mask_tan_medium(v));
-                mask_deg_component(Some(elem), 10, |_| "+49***0000".to_owned());
-                mask_deg_component(Some(elem), 11, |_| "+4900000000".to_owned());
-                if let Element::Group(comps) = elem {
-                    let sms_is_kti = seg.version >= 5
-                        || comps
-                            .get(12)
-                            .and_then(Element::as_text)
-                            .is_some_and(looks_like_iban);
-                    if let Some(sms_acct) = comps.get_mut(12) {
-                        match sms_acct {
+            if !matches!(seg.version, 4 | 5) {
+                for elem in &mut seg.elements {
+                    redact_element(elem);
+                }
+            } else {
+                // DK FinTS 3.0 Security PIN/TAN `TAN-Medium-Liste`:
+                // v4 (offset 0) omits `Sicherheitsfunktion`; v5 (offset 1) inserts it at [2].
+                // KtvV3 (`Kontoverbindung Auftraggeber`) occupies [5+o..=8+o] and Kti
+                // (`SMS-Abbuchungskonto`) occupies [15+o..=20+o].
+                let offset = usize::from(seg.version == 5);
+                for elem in seg.elements.iter_mut().skip(1) {
+                    let Element::Group(comps) = elem else {
+                        redact_element(elem);
+                        continue;
+                    };
+                    if seg.version == 5
+                        && let Some(sf_elem) = comps.get_mut(2)
+                    {
+                        match sf_elem {
                             Element::Text(s) if !s.is_empty() => {
-                                *s = if looks_like_iban(s) {
-                                    masker.mask_iban(s)
-                                } else {
-                                    masker.mask_account_number(s)
-                                };
-                            }
-                            Element::Group(_) => {
-                                if sms_is_kti {
-                                    mask_kti_element(Some(sms_acct), masker);
-                                } else {
-                                    mask_ktv_element(Some(sms_acct), masker);
+                                if SecurityFunction::new(s.trim()).is_err() {
+                                    *s = "REDACTED".to_owned();
                                 }
                             }
-                            _ => {}
+                            Element::Text(_) | Element::Empty => {}
+                            other => redact_element(other),
                         }
                     }
-                    if sms_is_kti {
-                        mask_text_element(comps.get_mut(14), |v| masker.mask_account_number(v));
+                    // Kartennummer
+                    mask_text_or_redact(comps.get_mut(2 + offset), |v| masker.mask_ref(v));
+                    // Kontoverbindung Auftraggeber (KtvV3): Kontonummer at [5 + offset]
+                    mask_text_or_redact(comps.get_mut(5 + offset), |v| {
+                        masker.mask_account_number(v)
+                    });
+                    // TAN-Listennummer
+                    mask_text_or_redact(comps.get_mut(11 + offset), |v| masker.mask_ref(v));
+                    // Bezeichnung des TAN-Mediums
+                    mask_text_or_redact(comps.get_mut(12 + offset), |v| masker.mask_tan_medium(v));
+                    // Mobiltelefonnummer, verschleiert / unverschleiert
+                    mask_text_or_redact(comps.get_mut(13 + offset), |_| "+49***0000".to_owned());
+                    mask_text_or_redact(comps.get_mut(14 + offset), |_| "+4900000000".to_owned());
+                    // SMS-Abbuchungskonto (Kti): IBAN at [15 + offset], Kontonummer at [17 + offset]
+                    mask_text_or_redact(comps.get_mut(15 + offset), |s| {
+                        if looks_like_iban(s) {
+                            masker.mask_iban(s)
+                        } else {
+                            masker.mask_account_number(s)
+                        }
+                    });
+                    mask_text_or_redact(comps.get_mut(17 + offset), |v| {
+                        masker.mask_account_number(v)
+                    });
+                    // Redact any unexpected trailing components beyond `Freigeschaltet am`.
+                    for extra in comps.iter_mut().skip(24 + offset) {
+                        redact_element(extra);
                     }
                 }
             }
@@ -811,6 +839,14 @@ fn mask_text_element(elem: Option<&mut Element>, f: impl FnOnce(&str) -> String)
         && !s.is_empty()
     {
         *s = f(s);
+    }
+}
+
+fn mask_text_or_redact(elem: Option<&mut Element>, f: impl FnOnce(&str) -> String) {
+    match elem {
+        Some(Element::Text(s)) if !s.is_empty() => *s = f(s),
+        Some(Element::Text(_) | Element::Empty) | None => {}
+        Some(other) => redact_element(other),
     }
 }
 
@@ -2450,5 +2486,226 @@ mod tests {
         ] {
             assert!(masked.contains(exp), "missing {exp} in:\n{masked}");
         }
+    }
+
+    #[test]
+    fn masks_hiupa_user_name_and_extensions() {
+        let resp = wrap_inner(&[RawSegment::new(
+            "HIUPA",
+            5,
+            4,
+            vec![
+                Element::text("secret_uid"),
+                Element::text("19"),
+                Element::text("0"),
+                Element::text("Alice Secret Customer"),
+                Element::text("BANK_CUSTOM_EXT_1"),
+                Element::group(vec![
+                    Element::text("BANK_CUSTOM_EXT_2"),
+                    Element::text("BANK_CUSTOM_EXT_3"),
+                ]),
+            ],
+        )]);
+
+        let mut masker = TraceMasker::new();
+        let masked = mask_fints_message(&resp, &mut masker).unwrap();
+        let masked_str = String::from_utf8_lossy(&masked);
+        for secret in [
+            "secret_uid",
+            "Alice Secret Customer",
+            "BANK_CUSTOM_EXT_1",
+            "BANK_CUSTOM_EXT_2",
+            "BANK_CUSTOM_EXT_3",
+        ] {
+            assert!(!masked_str.contains(secret), "leaked {secret}");
+        }
+
+        let (_, inner) = unwrap_inner(&masked);
+        assert_eq!(
+            inner[0].element(0).and_then(Element::as_text),
+            Some("USER_001")
+        );
+        assert_eq!(inner[0].element(1).and_then(Element::as_text), Some("19"));
+        assert_eq!(inner[0].element(2).and_then(Element::as_text), Some("0"));
+        assert_eq!(
+            inner[0].element(3).and_then(Element::as_text),
+            Some("NAME_001")
+        );
+        assert_eq!(
+            inner[0].element(4).and_then(Element::as_text),
+            Some("REDACTED")
+        );
+        assert_eq!(
+            inner[0].element(5),
+            Some(&Element::group(vec![
+                Element::text("REDACTED"),
+                Element::text("REDACTED"),
+            ]))
+        );
+    }
+
+    #[test]
+    fn masks_hitab_v4_and_v5_and_correlates_tan_medium_with_hktan() {
+        // HITAB:4 (no Sicherheitsfunktion): name at [12], card at [2], KtvV3 acct at [5],
+        // TAN list at [11], mobiles at [13]/[14], SMS IBAN at [15], SMS acct at [17].
+        let hitab4 = RawSegment::new(
+            "HITAB",
+            57,
+            4,
+            vec![
+                Element::text("0"),
+                deg(&[
+                    "G",
+                    "1",
+                    "CARD_V4",
+                    "01",
+                    "02",
+                    "11223344",
+                    "EUR",
+                    "280",
+                    "10077777",
+                    "20240101",
+                    "20281231",
+                    "LIST_V4",
+                    "BestSign-Phone-1",
+                    "+49***1111",
+                    "+491701111111",
+                    "DE89370400440532013000",
+                    "COBADEFFXXX",
+                    "0532013000",
+                ]),
+                deg(&[
+                    "G",
+                    "1",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "BestSign-Phone-2",
+                ]),
+            ],
+        );
+        // HITAB:5 (Sicherheitsfunktion at [2]): all subsequent indices shift by +1.
+        let hitab5 = RawSegment::new(
+            "HITAB",
+            58,
+            5,
+            vec![
+                Element::text("0"),
+                deg(&[
+                    "M",
+                    "1",
+                    "921",
+                    "CARD_V5",
+                    "01",
+                    "02",
+                    "55667788",
+                    "EUR",
+                    "280",
+                    "12030000",
+                    "20240101",
+                    "20281231",
+                    "LIST_V5",
+                    "iPhone-Push-V5",
+                    "+49***2222",
+                    "+491702222222",
+                    "DE44500105175407324931",
+                    "INGDDEFFXXX",
+                    "5407324931",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "EXTRA_TRAILING_SECRET",
+                ]),
+            ],
+        );
+        let hktan = RawSegment::new(
+            "HKTAN",
+            5,
+            7,
+            vec![
+                Element::text("4"),
+                Element::text("HKIDN"),
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::text("BestSign-Phone-1"),
+            ],
+        );
+
+        let mut masker = TraceMasker::new();
+        let masked_resp = mask_fints_message(&wrap_inner(&[hitab4, hitab5]), &mut masker).unwrap();
+        let masked_req = mask_fints_message(&wrap_inner(&[hktan]), &mut masker).unwrap();
+
+        let resp_str = String::from_utf8_lossy(&masked_resp);
+        for secret in [
+            "CARD_V4",
+            "11223344",
+            "LIST_V4",
+            "BestSign-Phone-1",
+            "BestSign-Phone-2",
+            "+49***1111",
+            "+491701111111",
+            "DE89370400440532013000",
+            "0532013000",
+            "CARD_V5",
+            "55667788",
+            "LIST_V5",
+            "iPhone-Push-V5",
+            "+49***2222",
+            "+491702222222",
+            "DE44500105175407324931",
+            "5407324931",
+            "EXTRA_TRAILING_SECRET",
+        ] {
+            assert!(!resp_str.contains(secret), "leaked {secret}");
+        }
+
+        let (_, ri) = unwrap_inner(&masked_resp);
+        let (_, qi) = unwrap_inner(&masked_req);
+
+        // Decoded masked HITAB:4 preserves both media with TAN_MEDIUM_* names matching HKTAN.
+        let decoded4 = crate::segments::tan::decode_hitab(&ri[0]).unwrap();
+        assert_eq!(decoded4.media.len(), 2);
+        assert_eq!(decoded4.media[0].name, "TAN_MEDIUM_001");
+        assert_eq!(
+            decoded4.media[0].mobile_masked.as_deref(),
+            Some("+49***0000")
+        );
+        assert_eq!(decoded4.media[1].name, "TAN_MEDIUM_002");
+        assert_eq!(
+            qi[0].element(10).and_then(Element::as_text),
+            Some("TAN_MEDIUM_001")
+        );
+
+        // Decoded masked HITAB:5 preserves security function and masked TAN medium name.
+        let decoded5 = crate::segments::tan::decode_hitab(&ri[1]).unwrap();
+        assert_eq!(decoded5.media.len(), 1);
+        assert_eq!(decoded5.media[0].name, "TAN_MEDIUM_003");
+        assert_eq!(
+            decoded5.media[0]
+                .security_function
+                .as_ref()
+                .map(SecurityFunction::as_str),
+            Some("921")
+        );
+        assert_eq!(
+            decoded5.media[0].mobile_masked.as_deref(),
+            Some("+49***0000")
+        );
     }
 }

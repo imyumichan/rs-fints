@@ -436,19 +436,20 @@ impl HktabRequest {
 /// Active or available TAN medium (e.g., pushTAN device or chipTAN card) returned by `HITAB`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TanMedium {
-    /// Bank-assigned TAN medium designation (`Bezeichnung des TAN-Mediums`, DEG `[9]`).
+    /// Bank-assigned TAN medium designation (`Bezeichnung des TAN-Mediums`:
+    /// DEG `[12]` in `HITAB:4`, DEG `[13]` in `HITAB:5`).
     pub name: String,
-    /// Optional TAN medium class (DEG `[0]`, e.g., `"A"`, `"G"`, `"M"`, `"L"`).
+    /// Optional TAN medium class (DEG `[0]`, e.g., `"A"`, `"B"`, `"G"`, `"M"`, `"L"`, `"S"`).
     pub class: Option<String>,
     /// Optional status code (DEG `[1]`: `1` = active, `2` = available, `0` = used).
     pub status: Option<u8>,
-    /// Optional associated security function (DEG `[2]`).
+    /// Optional associated security function (DEG `[2]` in `HITAB:5`; absent in `HITAB:4`).
     pub security_function: Option<SecurityFunction>,
-    /// Optional start of validity (DEG `[6]`, `YYYYMMDD`).
+    /// Optional start of validity (`YYYYMMDD`: DEG `[9]` in `HITAB:4`, DEG `[10]` in `HITAB:5`).
     pub valid_from: Option<Date>,
-    /// Optional end of validity (DEG `[7]`, `YYYYMMDD`).
+    /// Optional end of validity (`YYYYMMDD`: DEG `[10]` in `HITAB:4`, DEG `[11]` in `HITAB:5`).
     pub valid_to: Option<Date>,
-    /// Optional masked mobile phone number (DEG `[10]`).
+    /// Optional masked mobile phone number (DEG `[13]` in `HITAB:4`, DEG `[14]` in `HITAB:5`).
     pub mobile_masked: Option<String>,
 }
 
@@ -464,6 +465,12 @@ pub struct HitabResponse {
 }
 
 /// Decode a `HITAB:4` or `HITAB:5` segment.
+///
+/// Per DK FinTS 3.0 Security PIN/TAN (`TAN-Medium-Liste`), `HITAB:5` inserts
+/// `Sicherheitsfunktion, kodiert` at DEG `[2]` (shifting all subsequent fields by `+1`
+/// compared to `HITAB:4`), and `Kontoverbindung Auftraggeber` (`KtvV3`, 4 flattened
+/// components) precedes `Gültig ab`, `Gültig bis`, `TAN-Listennummer`, and
+/// `Bezeichnung des TAN-Mediums`.
 pub fn decode_hitab(seg: &RawSegment) -> Result<HitabResponse, CodecError> {
     if seg.code != "HITAB" {
         return Err(CodecError::UnexpectedSegment {
@@ -479,6 +486,7 @@ pub fn decode_hitab(seg: &RawSegment) -> Result<HitabResponse, CodecError> {
     }
 
     let usage_option = req_u16(&seg.elements, 0, "HITAB", "usage_option")?;
+    let offset = usize::from(seg.version >= 5);
     let mut media = Vec::new();
 
     for elem in seg.elements.iter().skip(1) {
@@ -486,7 +494,7 @@ pub fn decode_hitab(seg: &RawSegment) -> Result<HitabResponse, CodecError> {
         if comps.is_empty() {
             continue;
         }
-        let Some(raw_name) = opt_str(comps, 9) else {
+        let Some(raw_name) = opt_str(comps, 12 + offset) else {
             continue;
         };
         let name = decode_iso8859_1_as_bank_text(raw_name);
@@ -499,10 +507,14 @@ pub fn decode_hitab(seg: &RawSegment) -> Result<HitabResponse, CodecError> {
                 value: raw.to_owned(),
             })?),
         };
-        let security_function = opt_str(comps, 2).and_then(|s| SecurityFunction::new(s).ok());
-        let valid_from = opt_str(comps, 6).and_then(parse_fints_date_opt);
-        let valid_to = opt_str(comps, 7).and_then(parse_fints_date_opt);
-        let mobile_masked = opt_str(comps, 10).map(decode_iso8859_1_as_bank_text);
+        let security_function = if seg.version >= 5 {
+            opt_str(comps, 2).and_then(|s| SecurityFunction::new(s).ok())
+        } else {
+            None
+        };
+        let valid_from = opt_str(comps, 9 + offset).and_then(parse_fints_date_opt);
+        let valid_to = opt_str(comps, 10 + offset).and_then(parse_fints_date_opt);
+        let mobile_masked = opt_str(comps, 13 + offset).map(decode_iso8859_1_as_bank_text);
 
         media.push(TanMedium {
             name,
@@ -732,8 +744,10 @@ mod tests {
 
         assert!(HktabRequest::all(3).encode().is_err());
 
-        let hitab_raw = b"HITAB:5:5:5+0+M:1:921::::20240101:20281231::iPhone-Push:?+49****890+G:2:922:123456:01:02::::chipTAN-Karte'";
-        let segs = tokenize(hitab_raw).unwrap();
+        // HITAB:5 layout (offset +1 due to Sicherheitsfunktion at [2], KtvV3 at [6..=9],
+        // dates at [10]/[11], TAN list at [12], name at [13], masked mobile at [14]).
+        let hitab5_raw = b"HITAB:5:5:5+0+M:1:921::::::::20240101:20281231::iPhone-Push:?+49****890+G:2:922:123456:01:02::::::::chipTAN-Karte'";
+        let segs = tokenize(hitab5_raw).unwrap();
         let hitab = decode_hitab(&segs[0]).unwrap();
         assert_eq!(hitab.version, 5);
         assert_eq!(hitab.usage_option, 0);
@@ -764,6 +778,34 @@ mod tests {
             Some("922")
         );
         assert_eq!(hitab.media[1].valid_from, None);
+
+        // HITAB:4 layout (no Sicherheitsfunktion; KtvV3 at [5..=8], dates at [9]/[10],
+        // TAN list at [11], name at [12], masked mobile at [13]).
+        let hitab4_populated = b"HITAB:5:4:5+0+G:1:::::::::::BestSign-Device-1+M:2:99999999:::::::20250101:20291231::Mobile-App:?+49****123'";
+        let segs4p = tokenize(hitab4_populated).unwrap();
+        let hitab4p = decode_hitab(&segs4p[0]).unwrap();
+        assert_eq!(hitab4p.version, 4);
+        assert_eq!(hitab4p.media.len(), 2);
+        assert_eq!(hitab4p.media[0].name, "BestSign-Device-1");
+        assert_eq!(hitab4p.media[0].class.as_deref(), Some("G"));
+        assert_eq!(hitab4p.media[0].status, Some(1));
+        assert_eq!(hitab4p.media[0].security_function, None);
+        assert_eq!(hitab4p.media[1].name, "Mobile-App");
+        assert_eq!(hitab4p.media[1].class.as_deref(), Some("M"));
+        assert_eq!(hitab4p.media[1].status, Some(2));
+        assert_eq!(hitab4p.media[1].security_function, None);
+        assert_eq!(
+            hitab4p.media[1].valid_from,
+            Some(Date::constant(2025, 1, 1))
+        );
+        assert_eq!(
+            hitab4p.media[1].valid_to,
+            Some(Date::constant(2029, 12, 31))
+        );
+        assert_eq!(
+            hitab4p.media[1].mobile_masked.as_deref(),
+            Some("+49****123")
+        );
 
         // HITAB:4 with empty media list
         let hitab4_raw = b"HITAB:5:4:5+0'";
