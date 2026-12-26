@@ -14,6 +14,13 @@ repository = "https://github.com/imyumichan/rs-fints"
 documentation = "https://docs.rs/rs-fints"
 keywords = ["fints", "hbci", "banking", "sepa", "camt"]
 categories = ["api-bindings", "finance"]
+exclude = [
+    ".github/",
+    "deny.toml",
+    "CONTRIBUTING.md",
+    "tests/",
+    "*.json",
+]
 
 [package.metadata.docs.rs]
 all-features = true
