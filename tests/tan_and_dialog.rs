@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use dummybank::{DummyBank, DummyBankConfig, LoginScaMode, build_matrix_hhduc};
 use jiff::Timestamp;
+use jiff::civil::DateTime;
 use rs_fints::banks::{BankProfile, consorsbank, default_profile, ing};
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
@@ -1116,4 +1117,194 @@ async fn open_returns_no_bpd_for_two_step_tan_without_cached_bpd_but_allows_pin_
     assert!(matches!(override_step, Step::Done(_)));
     override_dialog.end().await.unwrap();
     assert!(no_hkidn_tan_bank.all_dialogs_ended());
+}
+
+fn rewrite_response_inner_segments(
+    raw: Vec<u8>,
+    mut edit: impl FnMut(&mut Vec<RawSegment>),
+) -> Vec<u8> {
+    let mut outer = tokenize(&raw).unwrap();
+    let mut last_inner_num = 2u16;
+    for seg in &mut outer {
+        if seg.code == "HNVSD"
+            && let Some(Element::Binary(inner_bytes)) = seg.elements.get_mut(0)
+        {
+            let mut inner = tokenize(inner_bytes).unwrap();
+            edit(&mut inner);
+            last_inner_num = inner.last().map_or(2, |s| s.number);
+            *inner_bytes = serialize(&inner).unwrap();
+        }
+    }
+    if let Some(hnhbk) = outer.first_mut()
+        && hnhbk.code == "HNHBK"
+        && let Some(len_elem) = hnhbk.elements.get_mut(0)
+    {
+        *len_elem = Element::text("000000000000");
+    }
+    if let Some(hnhbs) = outer.last_mut()
+        && hnhbs.code == "HNHBS"
+    {
+        hnhbs.number = last_inner_num + 1;
+    }
+    let mut out = serialize(&outer).unwrap();
+    let len_str = format!("{:012}", out.len());
+    out[10..22].copy_from_slice(len_str.as_bytes());
+    out
+}
+
+#[tokio::test]
+async fn freeze_sets_advisory_hibpa_expires_at_ignoring_tan_valid_until_and_thaw_does_not_enforce_expiry()
+ {
+    // Given: HIBPA advertises min_timeout=60s and max_timeout=600s, while the HITAN challenge
+    // advertises an earlier valid_until (+20s from t=1_700_000_000, i.e., 2023-11-14T22:13:40).
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default().with_login_sca(
+        LoginScaMode::ManualTan {
+            expected_tan: "654321".into(),
+            challenge_text: "Enter TAN".into(),
+            hhduc: None,
+            max_wrong_attempts: 2,
+        },
+    )));
+    let captures = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(InspectingTransport {
+        inner: Arc::clone(&bank),
+        captures,
+        rewrite_response: |resp| {
+            rewrite_response_inner_segments(resp, |inner| {
+                for seg in inner.iter_mut() {
+                    if seg.code == "HITAN" && seg.elements.len() >= 3 {
+                        while seg.elements.len() < 6 {
+                            seg.elements.push(Element::Empty);
+                        }
+                        // DE 6: valid_until = 2023-11-14 22:13:40 (+20s after t=1_700_000_000)
+                        seg.elements[5] = Element::group(vec![
+                            Element::text("20231114"),
+                            Element::text("221340"),
+                        ]);
+                    }
+                }
+            })
+        },
+    });
+
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let bank_cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://dummybank.invalid/fints",
+    )
+    .unwrap();
+    let client_clock: Arc<dyn Clock> = clock.clone();
+    let client = BankClient::builder(
+        ProductId::new("TESTPRODUCT1").unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        bank_cfg,
+    )
+    .with_transport(transport)
+    .with_clock(client_clock)
+    .build()
+    .unwrap();
+
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let state = sync_and_select(&client, &creds, "12030000", "922", None).await;
+
+    // When: opening pauses on NeedTan and the caller freezes the dialog.
+    let (dialog, step) = open(&client, &creds, &state).await.unwrap();
+    let Step::NeedTan { challenge, .. } = step else {
+        panic!("expected Step::NeedTan");
+    };
+    let expected_valid_until = Some(DateTime::constant(2023, 11, 14, 22, 13, 40, 0));
+    assert_eq!(challenge.valid_until, expected_valid_until);
+
+    let paused = dialog.freeze().unwrap();
+
+    // Then: expires_at is derived strictly from HIBPA min_timeout (+60s), ignoring valid_until (+20s),
+    // while callers can still inspect valid_until on paused.pending_job.
+    assert_eq!(
+        paused.last_activity_at,
+        Timestamp::from_second(1_700_000_000).unwrap()
+    );
+    assert_eq!(
+        paused.expires_at,
+        Some(Timestamp::from_second(1_700_000_060).unwrap())
+    );
+    assert_eq!(
+        paused
+            .pending_job
+            .as_ref()
+            .and_then(|j| j.challenge().valid_until),
+        expected_valid_until
+    );
+
+    // And: Dialog::thaw does not enforce expires_at even after the clock moves well past expiry.
+    clock.advance(3_600);
+    let (mut thawed, pending) = Dialog::thaw(paused, &client, &creds).unwrap();
+    let Some(PendingResume::Open(resume)) = pending else {
+        panic!("expected PendingResume::Open after thaw");
+    };
+    let Step::Done(_) = thawed
+        .submit_tan(resume, &Tan::new("654321").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done after submitting TAN");
+    };
+    thawed.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn freeze_falls_back_to_hibpa_max_timeout_when_min_timeout_is_absent() {
+    // Given: HIBPA omits min_timeout (DE 8) and advertises only max_timeout=600s (DE 9).
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_login_sca(LoginScaMode::Exempt),
+    ));
+    let captures = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(InspectingTransport {
+        inner: Arc::clone(&bank),
+        captures,
+        rewrite_response: |resp| {
+            rewrite_response_inner_segments(resp, |inner| {
+                for seg in inner.iter_mut() {
+                    if seg.code == "HIBPA" && seg.elements.len() >= 9 {
+                        seg.elements[7] = Element::Empty;
+                    }
+                }
+            })
+        },
+    });
+
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let bank_cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://dummybank.invalid/fints",
+    )
+    .unwrap();
+    let client = BankClient::builder(
+        ProductId::new("TESTPRODUCT1").unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        bank_cfg,
+    )
+    .with_transport(transport)
+    .with_clock(clock)
+    .build()
+    .unwrap();
+
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let state = sync_and_select(&client, &creds, "12030000", "921", Some("iPhone-Push")).await;
+
+    // When: an open dialog is frozen.
+    let (dialog, step) = open(&client, &creds, &state).await.unwrap();
+    assert!(matches!(step, Step::Done(_)));
+    let paused = dialog.freeze().unwrap();
+
+    // Then: expires_at falls back to HIBPA max_timeout (+600s).
+    assert_eq!(
+        paused.expires_at,
+        Some(Timestamp::from_second(1_700_000_600).unwrap())
+    );
+
+    let (thawed, pending) = Dialog::thaw(paused, &client, &creds).unwrap();
+    assert!(pending.is_none());
+    thawed.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
 }
