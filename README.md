@@ -199,6 +199,20 @@ async fn resume_after_user_input(
 
 ---
 
+## Tested Banks
+
+| Bank (Backend) | Profile | Sync & `HKTAB` | Login SCA | Accounts | Balance | Transactions | Last Tested |
+|---|---|---|---|---|---|---|---|
+| **1822direkt** *(Finanz Informatik)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
+| **norisbank** *(Deutsche Bank)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
+| **comdirect** *(comdirect)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
+
+`✅` indicates a live read-only run using `default_profile()` covering synchronisation and TAN media discovery (`HKSYN`/`HKTAB`), login SCA (`open`), account discovery (`HIUPD`/`HKSPA`), balances (`HKSAL`), and statement retrieval (`HKCAZ`/`HKKAZ`).
+
+Other German FinTS 3.0 PIN/TAN banks often work out of the box through dynamic BPD/UPD negotiation. If you test `rs-fints` with another bank, please share your result using the [live bank testing guide](CONTRIBUTING.md#testing-with-your-bank).
+
+---
+
 ## Diagnostic CLI (`fints-diagnose`)
 
 The workspace includes an unpublished read-only CLI for probing bank capabilities, retrieving accounts, balances and transactions, and recording or replaying masked traces. Run these examples from the workspace root with your own bank settings and registered product ID. The CLI prompts for the PIN.
