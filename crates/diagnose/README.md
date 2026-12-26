@@ -4,7 +4,7 @@
 
 ## Examples
 
-Replace the example bank settings and product ID with your own. The CLI prompts for the PIN without echoing it on a terminal; follow any TAN or banking-app approval prompts.
+Replace the example bank settings and product ID with your own. On Unix terminals, the CLI prompts for the PIN without echoing it (`stty`); on Windows interactive terminals, set `FINTS_PIN` (or pipe stdin) instead. Follow any TAN or banking-app approval prompts.
 
 ```bash
 # Inspect capabilities and save a masked trace (0600 on Unix).
@@ -75,7 +75,8 @@ FETCH OPTIONS:
   --include-raw                Include Base64-encoded raw statement documents in JSON output
 
 SECRETS & PRIVACY:
-  Supply secrets via FINTS_PIN / FINTS_TAN environment variables or interactive stdin prompt.
+  Supply secrets via FINTS_PIN / FINTS_TAN environment variables or interactive stdin prompt
+  (hidden TTY PIN prompts use stty on Unix; Windows interactive terminals require FINTS_PIN).
   Review user-chosen TAN device names before posting `diagnose` output publicly.
 
 EXIT CODES:
@@ -96,7 +97,7 @@ In non-interactive mode, live connections require `FINTS_PIN`. Decoupled approva
 
 ## Credentials and Privacy
 
-Prefer the interactive PIN prompt over entering a PIN in a shell command: an inline `FINTS_PIN=...` assignment can be saved in shell history, and environment variables can be exposed to local processes or diagnostics. `FINTS_PIN` and `FINTS_TAN` are supported for automation; protect their delivery and environment. If `FINTS_PIN` is already set, it is used instead of prompting. Unlike the PIN prompt, manual TAN input may be echoed by the terminal.
+On Unix terminals, prefer the interactive PIN prompt (`stty` echo suppression) over entering a PIN in a shell command: an inline `FINTS_PIN=...` assignment can be saved in shell history, and environment variables can be exposed to local processes or diagnostics. On Windows interactive terminals, TTY echo suppression is not supported and the CLI fails closed, so set `FINTS_PIN` (or pipe stdin) instead. `FINTS_PIN` and `FINTS_TAN` are supported for automation; protect their delivery and environment. If `FINTS_PIN` is already set, it is used instead of prompting. Unlike the PIN prompt, manual TAN input may be echoed by the terminal.
 
 The default HTTP transport sends the PIN in the FinTS request over HTTPS using `rustls` with certificate verification. It rejects non-HTTPS URLs and blocks redirects. Base64 framing is not encryption. Verify the bank endpoint independently; a compromised machine or a trusted TLS-intercepting proxy can still expose credentials. The PIN is held in process memory while needed, and secret wrappers are zeroized when dropped; this is not a guarantee that every copy is erased.
 

@@ -132,7 +132,7 @@ Reports are especially welcome for bank backends that are not yet live-verified,
 
 ### How to Run a Read-Only Bank Probe
 
-Use the workspace [`fints-diagnose`](crates/diagnose/README.md) CLI from the `rs-fints/` directory (it prompts for your PIN without echoing it on a terminal):
+Use the workspace [`fints-diagnose`](crates/diagnose/README.md) CLI from the `rs-fints/` directory (on Unix terminals it prompts for your PIN without echoing it via `stty`; on Windows interactive terminals, set `FINTS_PIN`):
 
 ```bash
 # 1. Probe BPD/UPD capabilities, TAN methods, and dialog open while saving a masked trace (0600 on Unix).

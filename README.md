@@ -221,7 +221,7 @@ The workspace ships two companion crates (`publish = false`) covering both sides
 
 ### Client-Side Debugging: Diagnostic CLI (`fints-diagnose`)
 
-Probe bank capabilities, export versioned `"fints-diagnose/1"` JSON, capture best-effort structurally masked traces (`0600` on Unix, flushed even on error), and replay them offline. Run from the workspace root with your own bank settings and registered Product ID (the CLI prompts for the PIN without echoing it):
+Probe bank capabilities, export versioned `"fints-diagnose/1"` JSON, capture best-effort structurally masked traces (`0600` on Unix, flushed even on error), and replay them offline. Run from the workspace root with your own bank settings and registered Product ID (on Unix terminals, the CLI prompts for the PIN without echoing it via `stty`; on Windows interactive terminals, set `FINTS_PIN`):
 
 ```bash
 # Inspect capabilities and save a masked trace (0600 on Unix).
