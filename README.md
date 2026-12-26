@@ -1,5 +1,7 @@
 # rs-fints
 
+[![crates.io](https://img.shields.io/crates/v/rs-fints.svg)](https://crates.io/crates/rs-fints)
+[![docs.rs](https://docs.rs/rs-fints/badge.svg)](https://docs.rs/rs-fints)
 [![CI](https://github.com/imyumichan/rs-fints/actions/workflows/ci.yml/badge.svg)](https://github.com/imyumichan/rs-fints/actions/workflows/ci.yml)
 [![Docs](https://github.com/imyumichan/rs-fints/actions/workflows/docs.yml/badge.svg)](https://github.com/imyumichan/rs-fints/actions/workflows/docs.yml)
 [![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-blue.svg)](Cargo.toml)
@@ -53,8 +55,6 @@ Built for **cross-platform desktop** (Linux, macOS, Windows), **mobile** (iOS/An
 ## Installation & Prerequisites
 
 Minimum Supported Rust Version (MSRV): **Rust 1.88** (Edition 2024).
-
-> **Pre-release note:** `v0.1.0` is currently `[Unreleased]` and not yet published on crates.io. Until the first crates.io release is published, depend on the Git repository instead: `rs-fints = { git = "https://github.com/imyumichan/rs-fints" }` (add `, default-features = false` for a sans-I/O build).
 
 ```toml
 [dependencies]
@@ -308,10 +308,8 @@ Other German FinTS 3.0 PIN/TAN banks often work out of the box through dynamic B
 
 ## Documentation
 
-- **API Reference (local rustdoc preview):**
-  ```bash
-  cargo doc --no-deps --all-features --open
-  ```
+- **API Reference:** [docs.rs/rs-fints](https://docs.rs/rs-fints) (local preview: `cargo doc --no-deps --all-features --open`)
+- **Crate:** [crates.io/crates/rs-fints](https://crates.io/crates/rs-fints)
 - **Developer Guides:**
   - [Getting Started](docs/getting-started.md) — end-to-end integration walkthrough
   - [SCA & Session Lifecycle](docs/sca-and-session-lifecycle.md) — TAN state machine, decoupled polling, `9075`/`9941` handling, and `freeze`/`thaw`
