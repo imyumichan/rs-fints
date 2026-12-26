@@ -1,4 +1,4 @@
-//! 1-command masked FinTS 3.0 bank diagnostic CLI library facade (`fints-diagnose`).
+//! Read-only masked FinTS 3.0 bank diagnostic CLI library facade (`fints-diagnose`).
 //!
 //! Built strictly on `rs-fints`'s stable public API (with the `trace` feature for
 //! structural masking and offline replay, never `tooling`).

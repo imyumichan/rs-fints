@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "1-command masked FinTS 3.0 bank diagnostic CLI built on rs-fints"
+description = "Read-only masked FinTS 3.0 bank diagnostic CLI built on rs-fints"
 
 [features]
 default = ["http"]

@@ -461,7 +461,7 @@ impl DummyBankConfig {
     }
 
     /// Build the BPD segments for this bank configuration starting at `next_seg_num`.
-    pub fn build_bpd_segments(&self, next_seg_num: &mut u16) -> Vec<RawSegment> {
+    pub(crate) fn build_bpd_segments(&self, next_seg_num: &mut u16) -> Vec<RawSegment> {
         let mut segs = Vec::new();
         let alloc = |n: &mut u16| {
             let cur = *n;
@@ -728,7 +728,12 @@ impl DummyBankConfig {
 
     /// Build a `HITAB:4/5` segment listing all configured [`TestTanMediumFixture`] entries.
     #[must_use]
-    pub fn build_hitab_segment(&self, seg_num: u16, version: u16, ref_num: u16) -> RawSegment {
+    pub(crate) fn build_hitab_segment(
+        &self,
+        seg_num: u16,
+        version: u16,
+        ref_num: u16,
+    ) -> RawSegment {
         let mut elems = vec![Element::text("0")];
         for m in &self.tan_media {
             let mut comps = vec![
@@ -761,7 +766,12 @@ impl DummyBankConfig {
 
     /// Build a `HISPA:1–3` segment listing all configured [`TestSepaAccountFixture`] entries.
     #[must_use]
-    pub fn build_hispa_segment(&self, seg_num: u16, version: u16, ref_num: u16) -> RawSegment {
+    pub(crate) fn build_hispa_segment(
+        &self,
+        seg_num: u16,
+        version: u16,
+        ref_num: u16,
+    ) -> RawSegment {
         let mut elems = Vec::with_capacity(self.sepa_accounts.len());
         for a in &self.sepa_accounts {
             elems.push(Element::group(vec![
@@ -787,7 +797,7 @@ impl DummyBankConfig {
 
     /// Build a `HISAL:5–7` segment from `self.balance` echoing `account_elem`.
     #[must_use]
-    pub fn build_hisal_segment(
+    pub(crate) fn build_hisal_segment(
         &self,
         seg_num: u16,
         version: u16,
@@ -848,7 +858,7 @@ impl DummyBankConfig {
 
     /// Build a `HICAZ:1` segment carrying booked and optional pending CAMT.052 XML documents.
     #[must_use]
-    pub fn build_hicaz_segment(
+    pub(crate) fn build_hicaz_segment(
         seg_num: u16,
         ref_num: u16,
         account_elem: Element,
@@ -884,7 +894,7 @@ impl DummyBankConfig {
 
     /// Build a `HIKAZ:5–7` segment carrying optional booked MT940 and pending MT942 bytes.
     #[must_use]
-    pub fn build_hikaz_segment(
+    pub(crate) fn build_hikaz_segment(
         seg_num: u16,
         version: u16,
         ref_num: u16,
@@ -904,7 +914,11 @@ impl DummyBankConfig {
     }
 
     /// Build `HIUPA:4` and `HIUPD:6` segments for `user_id` starting at `next_seg_num`.
-    pub fn build_upd_segments(&self, user_id: &str, next_seg_num: &mut u16) -> Vec<RawSegment> {
+    pub(crate) fn build_upd_segments(
+        &self,
+        user_id: &str,
+        next_seg_num: &mut u16,
+    ) -> Vec<RawSegment> {
         let mut segs = Vec::new();
         let alloc = |n: &mut u16| {
             let cur = *n;
