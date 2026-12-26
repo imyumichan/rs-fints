@@ -1069,8 +1069,7 @@ async fn open_returns_no_bpd_for_two_step_tan_without_cached_bpd_but_allows_pin_
     assert!(bank.recorded_requests().is_empty());
 
     // 2. PIN-only (999 / default None) without cached BPD succeeds.
-    let unsynced_pin_only =
-        SessionState::new(Blz::new("12030000").unwrap(), creds.user_id.clone());
+    let unsynced_pin_only = SessionState::new(Blz::new("12030000").unwrap(), creds.user_id.clone());
     let (pin_dialog, pin_step) = open(&client, &creds, &unsynced_pin_only).await.unwrap();
     assert!(matches!(pin_step, Step::Done(_)));
     pin_dialog.end().await.unwrap();
