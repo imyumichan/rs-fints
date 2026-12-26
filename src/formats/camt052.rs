@@ -5,8 +5,8 @@ use std::str::FromStr;
 
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use jiff::civil::Date;
-use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Decoder, Reader, XmlVersion};
 use rust_decimal::Decimal;
 
 use crate::banks::BookingIdSource;
@@ -211,7 +211,7 @@ pub fn parse_camt052(
                 let local = local_name(e.name().as_ref())?;
                 validate_root(&stack, &local, &mut saw_root_doc, &mut saw_acct_rpt)?;
 
-                current_ccy_attr = extract_attr(&e, "Ccy")?;
+                current_ccy_attr = extract_attr(&e, "Ccy", reader.decoder())?;
                 text_buf.clear();
                 stack.push(local.clone());
 
@@ -242,9 +242,20 @@ pub fn parse_camt052(
             }
             Ok(Event::Text(e)) => {
                 let decoded = e
-                    .unescape()
+                    .decode()
                     .map_err(|err| FinTSError::Parse(format!("CAMT.052 XML text error: {err}")))?;
-                text_buf.push_str(&decoded);
+                let unescaped = quick_xml::escape::unescape(&decoded)
+                    .map_err(|err| FinTSError::Parse(format!("CAMT.052 XML text error: {err}")))?;
+                text_buf.push_str(&unescaped);
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let reference = e
+                    .decode()
+                    .map_err(|err| FinTSError::Parse(format!("CAMT.052 XML text error: {err}")))?;
+                let raw_reference = format!("&{reference};");
+                let unescaped = quick_xml::escape::unescape(&raw_reference)
+                    .map_err(|err| FinTSError::Parse(format!("CAMT.052 XML text error: {err}")))?;
+                text_buf.push_str(&unescaped);
             }
             Ok(Event::CData(e)) => {
                 let decoded = std::str::from_utf8(e.as_ref()).map_err(|err| {
@@ -888,15 +899,17 @@ fn local_name(raw: &[u8]) -> Result<String> {
     Ok(s.rsplit(':').next().unwrap_or(s).to_owned())
 }
 
-fn extract_attr(e: &BytesStart<'_>, target: &str) -> Result<Option<String>> {
+fn extract_attr(e: &BytesStart<'_>, target: &str, decoder: Decoder) -> Result<Option<String>> {
     for attr_res in e.attributes() {
         let attr = attr_res
             .map_err(|err| FinTSError::Parse(format!("CAMT.052 malformed XML attribute: {err}")))?;
         let key = local_name(attr.key.as_ref())?;
         if key == target {
-            let val = attr.unescape_value().map_err(|err| {
-                FinTSError::Parse(format!("CAMT.052 invalid attribute value: {err}"))
-            })?;
+            let val = attr
+                .decoded_and_normalized_value(XmlVersion::Implicit1_0, decoder)
+                .map_err(|err| {
+                    FinTSError::Parse(format!("CAMT.052 invalid attribute value: {err}"))
+                })?;
             return Ok(Some(val.into_owned()));
         }
     }

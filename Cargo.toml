@@ -35,7 +35,7 @@ tooling = []
 base64 = { version = "0.22", optional = true }
 encoding_rs = "0.8"
 jiff = { version = "0.2", features = ["serde"] }
-quick-xml = "0.37"
+quick-xml = "0.41"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"], optional = true }
 rust_decimal = { version = "1", features = ["serde-with-str"] }
@@ -47,5 +47,5 @@ zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 proptest = "1"
-dummybank = { path = "crates/dummybank" }
+dummybank = { version = "0.1.0", path = "crates/dummybank" }
 tokio = { version = "1", features = ["macros", "rt", "net", "io-util"] }

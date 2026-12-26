@@ -994,8 +994,10 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
                 writer.write_event(Event::End(e)).map_err(xml_write_err)?;
             }
             Ok(Event::Text(e)) => {
-                let raw = e
-                    .unescape()
+                let decoded = e
+                    .decode()
+                    .map_err(|err| FinTSError::Parse(format!("CAMT XML unescape error: {err}")))?;
+                let raw = quick_xml::escape::unescape(&decoded)
                     .map_err(|err| FinTSError::Parse(format!("CAMT XML unescape error: {err}")))?;
                 if let Some(masked) = mask_xml_text_for_path(&stack, &raw, masker) {
                     writer
@@ -1003,6 +1005,23 @@ fn mask_camt052_xml(xml: &[u8], masker: &mut TraceMasker) -> Result<Vec<u8>> {
                         .map_err(xml_write_err)?;
                 } else {
                     writer.write_event(Event::Text(e)).map_err(xml_write_err)?;
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                let reference = e
+                    .decode()
+                    .map_err(|err| FinTSError::Parse(format!("CAMT XML reference error: {err}")))?;
+                let raw_reference = format!("&{reference};");
+                let decoded = quick_xml::escape::unescape(&raw_reference)
+                    .map_err(|err| FinTSError::Parse(format!("CAMT XML reference error: {err}")))?;
+                if let Some(masked) = mask_xml_text_for_path(&stack, &decoded, masker) {
+                    writer
+                        .write_event(Event::Text(BytesText::new(&masked)))
+                        .map_err(xml_write_err)?;
+                } else {
+                    writer
+                        .write_event(Event::GeneralRef(e))
+                        .map_err(xml_write_err)?;
                 }
             }
             Ok(Event::CData(e)) => {
@@ -1911,7 +1930,7 @@ mod tests {
           <TxDtls>
             <Refs><EndToEndId>E2E-SECRET-42</EndToEndId><MndtId>MNDT-SECRET-9</MndtId></Refs>
             <RltdPties>
-              <Cdtr><Pty><Nm>Acme Landlord GmbH</Nm></Pty><Id><PrvtId><Othr><Id>CRED-ID-77</Id></Othr></PrvtId></Id></Cdtr>
+              <Cdtr><Pty><Nm>Acme &amp; Landlord GmbH</Nm></Pty><Id><PrvtId><Othr><Id>CRED-ID-77</Id></Othr></PrvtId></Id></Cdtr>
               <CdtrAcct><Id><IBAN>DE12500105170648489890</IBAN></Id></CdtrAcct>
             </RltdPties>
             <RmtInf><Ustrd>Rent March 2026 Apt 4B</Ustrd></RmtInf>
@@ -1930,6 +1949,9 @@ mod tests {
             "DE89370400440532013000",
             "DE12500105170648489890",
             "Acme Landlord GmbH",
+            "Acme",
+            "Landlord GmbH",
+            "&amp;",
             "Rent March 2026 Apt 4B",
             "4219.95",
             "E2E-SECRET-42",
