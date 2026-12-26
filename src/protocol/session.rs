@@ -276,7 +276,7 @@ pub struct PendingTransactionsState {
 #[non_exhaustive]
 #[allow(clippy::large_enum_variant)]
 pub enum PendingJobState {
-    /// Dialog initialization (`HKIDN` + `HKVVB` + `HKTAN:4`) awaiting SCA completion.
+    /// Dialog initialization (`HKIDN` + `HKVVB` + `HKTAN` process `4`) awaiting SCA completion.
     Open {
         /// Active TAN continuation metadata.
         tan: PendingTanMeta,

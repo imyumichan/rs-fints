@@ -13,7 +13,7 @@ impl Dialog {
     ///
     /// - Negotiates the highest mutually supported `HKSAL` version (`5..=7`) from BPD.
     /// - Respects `HISPAS.national_account_allowed` when formatting `KTI` on `v7`.
-    /// - Attaches `HKTAN:4` per `HIPINS`/profile/learned rules, performs a single automatic
+    /// - Attaches `HKTAN` process `4` per `HIPINS`/profile/learned rules, performs a single automatic
     ///   retry + learning on `9075`, completes immediately on `3076` exemption, or pauses
     ///   with [`Step::NeedTan`] on `0030`/`3955` (supporting `submit_tan`, `poll`, `cancel`,
     ///   and `freeze`/`thaw`).

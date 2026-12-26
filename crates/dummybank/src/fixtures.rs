@@ -111,7 +111,7 @@ pub struct TestCamtPage {
     pub fail_with_code: Option<(String, String)>,
     /// Emit a single `9075` SCA-required response when `HKTAN` is absent on this page.
     pub require_9075_if_no_hktan: bool,
-    /// Reject requests missing a valid `HKTAN:4` for `HKCAZ` with return code `9370`.
+    /// Reject requests missing a valid `HKTAN` process `4` for `HKCAZ` with return code `9370`.
     pub reject_missing_hktan_with_9370: bool,
 }
 
@@ -132,7 +132,7 @@ pub struct TestMt940Page {
     pub fail_with_code: Option<(String, String)>,
     /// Emit a single `9075` SCA-required response when `HKTAN` is absent on this page.
     pub require_9075_if_no_hktan: bool,
-    /// Reject requests missing a valid `HKTAN:4` for `HKKAZ` with return code `9370`.
+    /// Reject requests missing a valid `HKTAN` process `4` for `HKKAZ` with return code `9370`.
     pub reject_missing_hktan_with_9370: bool,
 }
 

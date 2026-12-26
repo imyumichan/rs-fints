@@ -115,7 +115,7 @@ async fn configure_tan(
 }
 ```
 
-Note: `fetch_tan_media` runs in its own short-lived dialog (`HKTAB:4/5` + `HKTAN:4` without `tan_medium_name` in DE 11) and closes cleanly with `HKEND:1`.
+Note: `fetch_tan_media` runs in its own short-lived dialog (`HKTAB:4/5` + `HKTAN` process `4` without `tan_medium_name` in DE 11) and closes cleanly with `HKEND:1`.
 
 ## 6. Opening a Dialog and Running Jobs
 

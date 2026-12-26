@@ -57,7 +57,7 @@ pub enum InitMode {
     },
 }
 
-/// Explicit per-order override for attaching `HKTAN:4` regardless of `HIPINS`.
+/// Explicit per-order override for attaching `HKTAN` process `4` regardless of `HIPINS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TanOverride {
     /// Always attach `HKTAN` for this order code.
