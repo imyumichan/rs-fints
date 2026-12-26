@@ -38,10 +38,13 @@ For every dialog init or business order, `rs-fints` decides whether to attach `H
    - `InitMode::DirectPinOnly` (e.g., the opt-in `ing` preset) → never attaches `HKTAN`. With `"999"` (as in `ing`), the whole dialog is PIN-only, so rule 1 also applies to every business order.
    - Explicit `BankProfile::tan_overrides` for `"HKIDN"` → honored.
    - Otherwise → attaches `HKTAN:4` whenever BPD advertises `HKTAN >= 6`.
-3. **Business orders (`HKSAL`, `HKCAZ`, `HKKAZ`, `HKSPA`, `HKTAB`):**
+3. **Business orders (`HKSAL`, `HKCAZ`, `HKKAZ`, `HKSPA`):**
    1. `BankProfile::tan_overrides` (e.g., the opt-in `consorsbank` preset forces `HKTAN` on `HKSAL`/`HKKAZ`).
    2. `SessionState::tan_required_learned` (order codes learned from prior `9075` responses).
    3. `Bpd::tan_required_by_hipins(order_code)` from the bank's `HIPINS:1` segment.
+4. **TAN media discovery (`HKTAB` via `fetch_tan_media`):**
+   - Unconditionally attaches `HKTAN` process `4` (with `order_code = "HKTAB"` and no `tan_medium_name` in DE 11) whenever the requested `security_function` is not PIN-only (`"999"`).
+   - Does not call `should_attach_hktan`, does not consult `BankProfile::tan_overrides`, `SessionState::tan_required_learned`, or `HIPINS:1`, and does not perform `9075` retry or learning.
 
 ### Automatic `9075` Single Retry & Learning
 

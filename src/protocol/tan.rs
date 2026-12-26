@@ -105,9 +105,14 @@ pub struct TanChallenge {
 ///    - Else if `profile.tan_overrides` explicitly specifies `HKIDN` → honor override
 ///      (requiring negotiated `HKTAN >= 6` for `Always`).
 ///    - Else → `true` when BPD advertises `HKTAN >= 6`.
-/// 3. For business orders (`HKSAL`, `HKCAZ`, `HKKAZ`, `HKSPA`, `HKTAB`, ...):
+/// 3. For business orders (`HKSAL`, `HKCAZ`, `HKKAZ`, `HKSPA`, ...):
 ///    - Check `profile.tan_overrides` → else `session.tan_required_learned`
 ///      → else `bpd.tan_required_by_hipins(order_code)` (default `false`).
+///
+/// Note: `fetch_tan_media` (`HKTAB`) does not call this helper; it unconditionally
+/// attaches `HKTAN` process `4` (without `tan_medium_name` in DE 11) whenever
+/// `security_function` is not PIN-only (`"999"`), without consulting `HIPINS`,
+/// `tan_overrides`, or `tan_required_learned` and without `9075` retry/learning.
 #[must_use]
 pub fn should_attach_hktan(
     sec_func: &SecurityFunction,
