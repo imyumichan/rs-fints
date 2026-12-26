@@ -16,14 +16,16 @@ This guide helps callers troubleshoot `rs-fints` integrations: it covers selecte
 | `3920` | Warning | List of allowed two-step security functions for this user. | Stored in `SessionState::allowed_security_functions`. |
 | `3955` | Warning | Decoupled pushTAN approval initiated. | `Step::NeedTan` with `challenge.decoupled == true`; call `Dialog::poll` after `not_before`. |
 | `3956` / `3957` | Warning | Decoupled approval still pending. | `Dialog::poll` returns `Step::NeedTan` again with updated `not_before` and `polls_remaining`. |
-| `9075` | Error | Order requires Strong Customer Authentication. | `rs-fints` learns the order in `SessionState::tan_required_learned` and retries once automatically (unless `9800` ended the dialog). PIN-only (`"999"`) dialogs, including the `ing` preset, neither learn nor retry; select a two-step TAN method (and, with a `DirectPinOnly` profile such as `ing`, switch to a profile without it). |
-| `9370` | Error | Insufficient authorization or missing required signature (`ErrorCategory::Unsupported`). | Not auto-retried and not learned. Verify account permissions in `HIUPD`, or attach `HKTAN` process `4` via `BankProfile::tan_overrides` if a bank requires TAN despite `HIPINS = N`. |
+| `9000` | Error | Order or message outcome unknown (`ErrorCategory::OutcomeUnknown`). | Treat status as indeterminate; do not blindly assume success or failure. |
+| `9040` / `9955` / `9999` | Error | Temporary bank or processing failure (`ErrorCategory::Temporary`). | Retry later with backoff. |
+| `9075` | Error | Order requires Strong Customer Authentication (`ErrorCategory::ScaRequired`). | `rs-fints` learns the order in `SessionState::tan_required_learned` and retries once automatically (unless `9800` ended the dialog). PIN-only (`"999"`) dialogs, including the `ing` preset, neither learn nor retry; select a two-step TAN method (and, with a `DirectPinOnly` profile such as `ing`, switch to a profile without it). |
+| `9370` (also `9030` / `9160` / `9380`) | Error | Unsupported job/feature, insufficient authorization, or missing required signature (`ErrorCategory::Unsupported`). | Not auto-retried and not learned. Verify account/BPD permissions in `HIUPD`/BPD, or for `9370` attach `HKTAN` process `4` via `BankProfile::tan_overrides` if a bank requires TAN despite `HIPINS = N`. |
 | `9391` | Error | Bank rejected cached `system_id` (`ErrorCategory::InvalidSystemId`). | Reset `state.system_id = SystemId::unassigned()` and re-run `synchronise`. |
 | `9800` | Error | Bank terminated the FinTS dialog. | `dialog.is_ended()` becomes `true`; persist `dialog.session_state()` and open a new dialog. |
 | `9910` / `9942` | Error | Invalid PIN or user credentials (`ErrorCategory::WrongPin`). | Prompt user; **do not** loop retries automatically (3 wrong PINs typically lock German bank accounts). |
 | `9930` / `9931` | Error | Account or PIN/TAN access locked (`ErrorCategory::AccountLocked`). | Stop retrying; direct user to their bank's unlock procedure. |
-| `9941` | Error | Submitted TAN was invalid. | If retryable (no `9800`/`9210`/`9931`/`9943`/`9951`), `submit_tan` returns `Step::NeedTan` with `challenge.rejected`. |
-| `9943` / `9951` | Error | TAN already used / challenge expired. | Restart the order to obtain a fresh challenge. |
+| `9941` | Error | Submitted TAN was invalid (`ErrorCategory::WrongTan`). | If retryable (no `9800`/`9210`/`9931`/`9943`/`9951`), `submit_tan` returns `Step::NeedTan` with `challenge.rejected`. |
+| `9943` / `9951` | Error | TAN already used / challenge expired (`ErrorCategory::TanAlreadyUsed` / `ErrorCategory::TanExpired`). | Restart the order to obtain a fresh challenge. |
 
 ## Diagnosing Common Integration Issues
 
