@@ -55,6 +55,8 @@ Built for **cross-platform desktop** (Linux, macOS, Windows), **mobile** (iOS/An
 
 Minimum Supported Rust Version (MSRV): **Rust 1.88** (Edition 2024).
 
+> **Pre-release note:** `v0.1.0` is currently `[Unreleased]` and not yet published on crates.io. Until the first crates.io release is published, depend on the Git repository instead: `rs-fints = { git = "https://github.com/imyumichan/rs-fints" }` (add `, default-features = false` for a sans-I/O build).
+
 ```toml
 [dependencies]
 # Default: includes pure-Rust HTTPS transport (reqwest + rustls)
