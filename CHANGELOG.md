@@ -21,7 +21,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Structural PII-masked trace recording and deterministic offline replay (`trace` feature).
 - **Opt-in bank profiles, directory lookup, and quirks:**
   - Generic `default_profile()` (`ProfileMaturity::Verified`, live-tested against 1822direkt, norisbank, and comdirect) applied for every BLZ, explicit opt-in `Provisional` presets (`ing`, `consorsbank`, `dkb`), `ProfileMaturity` tagging, `CsvBankDirectory`, and 3-stage `QuirkPipeline`.
-- **Workspace utilities & CI:**
+- **Workspace utilities & licensing:**
   - Three unpublished companion crates: in-process synthetic FinTS 3.0 server ([`crates/dummybank`](crates/dummybank/README.md)), read-only masked diagnostic CLI ([`crates/diagnose`](crates/diagnose/README.md), `fints-diagnose`), and workspace maintenance tasks ([`crates/xtask`](crates/xtask/README.md), `cargo xtask update-docs`).
   - Dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
-  - Split GitHub Actions workflows for core library (`ci.yml`), auxiliary crates (`crates.yml`), and documentation integrity (`docs.yml`).

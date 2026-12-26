@@ -21,7 +21,7 @@ env:
 
 jobs:
   lint:
-    name: "Core: Format, Clippy & TLS"
+    name: "Lint & Policy"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -32,31 +32,26 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting (rs-fints)
-        run: cargo fmt -p rs-fints -- --check
+      - name: "Workspace: Check formatting"
+        run: cargo fmt --all -- --check
 
-      - name: Clippy (rs-fints, no default features)
+      - name: "Core: Clippy (no default features)"
         run: cargo clippy -p rs-fints --no-default-features -- -D warnings
 
-      - name: Clippy (rs-fints, all targets & features)
-        run: cargo clippy -p rs-fints --all-targets --all-features -- -D warnings
+      - name: "Crates: Clippy (fints-diagnose, no default features)"
+        run: cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings
 
-      - name: Verify pure-Rust TLS (no OpenSSL / native-tls)
-        run: |
-          tree_out="$(cargo tree -p rs-fints --all-features)"
-          if printf '%s\n' "$tree_out" | grep -E '\b(openssl|openssl-sys|native-tls)\b'; then
-            echo "Forbidden native TLS / OpenSSL dependency detected!"
-            exit 1
-          fi
+      - name: "Workspace: Clippy (all targets & features)"
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Enforce deny.toml policies (licenses, bans, sources, advisories)
+      - name: "Policy: Enforce deny.toml (licenses, pure-Rust TLS bans, sources, advisories)"
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
           arguments: --all-features
 
   test:
-    name: "Core: Test (${{ matrix.os }})"
+    name: "Test (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -69,17 +64,29 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check sans-I/O library (--no-default-features)
+      - name: "Core: Check sans-I/O library (--no-default-features)"
         run: cargo check -p rs-fints --no-default-features
 
-      - name: Test sans-I/O (--no-default-features)
+      - name: "Core: Test sans-I/O (--no-default-features)"
         run: cargo test -p rs-fints --lib --tests --no-default-features -- --skip doc_check_
 
-      - name: Test default features (http)
+      - name: "Core: Test default features (http)"
         run: cargo test -p rs-fints --lib --tests -- --skip doc_check_
 
-      - name: Test trace feature (--no-default-features --features trace)
+      - name: "Core: Test trace feature (--no-default-features --features trace)"
         run: cargo test -p rs-fints --lib --tests --no-default-features --features trace -- --skip doc_check_
 
-      - name: Test all features (--all-features)
+      - name: "Core: Test all features (--all-features)"
         run: cargo test -p rs-fints --lib --tests --all-features -- --skip doc_check_
+
+      - name: "Crates: Test dummybank"
+        run: cargo test -p dummybank --lib --tests --all-features -- --skip doc_check_
+
+      - name: "Crates: Test fints-diagnose offline-only (--no-default-features)"
+        run: cargo test -p fints-diagnose --lib --bins --tests --no-default-features -- --skip doc_check_
+
+      - name: "Crates: Test fints-diagnose (--all-features)"
+        run: cargo test -p fints-diagnose --lib --bins --tests --all-features -- --skip doc_check_
+
+      - name: "Crates: Test xtask"
+        run: cargo test -p xtask --lib --bins --tests --all-features -- --skip doc_check_

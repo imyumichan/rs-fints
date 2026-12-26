@@ -72,7 +72,7 @@ When changing public APIs or protocol behavior, review the matching guides:
 
 ## Running the Full CI Verification Suite Locally
 
-GitHub Actions splits verification into three workflows — **CI** (`.github/workflows/ci.yml` for core `rs-fints`), **Crates** (`.github/workflows/crates.yml` for `dummybank`, `fints-diagnose`, and `xtask`), and **Docs** (`.github/workflows/docs.yml` for rustdoc, doctests, and `doc_check_*` sync/link checks).
+GitHub Actions splits verification into two workflows — **CI** (`.github/workflows/ci.yml` for workspace formatting, Clippy, `deny.toml` policy/TLS bans, and cross-platform tests across `rs-fints`, `dummybank`, `fints-diagnose`, and `xtask`) and **Docs** (`.github/workflows/docs.yml` for rustdoc, doctests, and `doc_check_*` sync/link checks).
 
 Run these commands from the `rs-fints/` directory before opening a pull request:
 
