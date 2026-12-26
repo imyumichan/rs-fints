@@ -16,6 +16,7 @@ keywords = ["fints", "hbci", "banking", "sepa", "camt"]
 categories = ["api-bindings", "finance"]
 exclude = [
     ".github/",
+    ".githooks/",
     "deny.toml",
     "CONTRIBUTING.md",
     "tests/",
