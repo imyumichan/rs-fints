@@ -117,7 +117,17 @@ Stateless web servers, background workers, and mobile apps can suspend an open d
 2. Serialize with `paused.to_json()?`, encrypt + authenticate the blob (AEAD / HMAC bound to user and tenant ID), and store it in your session store (Redis, database, keychain).
 3. On the follow-up request, verify and decrypt the blob, deserialize with `PausedDialog::from_json(&json)?`, and restore via:
    ```rust
-   let (mut dialog, pending) = Dialog::thaw(paused, &client, &creds)?;
+   use rs_fints::{BankClient, Credentials, Dialog, PausedDialog, PendingResume};
+
+   fn restore_paused(
+       json: &str,
+       client: &BankClient,
+       creds: &Credentials,
+   ) -> rs_fints::Result<(Dialog, Option<PendingResume>)> {
+       let paused = PausedDialog::from_json(json)?;
+       let (dialog, pending) = Dialog::thaw(paused, client, creds)?;
+       Ok((dialog, pending))
+   }
    ```
    - `Dialog::thaw` rejects mismatched `blz`, `url`, or `user_id` with `FinTSError::ThawMismatch`.
    - `pending` is `Option<PendingResume>` (`Open`, `SepaAccounts`, `Balance`, or `Transactions`), carrying the exact typed `Resume<T>` token needed for `submit_tan`, `poll`, or `cancel`. `PendingResume::TanMedia` (and `PendingJobState::TanMedia`) is reserved: `fetch_tan_media` currently does not pause for interactive TAN and instead returns `FinTSError::UnsupportedOperation` if a bank challenges `HKTAB`.

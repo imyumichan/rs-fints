@@ -297,9 +297,9 @@ pub use types::{
 pub use wire::WireError;
 
 // Compile-check Rust examples in top-level Markdown guides during `cargo test --doc`.
-// Feature gates match each guide's snippets (`README.md`/`getting-started.md` require `http`;
-// `troubleshooting.md` requires `http` + `trace`), so all guides are exercised under default
-// and `--all-features` doctest runs.
+// Feature gates match each guide's snippets (`sca-and-session-lifecycle.md` is sans-I/O;
+// `README.md`/`getting-started.md` require `http`; `troubleshooting.md` requires `http` + `trace`),
+// so all guides are exercised under `--no-default-features`, default, and `--all-features` doctest runs.
 #[cfg(doctest)]
 mod external_docs {
     #[cfg(feature = "http")]
@@ -309,6 +309,9 @@ mod external_docs {
     #[cfg(feature = "http")]
     #[doc = include_str!("../docs/getting-started.md")]
     mod getting_started {}
+
+    #[doc = include_str!("../docs/sca-and-session-lifecycle.md")]
+    mod sca_and_session_lifecycle {}
 
     #[cfg(all(feature = "http", feature = "trace"))]
     #[doc = include_str!("../docs/troubleshooting.md")]

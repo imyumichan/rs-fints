@@ -52,7 +52,7 @@ All contributions must uphold the crate's non-negotiable invariants:
 7. **Public API & Markdown documentation:**
    - `#![warn(missing_docs)]` is enabled, and the `Docs` workflow runs rustdoc with `RUSTDOCFLAGS="-D warnings"` under `--no-default-features` and `--workspace --all-features`.
    - Avoid intra-doc links to feature-gated items (`HttpTransport`, `trace`, `protocol`, `segments`, `wire`) from always-compiled modules so `--no-default-features` rustdoc remains warning-free.
-   - Rust code blocks in `README.md`, `docs/getting-started.md`, `docs/troubleshooting.md`, and `crates/dummybank/README.md` are compiled as doctests via `#[cfg(doctest)]`.
+   - Rust code blocks in `README.md`, `docs/getting-started.md`, `docs/sca-and-session-lifecycle.md`, `docs/troubleshooting.md`, and `crates/dummybank/README.md` are compiled as doctests via `#[cfg(doctest)]`.
    - Keep generated documentation synchronized whenever profiles or CLI flags change:
      - `cargo xtask update-docs` refreshes both the built-in bank profiles table in [docs/troubleshooting.md](docs/troubleshooting.md) and the generated `--help` block in [crates/diagnose/README.md](crates/diagnose/README.md).
    - Name documentation synchronization and integrity tests with the `doc_check_` prefix so CI separates them into `.github/workflows/docs.yml` while local `cargo test` runs everything.
