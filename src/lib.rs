@@ -205,8 +205,11 @@
 //!   values in `Debug` and `Display`. Outgoing PIN/TAN wire buffers are also zeroized on drop.
 //! - **Pure-Rust TLS & redirect blocking:** when the `http` feature is enabled,
 //!   `HttpTransport` uses `rustls` exclusively (OpenSSL and `native-tls` are banned),
-//!   blocks all `3xx` redirects so PIN-bearing POST payloads are never forwarded, and
-//!   rejects non-`https://` URLs.
+//!   unconditionally blocks all `3xx` redirects so PIN-bearing POST payloads are never
+//!   forwarded, and rejects non-`https://` URLs before sending any bytes (with non-HTTP(S)
+//!   schemes and non-loopback `http://` unconditionally blocked, and plaintext loopback
+//!   `http://` to `127.0.0.1`, `[::1]`, or `localhost` permitted only via explicit opt-in
+//!   `HttpTransport::allow_insecure_loopback_for_tests`).
 //! - **Read-only wire allowlist:** `DialogCore::exchange_with_quirks` enforces an explicit
 //!   allowlist of read-only FinTS business segments (and `HKTAN` referenced order codes)
 //!   before envelope wrapping or transport I/O, rejecting disallowed segments with

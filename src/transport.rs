@@ -71,13 +71,15 @@ mod http_impl {
 
     /// Built-in FinTS 3.0 HTTPS transport backed by `reqwest` and `rustls`.
     ///
-    /// Security invariants enforced unconditionally:
-    /// - Uses `rustls` TLS exclusively (never OpenSSL).
-    /// - Disables HTTP redirects (`redirect::Policy::none()`) so `3xx` responses return
-    ///   [`TransportErrorKind::RedirectBlocked`] without re-transmitting PIN-bearing payloads.
-    /// - Rejects non-`https://` URLs with [`TransportErrorKind::InsecureUrl`] before sending
-    ///   any bytes, unless [`Self::allow_insecure_loopback_for_tests`] is explicitly enabled
-    ///   and the URL targets `127.0.0.1`, `[::1]`, or `localhost`.
+    /// Security invariants:
+    /// - Unconditionally uses `rustls` TLS exclusively (never OpenSSL).
+    /// - Unconditionally disables HTTP redirects (`redirect::Policy::none()`) so `3xx` responses
+    ///   return [`TransportErrorKind::RedirectBlocked`] without re-transmitting PIN-bearing payloads.
+    /// - Unconditionally rejects non-HTTP(S) schemes and non-loopback `http://` URLs with
+    ///   [`TransportErrorKind::InsecureUrl`] before sending any bytes. By default all non-`https://`
+    ///   URLs are rejected; plaintext `http://` to loopback hosts (`127.0.0.1`, `[::1]`, or
+    ///   `localhost`) is permitted only when explicitly opted in via
+    ///   [`Self::allow_insecure_loopback_for_tests`].
     /// - Standard Base64-encodes outgoing messages with `Content-Type: text/plain` (wiping the
     ///   temporary encoded string via `Zeroizing`) and Base64-decodes incoming responses after
     ///   stripping ASCII whitespace.

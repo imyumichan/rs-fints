@@ -316,8 +316,8 @@ See the [dummybank guide](crates/dummybank/README.md) for configuration builders
 - **Zeroized secrets:** `Pin` and `Tan` wipe memory on drop, redact `Debug`/`Display`, and do not implement `serde::Serialize`
 - **PIN/TAN in transit:** The default `HttpTransport` encrypts FinTS requests with HTTPS and verifies the server certificate. Verify the bank endpoint independently; a trusted TLS-intercepting proxy can read requests. Custom transports must provide their own equivalent protection.
 - **Pure-Rust TLS only:** `reqwest` with `rustls-tls`; `openssl`, `openssl-sys`, and `native-tls` are denied via `deny.toml` and CI
-- **Redirect blocking:** `HttpTransport` rejects all `3xx` redirects (`TransportErrorKind::RedirectBlocked`) so PIN-bearing POST bodies are never re-sent
-- **Strict HTTPS:** non-`https://` URLs are rejected before any bytes are transmitted
+- **Redirect blocking:** `HttpTransport` unconditionally rejects all `3xx` redirects (`TransportErrorKind::RedirectBlocked`) so PIN-bearing POST bodies are never re-sent
+- **Strict HTTPS:** non-`https://` URLs are rejected before any bytes are transmitted (non-HTTP(S) schemes and non-loopback `http://` are unconditionally blocked; plaintext `http://` to loopback `127.0.0.1`, `[::1]`, or `localhost` requires explicit opt-in via `HttpTransport::allow_insecure_loopback_for_tests`)
 - **Exact decimal arithmetic:** all monetary values use `rust_decimal::Decimal` with zero floating-point conversion and no silently invented currencies or dates
 
 ---

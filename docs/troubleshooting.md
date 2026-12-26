@@ -39,7 +39,7 @@ The bank's BPD did not advertise any segment version that intersects with the ve
 The negotiated segment version requires account fields absent from `Account` (e.g., `HKSAL:7` / `HKCAZ:1` require an `iban`, while `HKSAL:5–6` / `HKKAZ:5–6` require national `blz` and `account_number`). Call `dialog.fetch_sepa_accounts()` (`HKSPA`) right after `open` to enrich `HIUPD` accounts with IBAN/BIC details.
 
 ### `TransportErrorKind::RedirectBlocked` or `InsecureUrl`
-`HttpTransport` unconditionally blocks HTTP `3xx` redirects and non-`https://` URLs to prevent credential leakage. Check whether your bank moved its FinTS PIN/TAN endpoint URL in the latest DK `fints_institute.csv` directory and update `BankConfig::url` directly.
+`HttpTransport` unconditionally blocks HTTP `3xx` redirects, non-HTTP(S) schemes, and non-loopback `http://` URLs to prevent credential leakage. Plaintext `http://` is permitted only for loopback hosts (`127.0.0.1`, `[::1]`, or `localhost`) when explicitly opted in via `HttpTransport::allow_insecure_loopback_for_tests(true)` for local integration tests. Check whether your bank moved its FinTS PIN/TAN endpoint URL in the latest DK `fints_institute.csv` directory and update `BankConfig::url` directly.
 
 ### `FinTSError::ThawMismatch`
 `Dialog::thaw` detected that the `PausedDialog`'s `blz`, `url`, or `user_id` does not match the `BankClient` or `Credentials` supplied to `thaw`. Verify that your session store keys paused dialogs by user and bank identity and that `Credentials::user_id` was updated if the bank previously sent `3072`.
