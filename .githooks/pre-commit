@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+if ! command -v cargo-deny >/dev/null 2>&1; then
+    printf '%s\n' \
+        'cargo-deny is required by the pre-commit hook.' \
+        'Install it with: cargo install cargo-deny --locked' >&2
+    exit 1
+fi
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+cargo deny --all-features check

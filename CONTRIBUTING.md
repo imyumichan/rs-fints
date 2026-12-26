@@ -76,6 +76,22 @@ GitHub Actions splits verification into three workflows — **CI** (`.github/wor
 
 Run these commands from the `rs-fints/` directory before opening a pull request:
 
+### Enable the Local Pre-commit Hook
+
+The repository hook checks workspace dependency policies before each commit.
+Install `cargo-deny` and enable the hook path once per clone:
+
+```bash
+cargo install cargo-deny --locked
+git config core.hooksPath .githooks
+```
+
+The hook fails closed if `cargo-deny` is missing. To run its check manually:
+
+```bash
+cargo deny --all-features check
+```
+
 ```bash
 # 1. Formatting
 cargo fmt --all -- --check
@@ -87,8 +103,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # 3. Pure-Rust TLS & dependency policy checks (entire workspace)
 ! cargo tree --workspace --all-features | grep -E '\b(openssl|openssl-sys|native-tls)\b'
-# Optional locally (enforced in CI via deny.toml; requires `cargo install cargo-deny`):
-cargo deny check --all-features
+# Dependency policy (also enforced by the local pre-commit hook and CI):
+cargo deny --all-features check
 
 # 4. Functional tests (core library + auxiliary crates)
 cargo test -p rs-fints --lib --tests --no-default-features -- --skip doc_check_
