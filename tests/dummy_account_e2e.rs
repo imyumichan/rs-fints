@@ -729,4 +729,34 @@ mod http_e2e {
 
         server_handle.abort();
     }
+
+    #[tokio::test]
+    async fn http_accepts_https_url_and_classifies_tls_handshake_failure_offline() {
+        // Bind a local TCP listener that responds with a TLS 1.2 Fatal HandshakeFailure
+        // alert so a strict default HttpTransport (no insecure loopback flag) validates
+        // https:// and hits TransportErrorKind::Tls deterministically offline.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                // TLS 1.2 Fatal Alert: HandshakeFailure (0x28)
+                let _ = stream
+                    .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28])
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let transport = HttpTransport::new().unwrap();
+        let err = transport
+            .exchange(&format!("https://{addr}/fints"), b"HNHBK:1:3'")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, TransportErrorKind::Tls);
+
+        server.abort();
+    }
 }

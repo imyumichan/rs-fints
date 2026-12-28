@@ -3,11 +3,14 @@
 #![cfg(feature = "tooling")]
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use proptest::prelude::*;
-use rs_fints::return_code::{ResponseCodes, ReturnCodeKind, ReturnCodeScope, classify};
+use rs_fints::protocol::DialogCore;
+use rs_fints::protocol::tan::{build_challenge, should_attach_hktan};
+use rs_fints::return_code::{ResponseCodes, ReturnCode, ReturnCodeKind, ReturnCodeScope, classify};
 use rs_fints::segments::balance::{decode_hisal, encode_hksal};
 use rs_fints::segments::dialog::decode_hisyn;
 use rs_fints::segments::params::{
@@ -15,7 +18,7 @@ use rs_fints::segments::params::{
     decode_hispas, decode_hitans, decode_hiupa, decode_hiupd, decode_param_segment,
 };
 use rs_fints::segments::tan::{
-    HktanRequest, TanMedia, TanProcess, decode_hhduc, decode_hitab, decode_hitan,
+    HitanResponse, HktanRequest, TanMedia, TanProcess, decode_hhduc, decode_hitab, decode_hitan,
 };
 use rs_fints::segments::transactions::{
     decode_hicaz, decode_hikaz, decode_hispa, encode_hkcaz, encode_hkkaz, encode_hkspa,
@@ -23,11 +26,15 @@ use rs_fints::segments::transactions::{
 use rs_fints::segments::{
     CodecError, ParsedSegment, deg_components, opt_u16, opt_u32, parse_jn, req_str, req_u16,
 };
-use rs_fints::wire::envelope::{EnvelopeConfig, unwrap_pin_tan, wrap_pin_tan};
-use rs_fints::wire::{Element, RawSegment, WireError, serialize, tokenize};
+use rs_fints::wire::envelope::{
+    EnvelopeConfig, unwrap_pin_tan, unwrap_pin_tan_with_inner_transform, wrap_pin_tan,
+};
+use rs_fints::wire::{Element, RawSegment, WireError, serialize, serialize_segment_into, tokenize};
 use rs_fints::{
-    Account, AccountCapabilities, AccountKey, Bic, Blz, Bpd, Currency, DateRange, ErrorCategory,
-    FinTSError, Iban, Pin, SecurityFunction, SystemId, Tan, Upd, UserId, accounts_from_upd,
+    Account, AccountCapabilities, AccountKey, BankClient, BankConfig, Bic, Blz, BoxFuture, Bpd,
+    Credentials, Currency, DateRange, ErrorCategory, FinTSError, Iban, Pin, ProductId,
+    ProductVersion, QuirkPipeline, SecurityFunction, SessionState, SystemId, Tan, TanOverride,
+    TaskReference, Transport, TransportError, Upd, UserId, accounts_from_upd,
 };
 
 fn dummy_envelope_config(sec_func: &str) -> EnvelopeConfig {
@@ -2525,6 +2532,421 @@ fn bpd_upd_resilience_camt_selection_and_account_derivation_fallbacks() {
     assert!(derived[1].capabilities.camt);
     assert!(derived[1].capabilities.mt940);
     assert_eq!(derived[1].capabilities.days_stored, Some(90));
+}
+
+struct FixedResponseTransport(Vec<u8>);
+
+impl Transport for FixedResponseTransport {
+    fn exchange<'a>(
+        &'a self,
+        _url: &'a str,
+        _fints_message: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        let resp = self.0.clone();
+        Box::pin(async move { Ok(resp) })
+    }
+}
+
+#[tokio::test]
+async fn protocol_client_dialog_core_and_tan_edge_cases() {
+    // 1. BankClient Debug, bank() getter, and BankClientBuilder::with_quirks
+    let inner = b"HIRMG:2:2+0010::OK'";
+    let mismatched_msg_num_resp = format!(
+        "HNHBK:1:3+000000000000+300+DLG-MISMATCH+99'HNVSD:999:1+@{}@{}'HNHBS:3:1+99'",
+        inner.len(),
+        std::str::from_utf8(inner).unwrap()
+    )
+    .into_bytes();
+
+    let bank_cfg = BankConfig::new(
+        Blz::new("10000000").unwrap(),
+        "https://fints.example.invalid/fints",
+    )
+    .unwrap();
+    let client = BankClient::builder(
+        ProductId::new("TESTPROD1").unwrap(),
+        ProductVersion::new("1.0").unwrap(),
+        bank_cfg.clone(),
+    )
+    .with_quirks(QuirkPipeline::empty())
+    .with_transport(Arc::new(FixedResponseTransport(mismatched_msg_num_resp)))
+    .build()
+    .unwrap();
+
+    assert_eq!(client.bank(), &bank_cfg);
+    let debug_str = format!("{client:?}");
+    assert!(debug_str.contains("BankClient"));
+    assert!(debug_str.contains("TESTPROD1"));
+    assert!(debug_str.contains("fints.example.invalid"));
+
+    // 2. DialogCore: system_id(), message_number mismatch continues cleanly, mark_ended() -> InvalidState
+    let sys_id = SystemId::new("SYS-42").unwrap();
+    let mut core = DialogCore::new(sys_id.clone(), SecurityFunction::pin_only());
+    assert_eq!(core.system_id(), &sys_id);
+    assert!(!core.is_ended());
+
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let hksyn = RawSegment::new("HKSYN", 0, 3, vec![Element::text("0")]);
+    let resp = core
+        .exchange_with_quirks(&client, &creds, std::slice::from_ref(&hksyn), None)
+        .await
+        .unwrap();
+    assert_eq!(resp.dialog_id, "DLG-MISMATCH");
+    assert_eq!(resp.message_number, 99);
+    assert_eq!(core.dialog_id(), "DLG-MISMATCH");
+
+    core.mark_ended();
+    assert!(core.is_ended());
+    let ended_err = core
+        .exchange_with_quirks(&client, &creds, &[hksyn], None)
+        .await
+        .unwrap_err();
+    assert!(matches!(ended_err, FinTSError::InvalidState(_)));
+
+    // 3. TaskReference validation and Display
+    assert!(matches!(
+        TaskReference::new(""),
+        Err(FinTSError::InvalidResponse(_))
+    ));
+    assert!(matches!(
+        TaskReference::new("   "),
+        Err(FinTSError::InvalidResponse(_))
+    ));
+    let tref = TaskReference::try_from("TASK-XYZ".to_owned()).unwrap();
+    assert_eq!(format!("{tref}"), "TASK-XYZ");
+    assert_eq!(String::from(tref), "TASK-XYZ");
+
+    // 4. should_attach_hktan with TanOverride::Never (both HKIDN and business order)
+    let mut bpd_segs = tokenize(
+        concat!(
+            "HIBPA:3:3+1+280:10000000+Test+10+1+300'",
+            "HIPINS:4:1+1+1+0+5:20:6:UID:CID:HKCAZ:J'",
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut hitans7_comps = vec![Element::text("N"), Element::text("N"), Element::text("0")];
+    hitans7_comps.extend(make_v7_tuple("921", "pushTAN", "J", "N", None));
+    bpd_segs.push(RawSegment::new(
+        "HITANS",
+        5,
+        7,
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(hitans7_comps),
+        ],
+    ));
+    let bpd = Bpd::from_segments(&bpd_segs).unwrap().unwrap();
+    let session = SessionState::new(Blz::new("10000000").unwrap(), UserId::new("alice").unwrap());
+    let two_step = SecurityFunction::new("921").unwrap();
+
+    let mut profile_never = rs_fints::banks::default_profile();
+    profile_never.tan_overrides = &[("HKIDN", TanOverride::Never), ("HKCAZ", TanOverride::Never)];
+    assert!(!should_attach_hktan(
+        &two_step,
+        &profile_never,
+        &session,
+        Some(&bpd),
+        "HKIDN"
+    ));
+    assert!(!should_attach_hktan(
+        &two_step,
+        &profile_never,
+        &session,
+        Some(&bpd),
+        "HKCAZ"
+    ));
+
+    // 5. build_challenge missing task_reference -> InvalidResponse
+    let hitan_no_ref = HitanResponse {
+        version: 7,
+        tan_process: TanProcess::Process4,
+        order_hash: None,
+        task_reference: None,
+        challenge_text: Some("Prompt".into()),
+        challenge_hhduc: None,
+        valid_until: None,
+        tan_medium_name: None,
+    };
+    let codes_0030 = ResponseCodes {
+        codes: vec![ReturnCode {
+            code: "0030".into(),
+            text: "Auftrag empfangen".into(),
+            scope: ReturnCodeScope::Segment {
+                number: 3,
+                order_code: None,
+            },
+            reference_element: None,
+            parameters: vec![],
+        }],
+    };
+    let err = build_challenge(
+        &hitan_no_ref,
+        &codes_0030,
+        None,
+        Timestamp::from_second(1_773_576_000).unwrap(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidResponse(_)));
+}
+
+#[test]
+fn wire_envelope_tokenizer_and_serializer_edge_cases() {
+    // 1. wrap_pin_tan with Element::Binary inside business segment
+    let cfg = dummy_envelope_config("922");
+    let pin = Pin::new("12345").unwrap();
+    let biz_with_bin = vec![RawSegment::new(
+        "HKTAN",
+        0,
+        7,
+        vec![
+            Element::text("4"),
+            Element::text("HKSAL"),
+            Element::Empty,
+            Element::binary(vec![0x01, 0x02, 0x03, 0x04]),
+        ],
+    )];
+    let wrapped = wrap_pin_tan(&cfg, &biz_with_bin, &pin, None).unwrap();
+    let unwrapped = unwrap_pin_tan(&wrapped).unwrap();
+    assert_eq!(unwrapped.segments[1].code, "HKTAN");
+    assert_eq!(
+        unwrapped.segments[1].element(3),
+        Some(&Element::binary(vec![0x01, 0x02, 0x03, 0x04]))
+    );
+
+    // 2. unwrap_pin_tan_with_inner_transform malformed HNHBK cases & inner transform hook
+    let inner = b"HIRMG:2:2+0010::OK'";
+    let inner_str = std::str::from_utf8(inner).unwrap();
+    let bad_hnhbk_cases = [
+        (
+            "missing declared length",
+            format!(
+                "HNHBK:1:3++300+DLG1+1'HNVSD:999:1+@{}@{}'",
+                inner.len(),
+                inner_str
+            ),
+            "missing declared length",
+        ),
+        (
+            "non-numeric declared length",
+            format!(
+                "HNHBK:1:3+notanum+300+DLG1+1'HNVSD:999:1+@{}@{}'",
+                inner.len(),
+                inner_str
+            ),
+            "invalid declared length",
+        ),
+        (
+            "missing dialog ID",
+            format!(
+                "HNHBK:1:3+000000000050+300++1'HNVSD:999:1+@{}@{}'",
+                inner.len(),
+                inner_str
+            ),
+            "missing dialog ID",
+        ),
+        (
+            "missing message number",
+            format!(
+                "HNHBK:1:3+000000000050+300+DLG1'HNVSD:999:1+@{}@{}'",
+                inner.len(),
+                inner_str
+            ),
+            "missing message number",
+        ),
+        (
+            "non-numeric message number",
+            format!(
+                "HNHBK:1:3+000000000050+300+DLG1+xyz'HNVSD:999:1+@{}@{}'",
+                inner.len(),
+                inner_str
+            ),
+            "invalid message number",
+        ),
+    ];
+    for (label, raw, expected_substr) in bad_hnhbk_cases {
+        let err = unwrap_pin_tan_with_inner_transform(raw.as_bytes(), |b| b.to_vec()).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::InvalidResponse(ref m) if m.contains(expected_substr)),
+            "HNHBK case '{label}': {err:?}"
+        );
+    }
+
+    // Declared length mismatch with Stage-2 inner transform repairing inner payload
+    let repaired_msg = format!(
+        "HNHBK:1:3+000000008888+300+DLG2+7'HNVSD:999:1+@{}@{inner_str}\r\n'HNHBS:3:1+7'",
+        inner.len() + 2,
+    );
+    let unwrapped_repaired = unwrap_pin_tan_with_inner_transform(repaired_msg.as_bytes(), |b| {
+        b.strip_suffix(b"\r\n").unwrap_or(b).to_vec()
+    })
+    .unwrap();
+    assert_eq!(unwrapped_repaired.declared_length, 8888);
+    assert_eq!(unwrapped_repaired.dialog_id, "DLG2");
+    assert_eq!(unwrapped_repaired.message_number, 7);
+    assert_eq!(unwrapped_repaired.segments.len(), 1);
+
+    // 3. tokenize EOF and malformed header edge cases
+    assert!(matches!(
+        tokenize(b"HKIDN:3:2"),
+        Err(WireError::UnexpectedEof("segment header"))
+    ));
+    assert!(matches!(
+        tokenize(b"HKIDN:3:2+"),
+        Err(WireError::UnexpectedEof("data element"))
+    ));
+    assert!(matches!(
+        tokenize(b"HKIDN:3:2+abc?"),
+        Err(WireError::UnexpectedEof("escape sequence"))
+    ));
+    assert!(matches!(
+        tokenize(b"HKIDN:3:2+abc"),
+        Err(WireError::UnexpectedEof("element delimiter"))
+    ));
+    assert!(matches!(
+        tokenize(b"HNVSD:999:1+@123"),
+        Err(WireError::UnexpectedEof("binary length terminator '@'"))
+    ));
+    assert!(matches!(
+        tokenize(b"HNVSD:999:1+@3@abc"),
+        Err(WireError::UnexpectedEof("delimiter after binary payload"))
+    ));
+    assert!(matches!(
+        tokenize(b"HNVSD:999:1+@10@abc'"),
+        Err(WireError::BinaryLengthOutOfBounds {
+            declared: 10,
+            remaining: 4
+        })
+    ));
+
+    // Malformed headers
+    for bad_header in [
+        &b"HKIDN:3'"[..],       // missing version
+        &b"HKIDN:3:2:1:9'"[..], // too many parts
+        &b"HKIDN:x:2'"[..],     // non-numeric seg num
+        &b"HKIDN:3:x'"[..],     // non-numeric version
+        &b"HIRMS:3:2:x'"[..],   // non-numeric ref
+    ] {
+        assert!(
+            matches!(tokenize(bad_header), Err(WireError::InvalidHeader(_))),
+            "expected InvalidHeader for {}",
+            String::from_utf8_lossy(bad_header)
+        );
+    }
+    assert!(matches!(
+        tokenize(b"bad:3:2'"),
+        Err(WireError::InvalidSegmentCode(_))
+    ));
+
+    // 4. serialize_segment_into with invalid segment codes
+    for bad_code in ["", "H", "TOOLONG", "HK-ID", "hkidn"] {
+        let mut out = Vec::new();
+        let seg = RawSegment::new(bad_code, 1, 1, vec![]);
+        assert!(
+            matches!(
+                serialize_segment_into(&seg, &mut out),
+                Err(WireError::InvalidSegmentCode(_))
+            ),
+            "expected InvalidSegmentCode for '{bad_code}'"
+        );
+    }
+}
+
+#[test]
+fn return_code_classify_temporary_and_parser_parameter_edge_cases() {
+    // 1. classify Temporary (9040, 9955, 9999) and Unsupported (9030, 9160, 9370, 9380)
+    for code in ["9040", "9955", "9999"] {
+        let rc = ReturnCode {
+            code: code.into(),
+            text: "temp".into(),
+            scope: ReturnCodeScope::Message,
+            reference_element: None,
+            parameters: vec![],
+        };
+        assert_eq!(classify(&rc), ErrorCategory::Temporary, "code {code}");
+    }
+    for code in ["9030", "9160", "9370", "9380"] {
+        let rc = ReturnCode {
+            code: code.into(),
+            text: "unsupported".into(),
+            scope: ReturnCodeScope::Message,
+            reference_element: None,
+            parameters: vec![],
+        };
+        assert_eq!(classify(&rc), ErrorCategory::Unsupported, "code {code}");
+    }
+
+    // 2. ResponseCodes::parse edge cases:
+    //    - entry missing return code -> InvalidResponse
+    let missing_code_seg = RawSegment::new(
+        "HIRMG",
+        2,
+        2,
+        vec![Element::group(vec![
+            Element::Empty,
+            Element::Empty,
+            Element::text("no code"),
+        ])],
+    );
+    assert!(matches!(
+        ResponseCodes::parse(&[missing_code_seg]),
+        Err(FinTSError::InvalidResponse(ref m)) if m.contains("missing return code")
+    ));
+
+    //    - Element::Binary and Element::Group parameters -> InvalidResponse
+    for bad_param in [
+        Element::binary(vec![0x01, 0x02]),
+        Element::group(vec![Element::text("nested")]),
+    ] {
+        let seg = RawSegment::new(
+            "HIRMG",
+            2,
+            2,
+            vec![Element::group(vec![
+                Element::text("0010"),
+                Element::Empty,
+                Element::text("OK"),
+                bad_param,
+            ])],
+        );
+        assert!(matches!(
+            ResponseCodes::parse(&[seg]),
+            Err(FinTSError::InvalidResponse(ref m)) if m.contains("non-text parameter")
+        ));
+    }
+
+    //    - empty text, Element::Empty parameter pushed as "", and invalid 3920 params ignored
+    let hirmg_edge = RawSegment::new(
+        "HIRMG",
+        2,
+        2,
+        vec![
+            Element::group(vec![Element::text("0010"), Element::Empty]), // omitted text -> ""
+            Element::group(vec![
+                Element::text("3920"),
+                Element::Empty,
+                Element::text("Zugelassen"),
+                Element::Empty,        // pushed as ""
+                Element::text("921"),  // valid
+                Element::text("abc"),  // non-numeric -> ignored
+                Element::text("9999"), // >3 digits -> ignored
+                Element::text("921"),  // duplicate -> deduplicated
+                Element::text("922"),  // valid
+            ]),
+        ],
+    );
+    let parsed = ResponseCodes::parse(&[hirmg_edge]).unwrap();
+    assert_eq!(parsed.codes[0].text, "");
+    assert_eq!(parsed.codes[1].parameters[0], "");
+    assert_eq!(
+        parsed.allowed_security_functions(),
+        vec![
+            SecurityFunction::new("921").unwrap(),
+            SecurityFunction::new("922").unwrap(),
+        ]
+    );
 }
 
 proptest! {
