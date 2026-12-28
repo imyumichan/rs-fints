@@ -1,5 +1,5 @@
 //! End-to-end record, secret-leakage verification, and offline replay tests for `src/trace.rs`.
-#![cfg(feature = "trace")]
+#![cfg(all(feature = "trace", feature = "tooling"))]
 
 use std::sync::{Arc, Mutex};
 

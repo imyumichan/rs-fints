@@ -1,6 +1,7 @@
 //! End-to-end integration tests for Wave 3 (M3): `HKSPA` account enrichment, `HKSAL`
 //! balances with `9075` learning, `HKCAZ` CAMT.052 pagination/mid-TAN/partial-failure/cycle/cap,
 //! and `HKKAZ` MT940 fallback + mid-tag chunk concatenation.
+#![cfg(feature = "tooling")]
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};

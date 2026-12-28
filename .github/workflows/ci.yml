@@ -90,3 +90,25 @@ jobs:
 
       - name: "Crates: Test xtask"
         run: cargo test -p xtask --lib --bins --tests --all-features -- --skip doc_check_
+
+  package:
+    name: "Packaged Crate (true tooling-off)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: "Package rs-fints crate"
+        run: cargo package -p rs-fints --locked
+
+      - name: "Test unpacked crate (--no-default-features & --all-features)"
+        run: |
+          pkg_dir="$(mktemp -d)"
+          trap 'rm -rf "$pkg_dir"' EXIT
+          tar -xzf target/package/rs-fints-*.crate -C "$pkg_dir"
+          manifest="$(echo "$pkg_dir"/rs-fints-*/Cargo.toml)"
+          cargo test --manifest-path "$manifest" --locked --no-default-features
+          cargo test --manifest-path "$manifest" --locked --all-features

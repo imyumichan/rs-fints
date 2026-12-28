@@ -125,6 +125,12 @@ cargo test --doc -p rs-fints
 cargo test --doc -p rs-fints --no-default-features --features trace
 cargo test --doc --workspace --all-features
 cargo test --workspace --all-features --tests doc_check_
+
+# 6. Packaged-crate verification (exercises true tooling-disabled unit & doc tests)
+cargo package -p rs-fints --locked
+# Unpack target/package/rs-fints-*.crate into a temp directory and run:
+#   cargo test --manifest-path "$pkg_dir"/rs-fints-*/Cargo.toml --locked --no-default-features
+#   cargo test --manifest-path "$pkg_dir"/rs-fints-*/Cargo.toml --locked --all-features
 ```
 
 ## Testing Patterns

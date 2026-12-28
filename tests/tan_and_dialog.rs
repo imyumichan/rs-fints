@@ -1,5 +1,6 @@
 //! End-to-end integration tests for Wave 2 (M2): TAN engine, `Step<T>`, `HKTAB`,
 //! `Dialog` lifecycle, decoupled polling, `9941` retries, cancellation, and `freeze`/`thaw`.
+#![cfg(feature = "tooling")]
 
 use std::collections::VecDeque;
 use std::str::FromStr;
