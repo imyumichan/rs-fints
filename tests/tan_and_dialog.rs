@@ -1,20 +1,27 @@
 //! End-to-end integration tests for Wave 2 (M2): TAN engine, `Step<T>`, `HKTAB`,
 //! `Dialog` lifecycle, decoupled polling, `9941` retries, cancellation, and `freeze`/`thaw`.
 
+use std::collections::VecDeque;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dummybank::{DummyBank, DummyBankConfig, LoginScaMode, build_matrix_hhduc};
+use dummybank::{
+    DummyBank, DummyBankConfig, LoginScaMode, TestSepaAccountFixture, build_matrix_hhduc,
+};
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use rs_fints::banks::{BankProfile, consorsbank, default_profile, ing};
 use rs_fints::wire::{Element, RawSegment, serialize, tokenize};
 use rs_fints::{
-    BankClient, BankConfig, Blz, BoxFuture, CancelOutcome, Clock, Credentials, Dialog,
-    ErrorCategory, FinTSError, OrderKind, PausedDialog, PendingResume, Pin, ProductId,
-    ProductVersion, SecurityFunction, SessionState, Step, Tan, TanMedia, TanOverride, Transport,
-    TransportError, UserId, fetch_tan_media, open, synchronise,
+    BankClient, BankConfig, Blz, BoxFuture, CancelOutcome, Clock, Credentials, DateRange, Dialog,
+    ErrorCategory, FetchOptions, FinTSError, OrderKind, PAUSED_DIALOG_FORMAT, PausedDialog,
+    PendingJobState, PendingResume, PendingTanMeta, Pin, ProductId, ProductVersion,
+    SESSION_STATE_FORMAT, SecurityFunction, SessionState, Step, Tan, TanChallenge, TanMedia,
+    TanOverride, TaskReference, Transport, TransportError, TransportErrorKind, UserId,
+    fetch_tan_media, open, synchronise,
 };
+use rust_decimal::Decimal;
 
 struct FakeClock(AtomicI64);
 
@@ -1307,4 +1314,994 @@ async fn freeze_falls_back_to_hibpa_max_timeout_when_min_timeout_is_absent() {
     assert!(pending.is_none());
     thawed.end().await.unwrap();
     assert!(bank.all_dialogs_ended());
+}
+
+fn build_mock_response(
+    dialog_id: &str,
+    message_number: u32,
+    inner_segments: &[RawSegment],
+) -> Vec<u8> {
+    let inner_bytes = serialize(inner_segments).unwrap();
+    let last_inner_num = inner_segments.last().map_or(2, |s| s.number);
+    let hnhbs_num = last_inner_num + 1;
+    let msg_num_str = message_number.to_string();
+
+    let outer = vec![
+        RawSegment::new(
+            "HNHBK",
+            1,
+            3,
+            vec![
+                Element::text("000000000000"),
+                Element::text("300"),
+                Element::text(dialog_id),
+                Element::text(msg_num_str.as_str()),
+            ],
+        ),
+        RawSegment::new("HNVSD", 999, 1, vec![Element::binary(inner_bytes)]),
+        RawSegment::new("HNHBS", hnhbs_num, 1, vec![Element::text(msg_num_str)]),
+    ];
+
+    let mut raw = serialize(&outer).unwrap();
+    let len_str = format!("{:012}", raw.len());
+    raw[10..22].copy_from_slice(len_str.as_bytes());
+    raw
+}
+
+struct ScriptedTransport {
+    responses: Mutex<VecDeque<Vec<u8>>>,
+    requests: Arc<Mutex<Vec<Vec<RawSegment>>>>,
+}
+
+impl ScriptedTransport {
+    fn new(responses: Vec<Vec<u8>>) -> Self {
+        Self {
+            responses: Mutex::new(responses.into()),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl Transport for ScriptedTransport {
+    fn exchange<'a>(
+        &'a self,
+        _url: &'a str,
+        fints_message: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        let outer = tokenize(fints_message).unwrap();
+        let inner = outer
+            .iter()
+            .find(|s| s.code == "HNVSD")
+            .and_then(|s| s.element(0))
+            .and_then(|e| match e {
+                Element::Binary(b) => Some(tokenize(b).unwrap()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.requests.lock().unwrap().push(inner);
+
+        let next = self.responses.lock().unwrap().pop_front();
+        Box::pin(async move {
+            next.ok_or_else(|| {
+                TransportError::new(
+                    TransportErrorKind::Other,
+                    "scripted transport exhausted responses",
+                )
+            })
+        })
+    }
+}
+
+fn make_client_with_any_transport(
+    transport: Arc<dyn Transport>,
+    clock: Arc<FakeClock>,
+) -> BankClient {
+    let cfg = BankConfig::new(
+        Blz::new("12030000").unwrap(),
+        "https://dummybank.invalid/fints",
+    )
+    .unwrap();
+    BankClient::builder(
+        ProductId::new("TESTPRODUCT1").unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        cfg,
+    )
+    .with_transport(transport)
+    .with_clock(clock)
+    .build()
+    .unwrap()
+}
+
+fn sample_pending_tan_meta(
+    task_ref: &str,
+    hktan_version: u16,
+    decoupled: bool,
+    cancel_allowed: bool,
+) -> PendingTanMeta {
+    let tr = TaskReference::new(task_ref).unwrap();
+    PendingTanMeta {
+        task_reference: tr.clone(),
+        challenge: TanChallenge {
+            task_reference: tr,
+            challenge_text: Some("Approve order".into()),
+            challenge_markup: false,
+            media: None,
+            raw_hhduc: None,
+            decoupled,
+            not_before: None,
+            auto_polling_allowed: Some(decoupled),
+            valid_until: None,
+            polls_remaining: if decoupled { Some(5) } else { None },
+            rejected: None,
+        },
+        polls_used: 0,
+        max_polls: if decoupled { Some(5) } else { None },
+        wait_before_next_poll: if decoupled { Some(2) } else { None },
+        hktan_version,
+        cancel_allowed,
+    }
+}
+
+fn hirmg_code(code: &str, text: &str) -> RawSegment {
+    RawSegment::new(
+        "HIRMG",
+        2,
+        2,
+        vec![Element::group(vec![
+            Element::text(code),
+            Element::Empty,
+            Element::text(text),
+        ])],
+    )
+}
+
+fn hirms_code(num: u16, code: &str, text: &str) -> RawSegment {
+    RawSegment::new(
+        "HIRMS",
+        num,
+        2,
+        vec![Element::group(vec![
+            Element::text(code),
+            Element::Empty,
+            Element::text(text),
+        ])],
+    )
+    .with_reference(3)
+}
+
+#[tokio::test]
+async fn resumable_balance_and_sepa_accounts_complete_after_tan_and_freeze_thaw() {
+    // 1. AccountBalance TAN completion via freeze/thaw + submit_tan (and poll).
+    let cfg = DummyBankConfig::default()
+        .with_hipins_tan_required("HKSAL", true)
+        .with_hksal_tan(LoginScaMode::ManualTan {
+            expected_tan: "246810".into(),
+            challenge_text: "Approve balance query".into(),
+            hhduc: None,
+            max_wrong_attempts: 2,
+        })
+        .with_hipins_tan_required("HKSPA", true)
+        .with_sepa_accounts(vec![
+            TestSepaAccountFixture {
+                sepa_usable: true,
+                iban: Some("DE89370400440532013000".into()),
+                bic: Some("BYLADEM1001".into()),
+                account_number: Some("0012345678".into()),
+                subaccount: Some("00".into()),
+                blz: Some("12030000".into()),
+            },
+            TestSepaAccountFixture {
+                sepa_usable: true,
+                iban: Some("DE02120300000000202051".into()),
+                bic: Some("BYLADEM1001".into()),
+                account_number: Some("0000202051".into()),
+                subaccount: None,
+                blz: Some("12030000".into()),
+            },
+        ]);
+    let mut cfg = cfg;
+    cfg.hkspa_require_tan = Some(LoginScaMode::ManualTan {
+        expected_tan: "135791".into(),
+        challenge_text: "Approve SEPA account fetch".into(),
+        hhduc: None,
+        max_wrong_attempts: 2,
+    });
+
+    let bank = Arc::new(DummyBank::new(cfg));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client(
+        Arc::clone(&bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+    );
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let state = sync_and_select(&client, &creds, "12030000", "922", None).await;
+
+    let (mut dialog, step) = open(&client, &creds, &state).await.unwrap();
+    assert!(matches!(step, Step::Done(_)));
+    let acct = dialog.accounts()[0].clone();
+
+    // Balance triggers TAN -> freeze -> thaw -> PendingResume::Balance -> submit_tan -> Step::Done
+    let Step::NeedTan { challenge, .. } = dialog.balance(&acct).await.unwrap() else {
+        panic!("expected Step::NeedTan on HKSAL");
+    };
+    assert_eq!(
+        challenge.challenge_text.as_deref(),
+        Some("Approve balance query")
+    );
+    let paused_bal = dialog.freeze().unwrap();
+    let (mut dialog, pending) = Dialog::thaw(paused_bal, &client, &creds).unwrap();
+    let Some(PendingResume::Balance(bal_resume)) = pending else {
+        panic!("expected PendingResume::Balance after thaw");
+    };
+    let Step::Done(bal_done) = dialog
+        .submit_tan(bal_resume, &Tan::new("246810").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done for balance after submit_tan");
+    };
+    assert_eq!(
+        bal_done.value.booked.money.amount,
+        Decimal::from_str("1500.25").unwrap()
+    );
+
+    // SEPA accounts triggers TAN -> freeze -> thaw -> PendingResume::SepaAccounts -> submit_tan -> Step::Done
+    let Step::NeedTan { challenge, .. } = dialog.fetch_sepa_accounts().await.unwrap() else {
+        panic!("expected Step::NeedTan on HKSPA");
+    };
+    assert_eq!(
+        challenge.challenge_text.as_deref(),
+        Some("Approve SEPA account fetch")
+    );
+    let paused_sepa = dialog.freeze().unwrap();
+    let (mut dialog, pending) = Dialog::thaw(paused_sepa, &client, &creds).unwrap();
+    let Some(PendingResume::SepaAccounts(sepa_resume)) = pending else {
+        panic!("expected PendingResume::SepaAccounts after thaw");
+    };
+    let Step::Done(sepa_done) = dialog
+        .submit_tan(sepa_resume, &Tan::new("135791").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done for SEPA accounts after submit_tan");
+    };
+    assert_eq!(sepa_done.value.len(), 2);
+    assert_eq!(
+        dialog.accounts()[0].bic.as_ref().map(|b| b.as_str()),
+        Some("BYLADEM1001")
+    );
+
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+
+    // 2. AccountBalance decoupled poll completion
+    let bank_dec = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
+            .with_hipins_tan_required("HKSAL", true)
+            .with_hksal_tan(LoginScaMode::DecoupledPushTan {
+                pending_polls: 0,
+                challenge_text: "Approve balance in app".into(),
+            }),
+    ));
+    let clock_dec = Arc::new(FakeClock::new(1_700_000_000));
+    let client_dec = make_client(
+        Arc::clone(&bank_dec),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock_dec,
+    );
+    let state_dec =
+        sync_and_select(&client_dec, &creds, "12030000", "921", Some("iPhone-Push")).await;
+    let (mut dlg_dec, step_dec) = open(&client_dec, &creds, &state_dec).await.unwrap();
+    assert!(matches!(step_dec, Step::Done(_)));
+    let acct_dec = dlg_dec.accounts()[0].clone();
+    let Step::NeedTan { resume: r_dec, .. } = dlg_dec.balance(&acct_dec).await.unwrap() else {
+        panic!("expected Step::NeedTan for decoupled balance");
+    };
+    let Step::Done(bal_dec) = dlg_dec.poll(r_dec).await.unwrap() else {
+        panic!("expected Step::Done on decoupled balance poll");
+    };
+    assert_eq!(
+        bal_dec.value.booked.money.amount,
+        Decimal::from_str("1500.25").unwrap()
+    );
+    dlg_dec.end().await.unwrap();
+    assert!(bank_dec.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn resumable_tan_media_completes_with_hitab_3010_empty_or_missing_hitab_error() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let base_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let sync_client = make_client(
+        Arc::clone(&base_bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        Arc::clone(&clock),
+    );
+    let state = sync_and_select(&sync_client, &creds, "12030000", "921", None).await;
+    let (open_dlg, _) = open(&sync_client, &creds, &state).await.unwrap();
+    let base_paused = open_dlg.freeze().unwrap();
+
+    // Case A: HITAB present -> returns decoded Vec<TanMedium> via submit_tan
+    let mut paused_hitab = base_paused.clone();
+    paused_hitab.pending_job = Some(PendingJobState::TanMedia {
+        tan: sample_pending_tan_meta("TANMEDIA-REF-1", 7, false, true),
+        hktab_version: 5,
+    });
+    let hitab_seg = RawSegment::new(
+        "HITAB",
+        4,
+        5,
+        vec![
+            Element::text("0"),
+            Element::group(vec![
+                Element::text("M"),
+                Element::text("1"),
+                Element::text("921"),
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::text("ThawedPhone"),
+                Element::text("+49****111"),
+            ]),
+        ],
+    );
+    let resp_a = build_mock_response(
+        &paused_hitab.dialog_id,
+        paused_hitab.next_message_number,
+        &[
+            hirmg_code("0010", "Nachricht entgegengenommen."),
+            hirms_code(3, "0020", "Auftrag ausgeführt."),
+            hitab_seg,
+        ],
+    );
+    let client_a = make_client_with_any_transport(
+        Arc::new(ScriptedTransport::new(vec![resp_a])),
+        Arc::clone(&clock),
+    );
+    let (mut dlg_a, pending_a) = Dialog::thaw(paused_hitab, &client_a, &creds).unwrap();
+    let Some(PendingResume::TanMedia(resume_a)) = pending_a else {
+        panic!("expected PendingResume::TanMedia");
+    };
+    let Step::Done(done_a) = dlg_a
+        .submit_tan(resume_a, &Tan::new("123456").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done with HITAB media");
+    };
+    assert_eq!(done_a.value.len(), 1);
+    assert_eq!(done_a.value[0].name, "ThawedPhone");
+    assert_eq!(done_a.value[0].mobile_masked.as_deref(), Some("+49****111"));
+
+    // Case B: Missing HITAB with 3010 -> empty Vec<TanMedium> via poll
+    let mut paused_3010 = base_paused.clone();
+    paused_3010.pending_job = Some(PendingJobState::TanMedia {
+        tan: sample_pending_tan_meta("TANMEDIA-REF-2", 7, true, true),
+        hktab_version: 5,
+    });
+    let resp_b = build_mock_response(
+        &paused_3010.dialog_id,
+        paused_3010.next_message_number,
+        &[
+            hirmg_code("0010", "Nachricht entgegengenommen."),
+            hirms_code(3, "3010", "Keine TAN-Medien vorhanden."),
+        ],
+    );
+    let client_b = make_client_with_any_transport(
+        Arc::new(ScriptedTransport::new(vec![resp_b])),
+        Arc::clone(&clock),
+    );
+    let (mut dlg_b, pending_b) = Dialog::thaw(paused_3010, &client_b, &creds).unwrap();
+    let Some(PendingResume::TanMedia(resume_b)) = pending_b else {
+        panic!("expected PendingResume::TanMedia");
+    };
+    let Step::Done(done_b) = dlg_b.poll(resume_b).await.unwrap() else {
+        panic!("expected Step::Done with empty media on 3010");
+    };
+    assert!(done_b.value.is_empty());
+
+    // Case C: Missing HITAB and no 3010 -> InvalidResponse
+    let mut paused_missing = base_paused;
+    paused_missing.pending_job = Some(PendingJobState::TanMedia {
+        tan: sample_pending_tan_meta("TANMEDIA-REF-3", 7, false, true),
+        hktab_version: 5,
+    });
+    let resp_c = build_mock_response(
+        &paused_missing.dialog_id,
+        paused_missing.next_message_number,
+        &[
+            hirmg_code("0010", "Nachricht entgegengenommen."),
+            hirms_code(3, "0020", "Auftrag ausgeführt."),
+        ],
+    );
+    let client_c =
+        make_client_with_any_transport(Arc::new(ScriptedTransport::new(vec![resp_c])), clock);
+    let (mut dlg_c, pending_c) = Dialog::thaw(paused_missing, &client_c, &creds).unwrap();
+    let Some(PendingResume::TanMedia(resume_c)) = pending_c else {
+        panic!("expected PendingResume::TanMedia");
+    };
+    let err = dlg_c
+        .submit_tan(resume_c, &Tan::new("123456").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidResponse(ref m) if m.contains("HITAB")));
+}
+
+#[tokio::test]
+async fn submit_tan_handles_chained_tan_challenge_and_clears_pending_job_on_bank_error() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let base_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let sync_client = make_client(
+        Arc::clone(&base_bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        Arc::clone(&clock),
+    );
+    let state = sync_and_select(&sync_client, &creds, "12030000", "922", None).await;
+    let (open_dlg, _) = open(&sync_client, &creds, &state).await.unwrap();
+    let base_paused = open_dlg.freeze().unwrap();
+
+    // 1. Chained TAN challenge during submit_tan: bank replies with 0030 + HITAN(new task_reference)
+    let mut paused_chain = base_paused.clone();
+    paused_chain.pending_job = Some(PendingJobState::Open {
+        tan: sample_pending_tan_meta("INITIAL-REF-1", 7, false, true),
+    });
+    let chained_hitan = RawSegment::new(
+        "HITAN",
+        4,
+        7,
+        vec![
+            Element::text("2"),
+            Element::Empty,
+            Element::text("CHAINED-REF-2"),
+            Element::text("Second factor required"),
+        ],
+    )
+    .with_reference(3);
+    let resp_chain = build_mock_response(
+        &paused_chain.dialog_id,
+        paused_chain.next_message_number,
+        &[
+            hirmg_code("0010", "Nachricht entgegengenommen."),
+            hirms_code(
+                3,
+                "0030",
+                "Auftrag empfangen - bitte zweiten Faktor bestätigen.",
+            ),
+            chained_hitan,
+        ],
+    );
+    let resp_done = build_mock_response(
+        &paused_chain.dialog_id,
+        paused_chain.next_message_number + 1,
+        &[
+            hirmg_code("0010", "Nachricht entgegengenommen."),
+            hirms_code(3, "0020", "Auftrag ausgeführt."),
+        ],
+    );
+    let transport_chain = Arc::new(ScriptedTransport::new(vec![resp_chain, resp_done]));
+    let reqs_chain = Arc::clone(&transport_chain.requests);
+    let client_chain = make_client_with_any_transport(transport_chain, Arc::clone(&clock));
+
+    let (mut dlg_chain, pending) = Dialog::thaw(paused_chain, &client_chain, &creds).unwrap();
+    let Some(PendingResume::Open(r1)) = pending else {
+        panic!("expected PendingResume::Open");
+    };
+    let Step::NeedTan {
+        challenge: c2,
+        resume: r2,
+    } = dlg_chain
+        .submit_tan(r1, &Tan::new("111111").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected chained Step::NeedTan");
+    };
+    assert_eq!(c2.task_reference.as_str(), "CHAINED-REF-2");
+    assert_eq!(c2.challenge_text.as_deref(), Some("Second factor required"));
+    assert_eq!(r2.task_reference().as_str(), "CHAINED-REF-2");
+
+    // Submitting second TAN uses the updated task_reference and finishes
+    let Step::Done(_) = dlg_chain
+        .submit_tan(r2, &Tan::new("222222").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done after second TAN");
+    };
+    {
+        let recorded = reqs_chain.lock().unwrap();
+        let second_hktan = recorded[1].iter().find(|s| s.code == "HKTAN").unwrap();
+        assert_eq!(
+            second_hktan.element(4).and_then(Element::as_text),
+            Some("CHAINED-REF-2")
+        );
+    }
+
+    // 2. Non-9941 bank error during submit_tan clears pending_job while keeping dialog alive
+    let mut paused_err = base_paused;
+    paused_err.pending_job = Some(PendingJobState::Open {
+        tan: sample_pending_tan_meta("ERR-REF-1", 7, false, true),
+    });
+    let resp_err = build_mock_response(
+        &paused_err.dialog_id,
+        paused_err.next_message_number,
+        &[hirmg_code(
+            "9010",
+            "Nachricht ist komplett nicht bearbeitet.",
+        )],
+    );
+    let client_err =
+        make_client_with_any_transport(Arc::new(ScriptedTransport::new(vec![resp_err])), clock);
+    let (mut dlg_err, pending_err) = Dialog::thaw(paused_err, &client_err, &creds).unwrap();
+    let Some(PendingResume::Open(r_err)) = pending_err else {
+        panic!("expected PendingResume::Open");
+    };
+    let err = dlg_err
+        .submit_tan(r_err, &Tan::new("999999").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::Bank(_)));
+    assert!(!dlg_err.is_ended());
+    // Pending job must be cleared on bank error
+    let after_err = dlg_err.freeze().unwrap();
+    assert!(after_err.pending_job.is_none());
+}
+
+#[tokio::test]
+async fn poll_covers_hktan6_process_2_hitan_refresh_and_bank_error_clearing_pending() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let base_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let sync_client = make_client(
+        Arc::clone(&base_bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        Arc::clone(&clock),
+    );
+    let state = sync_and_select(&sync_client, &creds, "12030000", "921", None).await;
+    let (open_dlg, _) = open(&sync_client, &creds, &state).await.unwrap();
+    let base_paused = open_dlg.freeze().unwrap();
+
+    // 1. HKTAN:6 polling uses process "2", and 3956 + HITAN updates task_reference & valid_until
+    let mut paused_v6 = base_paused.clone();
+    paused_v6.pending_job = Some(PendingJobState::Open {
+        tan: sample_pending_tan_meta("POLL-V6-REF-1", 6, true, true),
+    });
+    let refreshed_hitan = RawSegment::new(
+        "HITAN",
+        4,
+        6,
+        vec![
+            Element::text("2"),
+            Element::Empty,
+            Element::text("POLL-V6-REF-2"),
+            Element::Empty,
+            Element::Empty,
+            Element::group(vec![Element::text("20261224"), Element::text("123456")]),
+        ],
+    )
+    .with_reference(3);
+    let resp_pending = build_mock_response(
+        &paused_v6.dialog_id,
+        paused_v6.next_message_number,
+        &[
+            hirmg_code("0010", "Nachricht entgegengenommen."),
+            hirms_code(3, "3956", "Starke Kundenauthentifizierung noch ausstehend."),
+            refreshed_hitan,
+        ],
+    );
+    let resp_ok = build_mock_response(
+        &paused_v6.dialog_id,
+        paused_v6.next_message_number + 1,
+        &[
+            hirmg_code("0010", "Nachricht entgegengenommen."),
+            hirms_code(3, "0020", "Auftrag ausgeführt."),
+        ],
+    );
+    let transport_v6 = Arc::new(ScriptedTransport::new(vec![resp_pending, resp_ok]));
+    let reqs_v6 = Arc::clone(&transport_v6.requests);
+    let client_v6 = make_client_with_any_transport(transport_v6, Arc::clone(&clock));
+
+    let (mut dlg_v6, pending) = Dialog::thaw(paused_v6, &client_v6, &creds).unwrap();
+    let Some(PendingResume::Open(r1)) = pending else {
+        panic!("expected PendingResume::Open");
+    };
+    let Step::NeedTan {
+        challenge: c2,
+        resume: r2,
+    } = dlg_v6.poll(r1).await.unwrap()
+    else {
+        panic!("expected 3956 Step::NeedTan");
+    };
+    assert_eq!(c2.task_reference.as_str(), "POLL-V6-REF-2");
+    assert_eq!(r2.task_reference().as_str(), "POLL-V6-REF-2");
+    assert_eq!(
+        c2.valid_until,
+        Some(DateTime::constant(2026, 12, 24, 12, 34, 56, 0))
+    );
+
+    let Step::Done(_) = dlg_v6.poll(r2).await.unwrap() else {
+        panic!("expected Step::Done on second v6 poll");
+    };
+    {
+        let recorded = reqs_v6.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let hktan_1 = recorded[0].iter().find(|s| s.code == "HKTAN").unwrap();
+        assert_eq!(hktan_1.version, 6);
+        assert_eq!(hktan_1.element(0).and_then(Element::as_text), Some("2"));
+        assert_eq!(
+            hktan_1.element(4).and_then(Element::as_text),
+            Some("POLL-V6-REF-1")
+        );
+        let hktan_2 = recorded[1].iter().find(|s| s.code == "HKTAN").unwrap();
+        assert_eq!(hktan_2.version, 6);
+        assert_eq!(hktan_2.element(0).and_then(Element::as_text), Some("2"));
+        assert_eq!(
+            hktan_2.element(4).and_then(Element::as_text),
+            Some("POLL-V6-REF-2")
+        );
+    }
+
+    // 2. Bank error during poll clears pending_job
+    let mut paused_err = base_paused;
+    paused_err.pending_job = Some(PendingJobState::Open {
+        tan: sample_pending_tan_meta("POLL-ERR-REF", 7, true, true),
+    });
+    let resp_err = build_mock_response(
+        &paused_err.dialog_id,
+        paused_err.next_message_number,
+        &[hirmg_code("9010", "Temporärer Fehler.")],
+    );
+    let client_err =
+        make_client_with_any_transport(Arc::new(ScriptedTransport::new(vec![resp_err])), clock);
+    let (mut dlg_err, pending_err) = Dialog::thaw(paused_err, &client_err, &creds).unwrap();
+    let Some(PendingResume::Open(r_err)) = pending_err else {
+        panic!("expected PendingResume::Open");
+    };
+    let err = dlg_err.poll(r_err).await.unwrap_err();
+    assert!(matches!(err, FinTSError::Bank(_)));
+    assert!(!dlg_err.is_ended());
+    assert!(dlg_err.freeze().unwrap().pending_job.is_none());
+}
+
+#[tokio::test]
+async fn cancel_covers_already_ended_dialog_9800_abort_and_non_9800_bank_error() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let base_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let sync_client = make_client(
+        Arc::clone(&base_bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        Arc::clone(&clock),
+    );
+    let state = sync_and_select(&sync_client, &creds, "12030000", "921", None).await;
+    let (open_dlg, _) = open(&sync_client, &creds, &state).await.unwrap();
+    let mut base_paused = open_dlg.freeze().unwrap();
+    base_paused.pending_job = Some(PendingJobState::Open {
+        tan: sample_pending_tan_meta("CANCEL-REF-1", 7, true, true),
+    });
+
+    // 1. Bank responds to cancel with 9800 -> CancelOutcome::DialogEnded
+    let resp_9800 = build_mock_response(
+        &base_paused.dialog_id,
+        base_paused.next_message_number,
+        &[hirmg_code("9800", "Dialog abgebrochen.")],
+    );
+    let client_9800 = make_client_with_any_transport(
+        Arc::new(ScriptedTransport::new(vec![resp_9800])),
+        Arc::clone(&clock),
+    );
+    let (mut dlg_9800, pending_9800) =
+        Dialog::thaw(base_paused.clone(), &client_9800, &creds).unwrap();
+    let Some(PendingResume::Open(r_9800)) = pending_9800 else {
+        panic!("expected PendingResume::Open");
+    };
+    assert_eq!(
+        dlg_9800.cancel(r_9800).await.unwrap(),
+        CancelOutcome::DialogEnded
+    );
+    assert!(dlg_9800.is_ended());
+
+    // 2. Calling cancel on an already-ended dialog -> CancelOutcome::DialogEnded (no wire call)
+    // Re-thaw a fresh Resume token to pass to the already-ended dlg_9800.
+    let (_, Some(PendingResume::Open(extra_resume))) =
+        Dialog::thaw(base_paused.clone(), &client_9800, &creds).unwrap()
+    else {
+        panic!("expected PendingResume::Open");
+    };
+    assert_eq!(
+        dlg_9800.cancel(extra_resume).await.unwrap(),
+        CancelOutcome::DialogEnded
+    );
+
+    // 3. Bank responds to cancel with non-9800 error -> Err(FinTSError::Bank(_))
+    let resp_9010 = build_mock_response(
+        &base_paused.dialog_id,
+        base_paused.next_message_number,
+        &[hirmg_code("9010", "Stornierung fehlgeschlagen.")],
+    );
+    let client_9010 =
+        make_client_with_any_transport(Arc::new(ScriptedTransport::new(vec![resp_9010])), clock);
+    let (mut dlg_9010, pending_9010) = Dialog::thaw(base_paused, &client_9010, &creds).unwrap();
+    let Some(PendingResume::Open(r_9010)) = pending_9010 else {
+        panic!("expected PendingResume::Open");
+    };
+    let err = dlg_9010.cancel(r_9010).await.unwrap_err();
+    assert!(matches!(err, FinTSError::Bank(_)));
+    assert!(!dlg_9010.is_ended());
+    assert!(dlg_9010.freeze().unwrap().pending_job.is_none());
+}
+
+#[tokio::test]
+async fn state_guards_reject_ended_no_pending_mismatched_resume_and_concurrent_orders() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let base_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let sync_client = make_client(
+        Arc::clone(&base_bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        Arc::clone(&clock),
+    );
+    let state = sync_and_select(&sync_client, &creds, "12030000", "921", None).await;
+    let (open_dlg, _) = open(&sync_client, &creds, &state).await.unwrap();
+    let acct = open_dlg.accounts()[0].clone();
+    let clean_paused = open_dlg.freeze().unwrap();
+
+    // Helper to mint a Resume<Opened> bound to specific dialog_id + task_reference
+    let make_open_resume = |dialog_id: &str, task_ref: &str| {
+        let mut p = clean_paused.clone();
+        p.dialog_id = dialog_id.to_owned();
+        p.pending_job = Some(PendingJobState::Open {
+            tan: sample_pending_tan_meta(task_ref, 7, false, true),
+        });
+        let (_, Some(PendingResume::Open(r))) = Dialog::thaw(p, &sync_client, &creds).unwrap()
+        else {
+            panic!("expected PendingResume::Open");
+        };
+        r
+    };
+
+    // Helper to mint a Resume<AccountBalance>
+    let make_balance_resume = |dialog_id: &str, task_ref: &str| {
+        let mut p = clean_paused.clone();
+        p.dialog_id = dialog_id.to_owned();
+        p.pending_job = Some(PendingJobState::Balance {
+            tan: sample_pending_tan_meta(task_ref, 7, false, true),
+            account_key: acct.key.clone(),
+            hksal_version: 7,
+        });
+        let (_, Some(PendingResume::Balance(r))) = Dialog::thaw(p, &sync_client, &creds).unwrap()
+        else {
+            panic!("expected PendingResume::Balance");
+        };
+        r
+    };
+
+    // 1. No pending TAN -> submit_tan and poll rejected
+    let (mut dlg_no_pending, _) = Dialog::thaw(clean_paused.clone(), &sync_client, &creds).unwrap();
+    let err = dlg_no_pending
+        .submit_tan(
+            make_open_resume(&clean_paused.dialog_id, "REF-1"),
+            &Tan::new("123456").unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("no pending TAN")));
+    let err = dlg_no_pending
+        .poll(make_open_resume(&clean_paused.dialog_id, "REF-1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("no pending TAN")));
+
+    // 2. Dialog with pending Open TAN:
+    let mut paused_pending = clean_paused.clone();
+    paused_pending.pending_job = Some(PendingJobState::Open {
+        tan: sample_pending_tan_meta("ACTIVE-REF", 7, true, true),
+    });
+    let (mut dlg_pending, _) = Dialog::thaw(paused_pending.clone(), &sync_client, &creds).unwrap();
+
+    // 2a. Mismatched Resume job type (Balance token against Open pending job)
+    let err = dlg_pending
+        .submit_tan(
+            make_balance_resume(&clean_paused.dialog_id, "ACTIVE-REF"),
+            &Tan::new("123456").unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("job type")));
+
+    // 2b. Mismatched dialog_id
+    let err = dlg_pending
+        .poll(make_open_resume("DIFFERENT-DIALOG-ID", "ACTIVE-REF"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("dialog_id")));
+
+    // 2c. Mismatched task_reference
+    let err = dlg_pending
+        .submit_tan(
+            make_open_resume(&clean_paused.dialog_id, "WRONG-REF"),
+            &Tan::new("123456").unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("task_reference")));
+
+    // 2d. Issuing new orders while a TAN challenge is pending is rejected
+    let err = dlg_pending.balance(&acct).await.unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("pending")));
+    let err = dlg_pending
+        .transactions(&acct, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("pending")));
+    let err = dlg_pending.fetch_sepa_accounts().await.unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("pending")));
+
+    // 3. Ended dialog -> submit_tan, poll, and all new orders rejected
+    let resp_9800 = build_mock_response(
+        &paused_pending.dialog_id,
+        paused_pending.next_message_number,
+        &[hirmg_code("9800", "Dialog abgebrochen.")],
+    );
+    let client_end =
+        make_client_with_any_transport(Arc::new(ScriptedTransport::new(vec![resp_9800])), clock);
+    let (mut dlg_ended, Some(PendingResume::Open(r_end))) =
+        Dialog::thaw(paused_pending, &client_end, &creds).unwrap()
+    else {
+        panic!("expected PendingResume::Open");
+    };
+    assert_eq!(
+        dlg_ended.cancel(r_end).await.unwrap(),
+        CancelOutcome::DialogEnded
+    );
+    assert!(dlg_ended.is_ended());
+
+    let err = dlg_ended
+        .submit_tan(
+            make_open_resume(&clean_paused.dialog_id, "ACTIVE-REF"),
+            &Tan::new("123456").unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("ended")));
+    let err = dlg_ended
+        .poll(make_open_resume(&clean_paused.dialog_id, "ACTIVE-REF"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("ended")));
+    let err = dlg_ended.balance(&acct).await.unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("ended")));
+    let err = dlg_ended
+        .transactions(&acct, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("ended")));
+    let err = dlg_ended.fetch_sepa_accounts().await.unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidState(ref m) if m.contains("ended")));
+}
+
+#[tokio::test]
+async fn thaw_validates_format_dialog_id_message_number_and_reconstructs_accounts() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client(
+        Arc::clone(&bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+    );
+    let state = sync_and_select(&client, &creds, "12030000", "921", None).await;
+    let (open_dlg, _) = open(&client, &creds, &state).await.unwrap();
+    let valid_paused = open_dlg.freeze().unwrap();
+    assert_eq!(valid_paused.format, PAUSED_DIALOG_FORMAT);
+    assert_eq!(valid_paused.session_state.format, SESSION_STATE_FORMAT);
+
+    // 1. Unsupported paused.format
+    let mut bad_fmt = valid_paused.clone();
+    bad_fmt.format = "rs-fints-paused/99".into();
+    assert!(matches!(
+        Dialog::thaw(bad_fmt, &client, &creds),
+        Err(FinTSError::StateFormat(_))
+    ));
+
+    // 2. Unsupported paused.session_state.format
+    let mut bad_session_fmt = valid_paused.clone();
+    bad_session_fmt.session_state.format = "rs-fints-session/99".into();
+    assert!(matches!(
+        Dialog::thaw(bad_session_fmt, &client, &creds),
+        Err(FinTSError::StateFormat(_))
+    ));
+
+    // 3. Invalid dialog_id ("0", "", "   ")
+    for invalid_id in ["0", "", "   "] {
+        let mut bad_id = valid_paused.clone();
+        bad_id.dialog_id = invalid_id.into();
+        assert!(matches!(
+            Dialog::thaw(bad_id, &client, &creds),
+            Err(FinTSError::StateFormat(_))
+        ));
+    }
+
+    // 4. next_message_number < 2 (0 and 1)
+    for bad_num in [0, 1] {
+        let mut bad_msg = valid_paused.clone();
+        bad_msg.next_message_number = bad_num;
+        assert!(matches!(
+            Dialog::thaw(bad_msg, &client, &creds),
+            Err(FinTSError::StateFormat(_))
+        ));
+    }
+
+    // 5. Account reconstruction when paused.accounts is empty:
+    //    5a. BPD + UPD present -> reconstructs accounts from UPD
+    let mut empty_accts_with_upd = valid_paused.clone();
+    empty_accts_with_upd.accounts.clear();
+    let (reconstructed, _) = Dialog::thaw(empty_accts_with_upd, &client, &creds).unwrap();
+    assert_eq!(reconstructed.accounts().len(), 1);
+
+    //    5b. UPD absent -> yields empty accounts
+    let mut empty_accts_no_upd = valid_paused;
+    empty_accts_no_upd.accounts.clear();
+    empty_accts_no_upd.session_state.upd_wire = None;
+    let (no_accts, _) = Dialog::thaw(empty_accts_no_upd, &client, &creds).unwrap();
+    assert!(no_accts.accounts().is_empty());
+}
+
+#[tokio::test]
+async fn dialog_and_resume_debug_redact_dialog_id() {
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client(
+        Arc::clone(&bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+    );
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let state = sync_and_select(&client, &creds, "12030000", "922", None).await;
+
+    let (open_dlg, _) = open(&client, &creds, &state).await.unwrap();
+    let mut paused = open_dlg.freeze().unwrap();
+    let secret_dialog_id = "SECRET-DIALOG-ID-987654";
+    paused.dialog_id = secret_dialog_id.to_owned();
+    paused.pending_job = Some(PendingJobState::Open {
+        tan: sample_pending_tan_meta("OP-TASK-REF-1", 7, false, true),
+    });
+
+    let (dialog, Some(PendingResume::Open(resume))) =
+        Dialog::thaw(paused, &client, &creds).unwrap()
+    else {
+        panic!("expected PendingResume::Open");
+    };
+    assert_eq!(resume.dialog_id(), secret_dialog_id);
+
+    let resume_dbg = format!("{resume:?}");
+    assert!(resume_dbg.contains("Resume"));
+    assert!(resume_dbg.contains("****"));
+    assert!(resume_dbg.contains("OP-TASK-REF-1"));
+    assert!(!resume_dbg.contains(secret_dialog_id));
+
+    let dialog_dbg = format!("{dialog:?}");
+    assert!(dialog_dbg.contains("Dialog"));
+    assert!(dialog_dbg.contains("****"));
+    assert!(dialog_dbg.contains("has_pending_job: true"));
+    assert!(!dialog_dbg.contains(secret_dialog_id));
 }
