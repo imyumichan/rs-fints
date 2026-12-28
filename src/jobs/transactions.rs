@@ -269,48 +269,50 @@ fn ingest_page_response(
             .unconsumed_notices(&["3040", "3072", "3076", "3920", "3955", "3956", "3957"]),
     );
 
-    let extract_res: Result<()> = match state.format {
-        StatementFormat::Camt052 => {
-            for seg in resp.segments.iter().filter(|s| s.code == "HICAZ") {
-                let hicaz = decode_hicaz(seg)?;
-                for xml in hicaz.booked_xmls {
-                    state.raw_documents.push(RawDocument {
-                        format: StatementFormat::Camt052,
-                        pending: false,
-                        bytes: xml,
-                    });
-                }
-                if let Some(xml) = hicaz.pending_xml {
-                    state.raw_documents.push(RawDocument {
-                        format: StatementFormat::Camt052,
-                        pending: true,
-                        bytes: xml,
-                    });
-                }
-            }
-            Ok(())
-        }
-        StatementFormat::Mt940 | StatementFormat::Mt942 => {
-            for seg in resp.segments.iter().filter(|s| s.code == "HIKAZ") {
-                let hikaz = decode_hikaz(seg)?;
-                if let Some(bytes) = hikaz.booked_mt940 {
-                    state.raw_documents.push(RawDocument {
-                        format: StatementFormat::Mt940,
-                        pending: false,
-                        bytes,
-                    });
-                }
-                if let Some(bytes) = hikaz.pending_mt942 {
-                    state.raw_documents.push(RawDocument {
-                        format: StatementFormat::Mt942,
-                        pending: true,
-                        bytes,
-                    });
+    let mut page_docs = Vec::new();
+    let extract_res: Result<()> = (|| {
+        match state.format {
+            StatementFormat::Camt052 => {
+                for seg in resp.segments.iter().filter(|s| s.code == "HICAZ") {
+                    let hicaz = decode_hicaz(seg)?;
+                    for xml in hicaz.booked_xmls {
+                        page_docs.push(RawDocument {
+                            format: StatementFormat::Camt052,
+                            pending: false,
+                            bytes: xml,
+                        });
+                    }
+                    if let Some(xml) = hicaz.pending_xml {
+                        page_docs.push(RawDocument {
+                            format: StatementFormat::Camt052,
+                            pending: true,
+                            bytes: xml,
+                        });
+                    }
                 }
             }
-            Ok(())
+            StatementFormat::Mt940 | StatementFormat::Mt942 => {
+                for seg in resp.segments.iter().filter(|s| s.code == "HIKAZ") {
+                    let hikaz = decode_hikaz(seg)?;
+                    if let Some(bytes) = hikaz.booked_mt940 {
+                        page_docs.push(RawDocument {
+                            format: StatementFormat::Mt940,
+                            pending: false,
+                            bytes,
+                        });
+                    }
+                    if let Some(bytes) = hikaz.pending_mt942 {
+                        page_docs.push(RawDocument {
+                            format: StatementFormat::Mt942,
+                            pending: true,
+                            bytes,
+                        });
+                    }
+                }
+            }
         }
-    };
+        Ok(())
+    })();
 
     if let Err(err) = extract_res {
         if state.pages_fetched > 0 {
@@ -319,6 +321,7 @@ fn ingest_page_response(
         return Err(err);
     }
 
+    state.raw_documents.extend(page_docs);
     state.pages_fetched += 1;
 
     let Some(next_td) = resp.codes.touchdown_point() else {

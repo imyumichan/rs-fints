@@ -2080,3 +2080,661 @@ async fn dummybank_rejects_hnhbs_message_number_mismatch_with_transport_error() 
         other => panic!("expected FinTSError::Transport for HNHBS mismatch, got {other:?}"),
     }
 }
+
+struct FailOnMatchTransport {
+    inner: Arc<DummyBank>,
+    needle: Vec<u8>,
+    error_message: String,
+}
+
+impl Transport for FailOnMatchTransport {
+    fn exchange<'a>(
+        &'a self,
+        url: &'a str,
+        fints_message: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        let should_fail = fints_message
+            .windows(self.needle.len())
+            .any(|w| w == self.needle.as_slice());
+        let msg = self.error_message.clone();
+        let req = fints_message.to_vec();
+        Box::pin(async move {
+            if should_fail {
+                return Err(TransportError::new(TransportErrorKind::Timeout, msg));
+            }
+            self.inner.exchange(url, &req).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn transactions_rejects_direct_mt942_prefer_format_with_invalid_config() {
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_773_576_000));
+    let client = make_client(Arc::clone(&bank), clock);
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (mut dialog, _) = open_ready_dialog(&client, &creds, "921").await;
+    let acct = dialog.accounts()[0].clone();
+
+    let err = dialog
+        .transactions(
+            &acct,
+            DateRange::unbounded(),
+            FetchOptions {
+                prefer_format: Some(StatementFormat::Mt942),
+                ..FetchOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FinTSError::InvalidConfig(ref msg) if msg.contains("Mt942")),
+        "expected InvalidConfig for direct Mt942 request, got {err:?}"
+    );
+
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn transactions_explicit_camt052_preference_succeeds_or_fails_on_unsupported_descriptors() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    // Case A: Explicit StatementFormat::Camt052 succeeds when BPD advertises a supported descriptor.
+    let cfg_ok = DummyBankConfig::default().with_camt_pages(vec![TestCamtPage {
+        expected_touchdown: None,
+        booked_xmls: vec![sample_camt_xml("EXPLICIT-C1", "75.00", "CRDT", "Payer")],
+        next_touchdown: None,
+        ..TestCamtPage::default()
+    }]);
+    let bank_ok = Arc::new(DummyBank::new(cfg_ok));
+    let client_ok = make_client(
+        Arc::clone(&bank_ok),
+        Arc::new(FakeClock::new(1_773_576_000)),
+    );
+    let (mut dialog_ok, _) = open_ready_dialog(&client_ok, &creds, "921").await;
+    let acct_ok = dialog_ok.accounts()[0].clone();
+
+    let Step::Done(done) = dialog_ok
+        .transactions(
+            &acct_ok,
+            DateRange::unbounded(),
+            FetchOptions {
+                prefer_format: Some(StatementFormat::Camt052),
+                ..FetchOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done for explicit Camt052 preference");
+    };
+    assert_eq!(done.value.completeness, FetchCompleteness::Complete);
+    assert_eq!(done.value.raw_documents.len(), 1);
+    assert_eq!(done.value.raw_documents[0].format, StatementFormat::Camt052);
+    assert_eq!(done.value.transactions.len(), 1);
+    assert_eq!(
+        done.value.transactions[0].bank_reference.as_deref(),
+        Some("EXPLICIT-C1")
+    );
+    dialog_ok.end().await.unwrap();
+    assert!(bank_ok.all_dialogs_ended());
+
+    // Case B: HICAZS advertises only unsupported camt.052 descriptors (.01 and .99).
+    let cfg_unsup = DummyBankConfig {
+        camt_descriptors: vec![
+            "urn:iso:std:iso:20022:tech:xsd:camt.052.001.01".into(),
+            "urn:iso:std:iso:20022:tech:xsd:camt.052.001.99".into(),
+        ],
+        ..DummyBankConfig::default()
+    };
+    let bank_unsup = Arc::new(DummyBank::new(cfg_unsup));
+    let client_unsup = make_client(
+        Arc::clone(&bank_unsup),
+        Arc::new(FakeClock::new(1_773_576_000)),
+    );
+    let (mut dialog_unsup, _) = open_ready_dialog(&client_unsup, &creds, "921").await;
+    let acct_unsup = dialog_unsup.accounts()[0].clone();
+
+    let err_unsup = dialog_unsup
+        .transactions(
+            &acct_unsup,
+            DateRange::unbounded(),
+            FetchOptions {
+                prefer_format: Some(StatementFormat::Camt052),
+                ..FetchOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_unsup, FinTSError::UnsupportedOperation(ref msg) if msg.contains("camt.052")),
+        "expected UnsupportedOperation for unsupported camt.052 descriptors, got {err_unsup:?}"
+    );
+    dialog_unsup.end().await.unwrap();
+    assert!(bank_unsup.all_dialogs_ended());
+
+    // Case C: HICAZS advertises no camt.052 descriptors at all.
+    let cfg_empty = DummyBankConfig {
+        camt_descriptors: Vec::new(),
+        ..DummyBankConfig::default()
+    };
+    let bank_empty = Arc::new(DummyBank::new(cfg_empty));
+    let client_empty = make_client(
+        Arc::clone(&bank_empty),
+        Arc::new(FakeClock::new(1_773_576_000)),
+    );
+    let (mut dialog_empty, _) = open_ready_dialog(&client_empty, &creds, "921").await;
+    let acct_empty = dialog_empty.accounts()[0].clone();
+
+    let err_empty = dialog_empty
+        .transactions(
+            &acct_empty,
+            DateRange::unbounded(),
+            FetchOptions {
+                prefer_format: Some(StatementFormat::Camt052),
+                ..FetchOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_empty, FinTSError::UnsupportedOperation(ref msg) if msg.contains("camt.052")),
+        "expected UnsupportedOperation for empty camt.052 descriptors, got {err_empty:?}"
+    );
+    dialog_empty.end().await.unwrap();
+    assert!(bank_empty.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn transactions_page2_transport_error_preserves_page1_as_partial_failure() {
+    let cfg = DummyBankConfig::default().with_camt_pages(vec![
+        TestCamtPage {
+            expected_touchdown: None,
+            booked_xmls: vec![sample_camt_xml("IOERR-P1", "44.00", "CRDT", "Payer 1")],
+            next_touchdown: Some("TD-IOERR-2".into()),
+            ..TestCamtPage::default()
+        },
+        TestCamtPage {
+            expected_touchdown: Some("TD-IOERR-2".into()),
+            booked_xmls: vec![sample_camt_xml("IOERR-P2", "55.00", "CRDT", "Payer 2")],
+            next_touchdown: None,
+            ..TestCamtPage::default()
+        },
+    ]);
+
+    let bank = Arc::new(DummyBank::new(cfg));
+    let transport = Arc::new(FailOnMatchTransport {
+        inner: Arc::clone(&bank),
+        needle: b"TD-IOERR-2".to_vec(),
+        error_message: "page 2 socket timeout".into(),
+    });
+    let client = make_client_with_transport(transport, Arc::new(FakeClock::new(1_773_576_000)));
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (mut dialog, _) = open_ready_dialog(&client, &creds, "921").await;
+    let acct = dialog.accounts()[0].clone();
+
+    let Step::Done(done) = dialog
+        .transactions(&acct, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done with PartialFailure on page 2 transport error");
+    };
+
+    assert_eq!(done.value.raw_documents.len(), 1);
+    assert_eq!(done.value.transactions.len(), 1);
+    assert_eq!(
+        done.value.transactions[0].bank_reference.as_deref(),
+        Some("IOERR-P1")
+    );
+    assert!(matches!(
+        done.value.completeness,
+        FetchCompleteness::PartialFailure {
+            pages_fetched: 1,
+            ref error,
+        } if error.contains("page 2 socket timeout")
+    ));
+}
+
+#[tokio::test]
+async fn transactions_malformed_hicaz_and_hikaz_returns_err_on_page1_and_partial_failure_on_page2()
+{
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    // Case A: Malformed HICAZ on page 1 returns Err.
+    let cfg_p1 = DummyBankConfig::default().with_camt_pages(vec![TestCamtPage {
+        expected_touchdown: None,
+        booked_xmls: vec![sample_camt_xml("BAD-P1", "10.00", "CRDT", "Payer 1")],
+        next_touchdown: None,
+        ..TestCamtPage::default()
+    }]);
+    let bank_p1 = Arc::new(DummyBank::new(cfg_p1));
+    let transport_p1 = Arc::new(TransformTransport {
+        inner: Arc::clone(&bank_p1),
+        transform: |_req: &[u8], resp: Vec<u8>| {
+            rewrite_response_inner_segments(&resp, |inner| {
+                for seg in inner.iter_mut().filter(|s| s.code == "HICAZ") {
+                    if let Some(de3) = seg.elements.get_mut(2) {
+                        *de3 = Element::text("not-binary");
+                    }
+                }
+            })
+        },
+    });
+    let client_p1 =
+        make_client_with_transport(transport_p1, Arc::new(FakeClock::new(1_773_576_000)));
+    let (mut dialog_p1, _) = open_ready_dialog(&client_p1, &creds, "921").await;
+    let acct_p1 = dialog_p1.accounts()[0].clone();
+
+    let err_p1 = dialog_p1
+        .transactions(&acct_p1, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_p1, FinTSError::Codec(_)),
+        "expected Codec error for malformed page 1 HICAZ, got {err_p1:?}"
+    );
+    dialog_p1.end().await.unwrap();
+    assert!(bank_p1.all_dialogs_ended());
+
+    // Case B: Malformed HICAZ on page 2 preserves page 1 in PartialFailure.
+    let cfg_p2 = DummyBankConfig::default().with_camt_pages(vec![
+        TestCamtPage {
+            expected_touchdown: None,
+            booked_xmls: vec![sample_camt_xml("GOOD-P1", "21.00", "CRDT", "Payer 1")],
+            next_touchdown: Some("TD-BAD-HICAZ".into()),
+            ..TestCamtPage::default()
+        },
+        TestCamtPage {
+            expected_touchdown: Some("TD-BAD-HICAZ".into()),
+            booked_xmls: vec![sample_camt_xml("BAD-P2", "22.00", "CRDT", "Payer 2")],
+            next_touchdown: None,
+            ..TestCamtPage::default()
+        },
+    ]);
+    let bank_p2 = Arc::new(DummyBank::new(cfg_p2));
+    let transport_p2 = Arc::new(TransformTransport {
+        inner: Arc::clone(&bank_p2),
+        transform: |req: &[u8], resp: Vec<u8>| {
+            if !req.windows(12).any(|w| w == b"TD-BAD-HICAZ") {
+                return resp;
+            }
+            rewrite_response_inner_segments(&resp, |inner| {
+                for seg in inner.iter_mut().filter(|s| s.code == "HICAZ") {
+                    if let Some(de3) = seg.elements.get_mut(2) {
+                        *de3 = Element::text("not-binary");
+                    }
+                }
+            })
+        },
+    });
+    let client_p2 =
+        make_client_with_transport(transport_p2, Arc::new(FakeClock::new(1_773_576_000)));
+    let (mut dialog_p2, _) = open_ready_dialog(&client_p2, &creds, "921").await;
+    let acct_p2 = dialog_p2.accounts()[0].clone();
+
+    let Step::Done(done_p2) = dialog_p2
+        .transactions(&acct_p2, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done with PartialFailure for malformed page 2 HICAZ");
+    };
+    assert_eq!(done_p2.value.transactions.len(), 1);
+    assert_eq!(
+        done_p2.value.transactions[0].bank_reference.as_deref(),
+        Some("GOOD-P1")
+    );
+    assert!(matches!(
+        done_p2.value.completeness,
+        FetchCompleteness::PartialFailure {
+            pages_fetched: 1,
+            ref error,
+        } if error.contains("HICAZ")
+    ));
+    dialog_p2.end().await.unwrap();
+    assert!(bank_p2.all_dialogs_ended());
+
+    // Case C: Malformed HIKAZ on page 2 preserves page 1 MT940 in PartialFailure.
+    let cfg_mt = DummyBankConfig::default().with_mt940_pages(vec![
+        TestMt940Page {
+            expected_touchdown: None,
+            booked_mt940: Some(sample_mt940_statement("MT-OK-1", "15,00", "C")),
+            next_touchdown: Some("TD-BAD-HIKAZ".into()),
+            ..TestMt940Page::default()
+        },
+        TestMt940Page {
+            expected_touchdown: Some("TD-BAD-HIKAZ".into()),
+            booked_mt940: Some(sample_mt940_statement("MT-BAD-2", "25,00", "C")),
+            next_touchdown: None,
+            ..TestMt940Page::default()
+        },
+    ]);
+    let bank_mt = Arc::new(DummyBank::new(cfg_mt));
+    let transport_mt = Arc::new(TransformTransport {
+        inner: Arc::clone(&bank_mt),
+        transform: |req: &[u8], resp: Vec<u8>| {
+            if !req.windows(12).any(|w| w == b"TD-BAD-HIKAZ") {
+                return resp;
+            }
+            rewrite_response_inner_segments(&resp, |inner| {
+                for seg in inner.iter_mut().filter(|s| s.code == "HIKAZ") {
+                    if let Some(de1) = seg.elements.get_mut(0) {
+                        *de1 = Element::text("not-binary");
+                    }
+                }
+            })
+        },
+    });
+    let client_mt =
+        make_client_with_transport(transport_mt, Arc::new(FakeClock::new(1_773_576_000)));
+    let (mut dialog_mt, _) = open_ready_dialog(&client_mt, &creds, "921").await;
+    let acct_mt = dialog_mt.accounts()[0].clone();
+
+    let Step::Done(done_mt) = dialog_mt
+        .transactions(
+            &acct_mt,
+            DateRange::unbounded(),
+            FetchOptions {
+                prefer_format: Some(StatementFormat::Mt940),
+                ..FetchOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done with PartialFailure for malformed page 2 HIKAZ");
+    };
+    assert_eq!(done_mt.value.transactions.len(), 1);
+    assert_eq!(
+        done_mt.value.transactions[0].amount,
+        Decimal::from_str("15.00").unwrap()
+    );
+    assert!(matches!(
+        done_mt.value.completeness,
+        FetchCompleteness::PartialFailure {
+            pages_fetched: 1,
+            ref error,
+        } if error.contains("HIKAZ")
+    ));
+    dialog_mt.end().await.unwrap();
+    assert!(bank_mt.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn transactions_page1_0030_without_hitan_returns_invalid_response() {
+    let cfg = DummyBankConfig::default().with_camt_pages(vec![TestCamtPage {
+        expected_touchdown: None,
+        booked_xmls: vec![sample_camt_xml("NOHITAN-P1", "50.00", "CRDT", "Payer 1")],
+        require_tan: Some(LoginScaMode::ManualTan {
+            expected_tan: "123456".into(),
+            challenge_text: "Approve page 1".into(),
+            hhduc: None,
+            max_wrong_attempts: 3,
+        }),
+        ..TestCamtPage::default()
+    }]);
+
+    let bank = Arc::new(DummyBank::new(cfg));
+    let transport = Arc::new(TransformTransport {
+        inner: Arc::clone(&bank),
+        transform: |_req: &[u8], resp: Vec<u8>| {
+            rewrite_response_inner_segments(&resp, |inner| {
+                let has_0030 = inner.iter().any(|seg| {
+                    seg.code == "HIRMS"
+                        && seg.elements.iter().any(|e| {
+                            e.as_group()
+                                .and_then(|g| g.first())
+                                .and_then(Element::as_text)
+                                == Some("0030")
+                        })
+                });
+                if has_0030 {
+                    inner.retain(|s| s.code != "HITAN");
+                }
+            })
+        },
+    });
+    let client = make_client_with_transport(transport, Arc::new(FakeClock::new(1_773_576_000)));
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (mut dialog, _) = open_ready_dialog(&client, &creds, "922").await;
+    let acct = dialog.accounts()[0].clone();
+
+    let err = dialog
+        .transactions(&acct, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, FinTSError::InvalidResponse(ref msg) if msg.contains("HITAN")),
+        "expected InvalidResponse when page 1 0030 omits HITAN, got {err:?}"
+    );
+
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn resume_transactions_after_tan_handles_direct_done_and_partial_failure() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    // Case A: Final page requires TAN and completes directly (PageOutcome::Done).
+    let cfg_done = DummyBankConfig::default().with_camt_pages(vec![TestCamtPage {
+        expected_touchdown: None,
+        booked_xmls: vec![sample_camt_xml("TAN-LAST", "99.00", "CRDT", "Payer")],
+        next_touchdown: None,
+        require_tan: Some(LoginScaMode::ManualTan {
+            expected_tan: "778899".into(),
+            challenge_text: "Approve single-page fetch".into(),
+            hhduc: None,
+            max_wrong_attempts: 3,
+        }),
+        ..TestCamtPage::default()
+    }]);
+    let bank_done = Arc::new(DummyBank::new(cfg_done));
+    let client_done = make_client(
+        Arc::clone(&bank_done),
+        Arc::new(FakeClock::new(1_773_576_000)),
+    );
+    let (mut dialog_done, _) = open_ready_dialog(&client_done, &creds, "922").await;
+    let acct_done = dialog_done.accounts()[0].clone();
+
+    let Step::NeedTan { resume, .. } = dialog_done
+        .transactions(&acct_done, DateRange::unbounded(), FetchOptions::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::NeedTan on TAN-gated last page");
+    };
+    let Step::Done(done) = dialog_done
+        .submit_tan(resume, &Tan::new("778899").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done directly after TAN");
+    };
+    assert_eq!(done.value.completeness, FetchCompleteness::Complete);
+    assert_eq!(done.value.transactions.len(), 1);
+    assert_eq!(
+        done.value.transactions[0].bank_reference.as_deref(),
+        Some("TAN-LAST")
+    );
+    dialog_done.end().await.unwrap();
+    assert!(bank_done.all_dialogs_ended());
+
+    // Case B: Page 2 requires TAN and its post-TAN response triggers a pagination cycle
+    // (PageOutcome::PartialFailure inside resume_transactions_after_tan).
+    let cfg_partial = DummyBankConfig::default().with_camt_pages(vec![
+        TestCamtPage {
+            expected_touchdown: None,
+            booked_xmls: vec![sample_camt_xml("TAN-PF-1", "10.00", "CRDT", "Payer 1")],
+            next_touchdown: Some("TD-REPEAT".into()),
+            ..TestCamtPage::default()
+        },
+        TestCamtPage {
+            expected_touchdown: Some("TD-REPEAT".into()),
+            booked_xmls: vec![sample_camt_xml("TAN-PF-2", "20.00", "CRDT", "Payer 2")],
+            next_touchdown: Some("TD-REPEAT".into()),
+            require_tan: Some(LoginScaMode::ManualTan {
+                expected_tan: "112233".into(),
+                challenge_text: "Approve page 2 with cycle".into(),
+                hhduc: None,
+                max_wrong_attempts: 3,
+            }),
+            ..TestCamtPage::default()
+        },
+    ]);
+    let bank_partial = Arc::new(DummyBank::new(cfg_partial));
+    let client_partial = make_client(
+        Arc::clone(&bank_partial),
+        Arc::new(FakeClock::new(1_773_576_000)),
+    );
+    let (mut dialog_partial, _) = open_ready_dialog(&client_partial, &creds, "922").await;
+    let acct_partial = dialog_partial.accounts()[0].clone();
+
+    let Step::NeedTan { resume: r_pf, .. } = dialog_partial
+        .transactions(
+            &acct_partial,
+            DateRange::unbounded(),
+            FetchOptions::default(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::NeedTan on page 2");
+    };
+    let Step::Done(done_pf) = dialog_partial
+        .submit_tan(r_pf, &Tan::new("112233").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done with PartialFailure after TAN cycle");
+    };
+    assert_eq!(done_pf.value.transactions.len(), 2);
+    assert!(matches!(
+        done_pf.value.completeness,
+        FetchCompleteness::PartialFailure {
+            pages_fetched: 2,
+            ref error,
+        } if error.contains("cycle")
+    ));
+    dialog_partial.end().await.unwrap();
+    assert!(bank_partial.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn hkkaz_parses_pending_mt942_entries_alongside_booked_mt940() {
+    let booked = sample_mt940_statement("BOOKED-1", "125,50", "C");
+    let full_mt942 = b"\r\n:20:VMK\r\n:25:12030000/0012345678\r\n:28C:0\r\n\
+        :34F:EUR0,00\r\n\
+        :61:2603150315D37,25NMSCPEND-1//BK-PEND-1\r\n\
+        :86:166?00VORMERKPOSTEN?20EREF+PEND-E2E?21SVWZ+Pending Card Payment?32Coffee Shop\r\n\
+        -\r\n";
+    let split_at = full_mt942.windows(7).position(|w| w == b"Pending").unwrap() + 7;
+    let mt942_chunk1 = full_mt942[..split_at].to_vec();
+    let mt942_chunk2 = full_mt942[split_at..].to_vec();
+
+    let cfg = DummyBankConfig::default().with_mt940_pages(vec![
+        TestMt940Page {
+            expected_touchdown: None,
+            booked_mt940: Some(booked),
+            pending_mt942: Some(mt942_chunk1),
+            next_touchdown: Some("MT942-TD-2".into()),
+            ..TestMt940Page::default()
+        },
+        TestMt940Page {
+            expected_touchdown: Some("MT942-TD-2".into()),
+            booked_mt940: None,
+            pending_mt942: Some(mt942_chunk2),
+            next_touchdown: None,
+            ..TestMt940Page::default()
+        },
+    ]);
+
+    let bank = Arc::new(DummyBank::new(cfg));
+    let client = make_client(Arc::clone(&bank), Arc::new(FakeClock::new(1_773_576_000)));
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (mut dialog, _) = open_ready_dialog(&client, &creds, "921").await;
+    let acct = dialog.accounts()[0].clone();
+
+    let Step::Done(done) = dialog
+        .transactions(
+            &acct,
+            DateRange::unbounded(),
+            FetchOptions {
+                prefer_format: Some(StatementFormat::Mt940),
+                ..FetchOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done for HKKAZ with booked MT940 and pending MT942");
+    };
+
+    assert_eq!(done.value.completeness, FetchCompleteness::Complete);
+    assert_eq!(done.value.raw_documents.len(), 3);
+    assert_eq!(done.value.raw_documents[0].format, StatementFormat::Mt940);
+    assert!(!done.value.raw_documents[0].pending);
+    assert_eq!(done.value.raw_documents[1].format, StatementFormat::Mt942);
+    assert!(done.value.raw_documents[1].pending);
+    assert_eq!(done.value.raw_documents[2].format, StatementFormat::Mt942);
+    assert!(done.value.raw_documents[2].pending);
+
+    assert_eq!(done.value.transactions.len(), 2);
+    let booked_tx = &done.value.transactions[0];
+    assert_eq!(booked_tx.status, TransactionStatus::Booked);
+    assert_eq!(booked_tx.amount, Decimal::from_str("125.50").unwrap());
+    assert_eq!(booked_tx.end_to_end_id.as_deref(), Some("BOOKED-1"));
+
+    let pending_tx = &done.value.transactions[1];
+    assert_eq!(pending_tx.status, TransactionStatus::Pending);
+    assert_eq!(pending_tx.amount, Decimal::from_str("-37.25").unwrap());
+    assert_eq!(pending_tx.currency, None);
+    assert_eq!(pending_tx.end_to_end_id.as_deref(), Some("PEND-E2E"));
+    assert_eq!(
+        pending_tx.remittance.as_deref(),
+        Some("Pending Card Payment")
+    );
+    assert_eq!(
+        pending_tx
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.name.as_deref()),
+        Some("Coffee Shop")
+    );
+
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn balance_missing_hisal_segment_returns_invalid_response() {
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let transport = Arc::new(TransformTransport {
+        inner: Arc::clone(&bank),
+        transform: |_req: &[u8], resp: Vec<u8>| {
+            rewrite_response_inner_segments(&resp, |inner| {
+                inner.retain(|s| s.code != "HISAL");
+            })
+        },
+    });
+    let client = make_client_with_transport(transport, Arc::new(FakeClock::new(1_773_576_000)));
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    let (mut dialog, _) = open_ready_dialog(&client, &creds, "921").await;
+    let acct = dialog.accounts()[0].clone();
+
+    let err = dialog.balance(&acct).await.unwrap_err();
+    assert!(
+        matches!(err, FinTSError::InvalidResponse(ref msg) if msg.contains("HISAL")),
+        "expected InvalidResponse when HISAL is missing, got {err:?}"
+    );
+
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
