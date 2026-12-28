@@ -598,4 +598,100 @@ mod tests {
             Err(FinTSError::StateFormat(_))
         ));
     }
+
+    #[test]
+    fn session_state_to_json_rejects_bad_format_strips_upd_v0_and_deduplicates_learned_tan() {
+        let mut state =
+            SessionState::new(Blz::new("12030000").unwrap(), UserId::new("alice").unwrap());
+
+        // 1. Unsupported format tag rejected on to_json
+        let mut bad_fmt = state.clone();
+        bad_fmt.format = "rs-fints-session/99".into();
+        assert!(matches!(
+            bad_fmt.to_json(),
+            Err(FinTSError::StateFormat(ref msg)) if msg.contains("rs-fints-session/99")
+        ));
+
+        // 2. UPD v0 with manually populated upd_wire must be stripped to null in JSON
+        let secret_upd_wire = "HIUPA:5:4+alice+0+0'HIUPD:6:6+0012345678::280:12030000+DE89370400440532013000+alice+EUR+SecretOwner'";
+        state.upd_version = 0;
+        state.upd_wire = Some(secret_upd_wire.to_owned());
+
+        let json = state.to_json().unwrap();
+        assert!(!json.contains("SecretOwner"));
+        assert!(!json.contains("DE89370400440532013000"));
+        assert!(!json.contains("HIUPD"));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed["upd_wire"].is_null());
+
+        let restored = SessionState::from_json(&json).unwrap();
+        assert!(restored.upd_wire.is_none());
+
+        // 3. record_tan_required is idempotent when the code is already present
+        state.record_tan_required("HKSAL");
+        state.record_tan_required("HKSAL");
+        state.record_tan_required("HKCAZ");
+        state.record_tan_required("HKSAL");
+        assert_eq!(state.tan_required_learned, vec!["HKSAL", "HKCAZ"]);
+    }
+
+    #[test]
+    fn paused_dialog_to_json_and_from_json_enforce_format_tags_and_strip_upd_v0() {
+        let blz = Blz::new("12030000").unwrap();
+        let uid = UserId::new("alice").unwrap();
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
+
+        let make_paused = || PausedDialog {
+            format: PAUSED_DIALOG_FORMAT.to_owned(),
+            blz: blz.clone(),
+            url: "https://dummybank.invalid/fints".to_owned(),
+            user_id: uid.clone(),
+            dialog_id: "DLG-1".to_owned(),
+            next_message_number: 2,
+            security_function: SecurityFunction::new("921").unwrap(),
+            session_state: SessionState::new(blz.clone(), uid.clone()),
+            accounts: Vec::new(),
+            pending_job: None,
+            last_activity_at: now,
+            expires_at: None,
+        };
+
+        // 1. PausedDialog::to_json rejects unsupported paused.format
+        let mut bad_paused_fmt = make_paused();
+        bad_paused_fmt.format = "rs-fints-paused/99".into();
+        assert!(matches!(
+            bad_paused_fmt.to_json(),
+            Err(FinTSError::StateFormat(ref msg)) if msg.contains("rs-fints-paused/99")
+        ));
+
+        // 2. PausedDialog::to_json rejects unsupported session_state.format
+        let mut bad_sess_fmt = make_paused();
+        bad_sess_fmt.session_state.format = "rs-fints-session/99".into();
+        assert!(matches!(
+            bad_sess_fmt.to_json(),
+            Err(FinTSError::StateFormat(ref msg)) if msg.contains("rs-fints-session/99")
+        ));
+
+        // 3. PausedDialog::to_json strips upd_wire to null when upd_version == 0
+        let mut with_upd_v0 = make_paused();
+        with_upd_v0.session_state.upd_version = 0;
+        with_upd_v0.session_state.upd_wire =
+            Some("HIUPD:6:6+0012345678+PrivateUpdV0Canary'".into());
+
+        let json = with_upd_v0.to_json().unwrap();
+        assert!(!json.contains("PrivateUpdV0Canary"));
+        assert!(!json.contains("HIUPD"));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed["session_state"]["upd_wire"].is_null());
+
+        let restored = PausedDialog::from_json(&json).unwrap();
+        assert!(restored.session_state.upd_wire.is_none());
+
+        // 4. PausedDialog::from_json rejects unsupported session_state.format
+        let bad_nested_fmt_json = json.replace(SESSION_STATE_FORMAT, "rs-fints-session/99");
+        assert!(matches!(
+            PausedDialog::from_json(&bad_nested_fmt_json),
+            Err(FinTSError::StateFormat(ref msg)) if msg.contains("rs-fints-session/99")
+        ));
+    }
 }
