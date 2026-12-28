@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dummybank::{
-    DummyBank, DummyBankConfig, LoginScaMode, TestSepaAccountFixture, build_matrix_hhduc,
+    DummyBank, DummyBankConfig, LoginScaMode, TestAccountFixture, TestSepaAccountFixture,
+    build_matrix_hhduc,
 };
 use jiff::Timestamp;
 use jiff::civil::DateTime;
@@ -2398,4 +2399,353 @@ fn paused_dialog_to_json_and_from_json_enforce_format_tags_and_strip_upd_v0() {
         PausedDialog::from_json(&bad_nested_fmt_json),
         Err(FinTSError::StateFormat(ref msg)) if msg.contains("rs-fints-session/99")
     ));
+}
+
+#[tokio::test]
+async fn blz_mismatch_rejected_with_invalid_config_in_synchronise_open_and_fetch_tan_media() {
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client(
+        Arc::clone(&bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+    );
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let wrong_blz_state = SessionState::new(Blz::new("50010517").unwrap(), creds.user_id.clone());
+    let sf = SecurityFunction::new("921").unwrap();
+
+    let err_sync = synchronise(&client, &creds, &wrong_blz_state)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_sync, FinTSError::InvalidConfig(ref m) if m.contains("BLZ")),
+        "expected InvalidConfig from synchronise, got {err_sync:?}"
+    );
+
+    let err_open = open(&client, &creds, &wrong_blz_state).await.unwrap_err();
+    assert!(
+        matches!(err_open, FinTSError::InvalidConfig(ref m) if m.contains("BLZ")),
+        "expected InvalidConfig from open, got {err_open:?}"
+    );
+
+    let err_media = fetch_tan_media(&client, &creds, &wrong_blz_state, &sf)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_media, FinTSError::InvalidConfig(ref m) if m.contains("BLZ")),
+        "expected InvalidConfig from fetch_tan_media, got {err_media:?}"
+    );
+
+    assert!(
+        bank.recorded_requests().is_empty(),
+        "BLZ mismatch guards must reject before any network I/O"
+    );
+}
+
+#[tokio::test]
+async fn open_tan_challenge_without_hitan_returns_invalid_response() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+
+    for (sec_func, sca_mode) in [
+        (
+            "922",
+            LoginScaMode::ManualTan {
+                expected_tan: "123456".into(),
+                challenge_text: "Enter TAN".into(),
+                hhduc: None,
+                max_wrong_attempts: 3,
+            },
+        ),
+        (
+            "921",
+            LoginScaMode::DecoupledPushTan {
+                pending_polls: 1,
+                challenge_text: "Approve in app".into(),
+            },
+        ),
+    ] {
+        let bank = Arc::new(DummyBank::new(
+            DummyBankConfig::default().with_login_sca(sca_mode),
+        ));
+        let captures = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(InspectingTransport {
+            inner: Arc::clone(&bank),
+            captures,
+            rewrite_response: |resp| {
+                rewrite_response_inner_segments(resp, |inner| {
+                    inner.retain(|s| s.code != "HITAN");
+                })
+            },
+        });
+        let client =
+            make_client_with_any_transport(transport, Arc::new(FakeClock::new(1_700_000_000)));
+        let state = sync_and_select(&client, &creds, "12030000", sec_func, None).await;
+
+        let err = open(&client, &creds, &state).await.unwrap_err();
+        assert!(
+            matches!(err, FinTSError::InvalidResponse(ref m) if m.contains("HITAN")),
+            "expected InvalidResponse for missing HITAN (sec_func={sec_func}), got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fetch_tan_media_handles_3010_empty_interactive_tan_and_missing_hitab_with_hkend() {
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let sf = SecurityFunction::new("921").unwrap();
+
+    // Case A: 3010 and no HITAB -> returns empty Vec<TanMedium> cleanly and sends HKEND.
+    let bank_3010 = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let transport_3010 = Arc::new(InspectingTransport {
+        inner: Arc::clone(&bank_3010),
+        captures: Arc::new(Mutex::new(Vec::new())),
+        rewrite_response: |resp| {
+            rewrite_response_inner_segments(resp, |inner| {
+                if inner.iter().any(|s| s.code == "HITAB") {
+                    inner.retain(|s| s.code != "HITAB");
+                    let next_num = inner.last().map_or(2, |s| s.number) + 1;
+                    inner.push(hirms_code(next_num, "3010", "Keine TAN-Medien vorhanden."));
+                }
+            })
+        },
+    });
+    let client_3010 =
+        make_client_with_any_transport(transport_3010, Arc::new(FakeClock::new(1_700_000_000)));
+    let state_3010 = sync_and_select(&client_3010, &creds, "12030000", "921", None).await;
+
+    let done_3010 = fetch_tan_media(&client_3010, &creds, &state_3010, &sf)
+        .await
+        .unwrap();
+    assert!(done_3010.value.0.is_empty());
+    assert!(bank_3010.all_dialogs_ended());
+
+    // Case B: Interactive TAN challenge (0030 without 3076) -> sends HKEND and returns UnsupportedOperation.
+    let bank_tan = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let transport_tan = Arc::new(InspectingTransport {
+        inner: Arc::clone(&bank_tan),
+        captures: Arc::new(Mutex::new(Vec::new())),
+        rewrite_response: |resp| {
+            rewrite_response_inner_segments(resp, |inner| {
+                if inner.iter().any(|s| s.code == "HITAB") {
+                    inner.retain(|s| s.code != "HITAB" && s.code != "HIRMS");
+                    inner.push(hirms_code(
+                        3,
+                        "0030",
+                        "Auftrag empfangen - bitte TAN eingeben.",
+                    ));
+                }
+            })
+        },
+    });
+    let client_tan =
+        make_client_with_any_transport(transport_tan, Arc::new(FakeClock::new(1_700_000_000)));
+    let state_tan = sync_and_select(&client_tan, &creds, "12030000", "921", None).await;
+
+    let err_tan = fetch_tan_media(&client_tan, &creds, &state_tan, &sf)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_tan, FinTSError::UnsupportedOperation(ref m) if m.contains("HKTAB")),
+        "expected UnsupportedOperation for interactive TAN during HKTAB, got {err_tan:?}"
+    );
+    assert!(
+        bank_tan.all_dialogs_ended(),
+        "temporary HKTAB dialog must be closed with HKEND on UnsupportedOperation"
+    );
+
+    // Case C: Neither HITAB, 3010, nor TAN challenge -> sends HKEND and returns InvalidResponse.
+    let bank_missing = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let transport_missing = Arc::new(InspectingTransport {
+        inner: Arc::clone(&bank_missing),
+        captures: Arc::new(Mutex::new(Vec::new())),
+        rewrite_response: |resp| {
+            rewrite_response_inner_segments(resp, |inner| {
+                if inner.iter().any(|s| s.code == "HITAB") {
+                    inner.retain(|s| s.code != "HITAB");
+                }
+            })
+        },
+    });
+    let client_missing =
+        make_client_with_any_transport(transport_missing, Arc::new(FakeClock::new(1_700_000_000)));
+    let state_missing = sync_and_select(&client_missing, &creds, "12030000", "921", None).await;
+
+    let err_missing = fetch_tan_media(&client_missing, &creds, &state_missing, &sf)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_missing, FinTSError::InvalidResponse(ref m) if m.contains("HITAB")),
+        "expected InvalidResponse when HITAB is missing without 3010/TAN, got {err_missing:?}"
+    );
+    assert!(
+        bank_missing.all_dialogs_ended(),
+        "temporary HKTAB dialog must be closed with HKEND on InvalidResponse"
+    );
+}
+
+#[tokio::test]
+async fn fetch_sepa_accounts_merges_iban_only_national_only_and_unmatched_hispa_entries() {
+    let cfg = DummyBankConfig {
+        accounts: vec![
+            // Rewritten below to IBAN-only HIUPD (blz=None, account_number=None, subaccount=None).
+            TestAccountFixture {
+                account_number: "0012345678".into(),
+                subaccount: Some("01".into()),
+                blz: "12030000".into(),
+                iban: "DE89370400440532013000".into(),
+                currency: "EUR".into(),
+                owner_name: "IBAN Only Owner".into(),
+                product_name: "Girokonto".into(),
+                allowed_orders: vec!["HKSAL".into(), "HKCAZ".into()],
+            },
+            // Rewritten below to national-only HIUPD (iban=None, bic=None).
+            TestAccountFixture {
+                account_number: "0000202051".into(),
+                subaccount: None,
+                blz: "12030000".into(),
+                iban: "DE02120300000000202051".into(),
+                currency: "EUR".into(),
+                owner_name: "National Only Owner".into(),
+                product_name: "Tagesgeld".into(),
+                allowed_orders: vec!["HKSAL".into()],
+            },
+        ],
+        ..DummyBankConfig::default()
+    }
+    .with_sepa_accounts(vec![
+        // 1. Matches HIUPD account #0 by IBAN and enriches blz, account_number, subaccount, bic.
+        TestSepaAccountFixture {
+            sepa_usable: true,
+            iban: Some("DE89370400440532013000".into()),
+            bic: Some("BYLADEM1001".into()),
+            account_number: Some("0012345678".into()),
+            subaccount: Some("01".into()),
+            blz: Some("12030000".into()),
+        },
+        // 2. Matches HIUPD account #1 by national key and enriches missing IBAN + BIC.
+        TestSepaAccountFixture {
+            sepa_usable: true,
+            iban: Some("DE02120300000000202051".into()),
+            bic: Some("BYLADEM1001".into()),
+            account_number: Some("0000202051".into()),
+            subaccount: None,
+            blz: Some("12030000".into()),
+        },
+        // 3. Unmatched IBAN-only HISPA entry (missing BLZ/account_number -> _ => None fallback).
+        TestSepaAccountFixture {
+            sepa_usable: true,
+            iban: Some("DE27100777770209299700".into()),
+            bic: Some("DEUTDEDB100".into()),
+            account_number: None,
+            subaccount: None,
+            blz: None,
+        },
+        // 4. Unmatched HISPA entry with neither IBAN nor national key -> skipped cleanly.
+        TestSepaAccountFixture {
+            sepa_usable: false,
+            iban: None,
+            bic: None,
+            account_number: None,
+            subaccount: None,
+            blz: None,
+        },
+    ]);
+
+    let bank = Arc::new(DummyBank::new(cfg));
+    let transport = Arc::new(InspectingTransport {
+        inner: Arc::clone(&bank),
+        captures: Arc::new(Mutex::new(Vec::new())),
+        rewrite_response: |resp| {
+            rewrite_response_inner_segments(resp, |inner| {
+                for (hiupd_idx, seg) in inner.iter_mut().filter(|s| s.code == "HIUPD").enumerate() {
+                    if hiupd_idx == 0 && !seg.elements.is_empty() {
+                        // Drop national KTV (DE 1) so account #0 is IBAN-only.
+                        seg.elements[0] = Element::Empty;
+                    } else if hiupd_idx == 1 && seg.elements.len() > 1 {
+                        // Drop IBAN (DE 2) so account #1 is national-only.
+                        seg.elements[1] = Element::Empty;
+                    }
+                }
+            })
+        },
+    });
+    let client = make_client_with_any_transport(transport, Arc::new(FakeClock::new(1_700_000_000)));
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let state = sync_and_select(&client, &creds, "12030000", "921", Some("iPhone-Push")).await;
+
+    let (mut dialog, step) = open(&client, &creds, &state).await.unwrap();
+    assert!(matches!(step, Step::Done(_)));
+    assert_eq!(dialog.accounts().len(), 2);
+    assert!(dialog.accounts()[0].blz.is_none());
+    assert!(dialog.accounts()[0].account_number.is_none());
+    assert!(dialog.accounts()[0].subaccount.is_none());
+    assert!(dialog.accounts()[1].iban.is_none());
+    assert!(dialog.accounts()[1].bic.is_none());
+
+    let Step::Done(sepa_done) = dialog.fetch_sepa_accounts().await.unwrap() else {
+        panic!("expected Step::Done from HKSPA");
+    };
+    assert_eq!(sepa_done.value.len(), 3);
+
+    // Account #0 enriched by IBAN match with BLZ, account_number, subaccount, and BIC.
+    let acct0 = &sepa_done.value[0];
+    assert_eq!(
+        acct0.iban.as_ref().map(|i| i.as_str()),
+        Some("DE89370400440532013000")
+    );
+    assert_eq!(acct0.blz.as_ref().map(Blz::as_str), Some("12030000"));
+    assert_eq!(acct0.account_number.as_deref(), Some("0012345678"));
+    assert_eq!(acct0.subaccount.as_deref(), Some("01"));
+    assert_eq!(acct0.bic.as_ref().map(|b| b.as_str()), Some("BYLADEM1001"));
+
+    // Account #1 enriched by national key match with IBAN and BIC.
+    let acct1 = &sepa_done.value[1];
+    assert_eq!(
+        acct1.iban.as_ref().map(|i| i.as_str()),
+        Some("DE02120300000000202051")
+    );
+    assert_eq!(acct1.bic.as_ref().map(|b| b.as_str()), Some("BYLADEM1001"));
+
+    // Account #2 appended via IBAN fallback key; entry #4 (no IBAN/national key) ignored.
+    let acct2 = &sepa_done.value[2];
+    assert_eq!(
+        acct2.iban.as_ref().map(|i| i.as_str()),
+        Some("DE27100777770209299700")
+    );
+    assert_eq!(acct2.bic.as_ref().map(|b| b.as_str()), Some("DEUTDEDB100"));
+    assert!(acct2.blz.is_none());
+    assert!(acct2.account_number.is_none());
+
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn open_returns_empty_accounts_when_bank_omits_upd() {
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let transport = Arc::new(InspectingTransport {
+        inner: Arc::clone(&bank),
+        captures: Arc::new(Mutex::new(Vec::new())),
+        rewrite_response: |resp| {
+            rewrite_response_inner_segments(resp, |inner| {
+                inner.retain(|s| s.code != "HIUPA" && s.code != "HIUPD");
+            })
+        },
+    });
+    let client = make_client_with_any_transport(transport, Arc::new(FakeClock::new(1_700_000_000)));
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let state = sync_and_select(&client, &creds, "12030000", "921", Some("iPhone-Push")).await;
+    assert!(state.upd_wire.is_none());
+
+    let (dialog, step) = open(&client, &creds, &state).await.unwrap();
+    let Step::Done(done) = step else {
+        panic!("expected Step::Done when UPD is omitted");
+    };
+    assert!(done.value.accounts.is_empty());
+    assert!(dialog.accounts().is_empty());
+    assert!(dialog.bpd().is_some());
+
+    dialog.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
 }
