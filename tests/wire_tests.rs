@@ -5,19 +5,29 @@
 use std::collections::HashMap;
 
 use jiff::Timestamp;
-use jiff::civil::{Date, Time};
+use jiff::civil::{Date, DateTime, Time};
 use proptest::prelude::*;
 use rs_fints::return_code::{ResponseCodes, ReturnCodeKind, ReturnCodeScope, classify};
 use rs_fints::segments::balance::{decode_hisal, encode_hksal};
-use rs_fints::segments::params::decode_hitans;
+use rs_fints::segments::dialog::decode_hisyn;
+use rs_fints::segments::params::{
+    Hiupd, ParamSegment, decode_hibpa, decode_hicazs, decode_hikazs, decode_hikom, decode_hipins,
+    decode_hispas, decode_hitans, decode_hiupa, decode_hiupd, decode_param_segment,
+};
+use rs_fints::segments::tan::{
+    HktanRequest, TanMedia, TanProcess, decode_hhduc, decode_hitab, decode_hitan,
+};
 use rs_fints::segments::transactions::{
     decode_hicaz, decode_hikaz, decode_hispa, encode_hkcaz, encode_hkkaz, encode_hkspa,
+};
+use rs_fints::segments::{
+    CodecError, ParsedSegment, deg_components, opt_u16, opt_u32, parse_jn, req_str, req_u16,
 };
 use rs_fints::wire::envelope::{EnvelopeConfig, unwrap_pin_tan, wrap_pin_tan};
 use rs_fints::wire::{Element, RawSegment, WireError, serialize, tokenize};
 use rs_fints::{
-    Account, AccountCapabilities, AccountKey, Bic, Blz, Currency, DateRange, ErrorCategory,
-    FinTSError, Iban, Pin, SecurityFunction, SystemId, Tan, UserId,
+    Account, AccountCapabilities, AccountKey, Bic, Blz, Bpd, Currency, DateRange, ErrorCategory,
+    FinTSError, Iban, Pin, SecurityFunction, SystemId, Tan, Upd, UserId, accounts_from_upd,
 };
 
 fn dummy_envelope_config(sec_func: &str) -> EnvelopeConfig {
@@ -1516,6 +1526,1005 @@ fn transactions_segment_codecs_validation_and_error_paths() {
             "HIKAZ case '{label}': {err:?}"
         );
     }
+}
+
+#[test]
+fn param_segments_dispatch_and_validation_error_paths() {
+    // --- decode_param_segment dispatch for HIBPA, HIUPA, HIUPD, unknown, and malformed ---
+    let hibpa_ok = tokenize(b"HIBPA:4:3+7+280:10000000+Test Bank+10+1+300'").unwrap();
+    assert!(matches!(
+        decode_param_segment(&hibpa_ok[0]),
+        ParsedSegment::Typed(ParamSegment::Hibpa(_))
+    ));
+
+    let hiupa_ok = tokenize(b"HIUPA:5:4+alice+2+0'").unwrap();
+    assert!(matches!(
+        decode_param_segment(&hiupa_ok[0]),
+        ParsedSegment::Typed(ParamSegment::Hiupa(_))
+    ));
+
+    let hiupd_ok =
+        tokenize(b"HIUPD:6:6+0012345::280:10000000+DE00100000000000000001+alice+1+EUR'").unwrap();
+    assert!(matches!(
+        decode_param_segment(&hiupd_ok[0]),
+        ParsedSegment::Typed(ParamSegment::Hiupd(_))
+    ));
+
+    let hibpa_malformed = RawSegment::new("HIBPA", 4, 3, vec![Element::text("1")]);
+    assert!(matches!(
+        decode_param_segment(&hibpa_malformed),
+        ParsedSegment::Raw { error: Some(_), .. }
+    ));
+
+    let unknown_seg = RawSegment::new("HIZZZ", 9, 1, vec![Element::text("custom")]);
+    assert!(matches!(
+        decode_param_segment(&unknown_seg),
+        ParsedSegment::Raw { error: None, .. }
+    ));
+
+    // --- decode_hibpa ---
+    assert!(matches!(
+        decode_hibpa(&RawSegment::new("HIBPA", 4, 3, vec![Element::text("1")])),
+        Err(CodecError::MissingField { field: "kik", .. })
+    ));
+    assert!(matches!(
+        decode_hibpa(&RawSegment::new(
+            "HIBPA",
+            4,
+            3,
+            vec![
+                Element::text("1"),
+                Element::group(vec![Element::text("280"), Element::text("BAD")]),
+                Element::text("Bank"),
+                Element::text("5"),
+            ],
+        )),
+        Err(CodecError::InvalidField { field: "blz", .. })
+    ));
+    assert!(matches!(
+        decode_hibpa(&RawSegment::new(
+            "HIBPA",
+            4,
+            3,
+            vec![
+                Element::text("1"),
+                Element::group(vec![Element::text("280"), Element::text("10000000")]),
+                Element::text("Bank"),
+                Element::text("5"),
+                Element::group(vec![Element::text("notnum")]),
+                Element::text("300"),
+            ],
+        )),
+        Err(CodecError::InvalidField {
+            field: "languages",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hibpa(&RawSegment::new(
+            "HIBPA",
+            4,
+            3,
+            vec![
+                Element::text("1"),
+                Element::group(vec![Element::text("280"), Element::text("10000000")]),
+                Element::text("Bank"),
+                Element::text("5"),
+                Element::text("1"),
+                Element::group(vec![Element::text("300"), Element::text("xyz")]),
+            ],
+        )),
+        Err(CodecError::InvalidField {
+            field: "hbci_versions",
+            ..
+        })
+    ));
+    // Omitted languages / hbci_versions default to empty Vec
+    let hibpa_min = decode_hibpa(&RawSegment::new(
+        "HIBPA",
+        4,
+        3,
+        vec![
+            Element::text("1"),
+            Element::group(vec![Element::text("280"), Element::text("10000000")]),
+            Element::text("Bank"),
+            Element::text("5"),
+        ],
+    ))
+    .unwrap();
+    assert!(hibpa_min.languages.is_empty());
+    assert!(hibpa_min.hbci_versions.is_empty());
+
+    // --- decode_hikom ---
+    assert!(matches!(
+        decode_hikom(&RawSegment::new("HIKOM", 5, 4, vec![])),
+        Err(CodecError::MissingField { field: "kik", .. })
+    ));
+    assert!(matches!(
+        decode_hikom(&RawSegment::new(
+            "HIKOM",
+            5,
+            4,
+            vec![Element::group(vec![
+                Element::text("280"),
+                Element::text("BADBLZ"),
+            ])],
+        )),
+        Err(CodecError::InvalidField { field: "blz", .. })
+    ));
+    let hikom_skip = decode_hikom(&RawSegment::new(
+        "HIKOM",
+        5,
+        4,
+        vec![
+            Element::group(vec![Element::text("280"), Element::text("10000000")]),
+            Element::Empty,
+            Element::Empty,
+            Element::group(vec![]),
+            Element::group(vec![
+                Element::text("3"),
+                Element::text("https://bank.example/fints"),
+            ]),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(hikom_skip.comm_params.len(), 1);
+    assert_eq!(hikom_skip.comm_params[0].service, 3);
+
+    // --- decode_hipins ---
+    assert!(matches!(
+        decode_hipins(&RawSegment::new(
+            "HIPINS",
+            6,
+            1,
+            vec![Element::text("1"), Element::text("1"), Element::text("0")],
+        )),
+        Err(CodecError::MissingField {
+            field: "pin_tan_params",
+            ..
+        })
+    ));
+
+    // --- decode_hitans ---
+    assert!(matches!(
+        decode_hitans(&RawSegment::new(
+            "HITANS",
+            7,
+            7,
+            vec![Element::text("1"), Element::text("1"), Element::text("0")],
+        )),
+        Err(CodecError::MissingField {
+            field: "tan_params",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hitans(&RawSegment::new("HITANS", 7, 8, vec![])),
+        Err(CodecError::UnsupportedVersion { version: 8, .. })
+    ));
+    assert!(matches!(
+        decode_hitans(&RawSegment::new(
+            "HITANS",
+            7,
+            7,
+            vec![
+                Element::text("1"),
+                Element::text("1"),
+                Element::text("0"),
+                Element::group(vec![Element::text("X"), Element::text("N")]),
+            ],
+        )),
+        Err(CodecError::InvalidField {
+            field: "one_step_allowed",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hitans(&RawSegment::new(
+            "HITANS",
+            7,
+            7,
+            vec![
+                Element::text("1"),
+                Element::text("1"),
+                Element::text("0"),
+                Element::group(vec![Element::text("N"), Element::text("Y")]),
+            ],
+        )),
+        Err(CodecError::InvalidField {
+            field: "multi_tan_allowed",
+            ..
+        })
+    ));
+
+    // Invalid sec_func, invalid J/N in tuple, and invalid tan_medium_req (not 0/1/2)
+    let hitans_with_tuple = |version: u16, tuple: Vec<Element>| {
+        let mut comps = vec![Element::text("N"), Element::text("N"), Element::text("0")];
+        comps.extend(tuple);
+        RawSegment::new(
+            "HITANS",
+            7,
+            version,
+            vec![
+                Element::text("1"),
+                Element::text("1"),
+                Element::text("0"),
+                Element::group(comps),
+            ],
+        )
+    };
+
+    let mut bad_sf = make_v6_tuple("922", "photoTAN", "J", "N", true);
+    bad_sf[0] = Element::text("abc");
+    assert!(matches!(
+        decode_hitans(&hitans_with_tuple(6, bad_sf)),
+        Err(CodecError::InvalidField {
+            field: "sec_func",
+            ..
+        })
+    ));
+
+    let mut bad_cancel = make_v6_tuple("922", "photoTAN", "J", "N", true);
+    bad_cancel[12] = Element::text("X");
+    assert!(matches!(
+        decode_hitans(&hitans_with_tuple(6, bad_cancel)),
+        Err(CodecError::InvalidField {
+            field: "cancel_allowed",
+            ..
+        })
+    ));
+
+    let mut bad_medium = make_v6_tuple("922", "photoTAN", "J", "N", true);
+    bad_medium[18] = Element::text("3");
+    assert!(matches!(
+        decode_hitans(&hitans_with_tuple(6, bad_medium)),
+        Err(CodecError::InvalidField {
+            field: "tan_medium_req",
+            ..
+        })
+    ));
+
+    // Also cover tan_medium_req = "0" and invalid v5 cancel_allowed + v7 auto_polling_allowed
+    let mut zero_medium = make_v5_tuple("910", "chipTAN", true);
+    zero_medium[20] = Element::text("0");
+    let decoded_zero = decode_hitans(&hitans_with_tuple(5, zero_medium)).unwrap();
+    assert_eq!(decoded_zero.methods[0].tan_medium_req, 0);
+
+    let mut bad_v5_cancel = make_v5_tuple("910", "chipTAN", true);
+    bad_v5_cancel[14] = Element::text("?");
+    assert!(matches!(
+        decode_hitans(&hitans_with_tuple(5, bad_v5_cancel)),
+        Err(CodecError::InvalidField {
+            field: "cancel_allowed",
+            ..
+        })
+    ));
+
+    let bad_v7_auto = make_v7_tuple("921", "pushTAN", "J", "N", Some((10, 5, 2, "N", "Z")));
+    assert!(matches!(
+        decode_hitans(&hitans_with_tuple(7, bad_v7_auto)),
+        Err(CodecError::InvalidField {
+            field: "auto_polling_allowed",
+            ..
+        })
+    ));
+
+    // --- decode_hiupa ---
+    assert!(matches!(
+        decode_hiupa(&RawSegment::new(
+            "HIUPA",
+            8,
+            4,
+            vec![Element::Empty, Element::text("1"), Element::text("0")],
+        )),
+        Err(CodecError::MissingField {
+            field: "user_id",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hiupa(&RawSegment::new(
+            "HIUPA",
+            8,
+            4,
+            vec![Element::text("   "), Element::text("1"), Element::text("0")],
+        )),
+        Err(CodecError::InvalidField {
+            field: "user_id",
+            ..
+        })
+    ));
+
+    // --- decode_hiupd ---
+    // Missing KTV group (Empty) + missing IBAN + non-group/short/bad allowed-order entries skipped
+    let hiupd_edge = decode_hiupd(&RawSegment::new(
+        "HIUPD",
+        9,
+        6,
+        vec![
+            Element::Empty,         // 0: empty KTV
+            Element::Empty,         // 1: missing IBAN
+            Element::text("alice"), // 2: customer_id
+            Element::Empty,         // 3: account_type
+            Element::Empty,         // 4: currency
+            Element::Empty,         // 5: owner_name_1
+            Element::Empty,         // 6: owner_name_2
+            Element::Empty,         // 7: product_name
+            Element::Empty,         // 8: limit
+            Element::text("trailing-non-group"),
+            Element::group(vec![Element::Empty]),
+            Element::group(vec![Element::text("A")]), // too short (<2)
+            Element::group(vec![Element::text("hk_bad")]), // lowercase/underscore
+            Element::group(vec![Element::text("TOOLONG")]), // >6 chars
+            Element::group(vec![Element::text("HKSAL")]), // valid, default needed_signatures=1
+        ],
+    ))
+    .unwrap();
+    assert_eq!(hiupd_edge.blz, None);
+    assert_eq!(hiupd_edge.iban, None);
+    assert_eq!(hiupd_edge.allowed_orders.len(), 1);
+    assert_eq!(hiupd_edge.allowed_orders[0].code, "HKSAL");
+    assert_eq!(hiupd_edge.allowed_orders[0].needed_signatures, 1);
+
+    // HIUPD with completely missing elements (no KTV at all -> missing customer_id)
+    assert!(matches!(
+        decode_hiupd(&RawSegment::new("HIUPD", 9, 6, vec![])),
+        Err(CodecError::MissingField {
+            field: "customer_id",
+            ..
+        })
+    ));
+
+    // HIUPD invalid BLZ, invalid IBAN, invalid currency
+    assert!(matches!(
+        decode_hiupd(&RawSegment::new(
+            "HIUPD",
+            9,
+            6,
+            vec![
+                Element::group(vec![
+                    Element::text("12345"),
+                    Element::Empty,
+                    Element::text("280"),
+                    Element::text("BADBLZ"),
+                ]),
+                Element::Empty,
+                Element::text("alice"),
+            ],
+        )),
+        Err(CodecError::InvalidField { field: "blz", .. })
+    ));
+    assert!(matches!(
+        decode_hiupd(&RawSegment::new(
+            "HIUPD",
+            9,
+            6,
+            vec![
+                Element::Empty,
+                Element::text("BADIBAN"),
+                Element::text("alice"),
+            ],
+        )),
+        Err(CodecError::InvalidField { field: "iban", .. })
+    ));
+    assert!(matches!(
+        decode_hiupd(&RawSegment::new(
+            "HIUPD",
+            9,
+            6,
+            vec![
+                Element::Empty,
+                Element::Empty,
+                Element::text("alice"),
+                Element::Empty,
+                Element::text("12"),
+            ],
+        )),
+        Err(CodecError::InvalidField {
+            field: "currency",
+            ..
+        })
+    ));
+
+    // --- decode_hispas ---
+    assert!(matches!(
+        decode_hispas(&RawSegment::new(
+            "HISPAS",
+            10,
+            3,
+            vec![Element::text("1"), Element::text("1"), Element::text("0")],
+        )),
+        Err(CodecError::MissingField {
+            field: "sepa_params",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hispas(&RawSegment::new(
+            "HISPAS",
+            10,
+            3,
+            vec![
+                Element::text("1"),
+                Element::text("1"),
+                Element::text("0"),
+                Element::group(vec![Element::text("X"), Element::text("N")]),
+            ],
+        )),
+        Err(CodecError::InvalidField {
+            field: "single_account_query",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hispas(&RawSegment::new(
+            "HISPAS",
+            10,
+            3,
+            vec![
+                Element::text("1"),
+                Element::text("1"),
+                Element::text("0"),
+                Element::group(vec![Element::text("J"), Element::text("X")]),
+            ],
+        )),
+        Err(CodecError::InvalidField {
+            field: "national_account_allowed",
+            ..
+        })
+    ));
+    // HISPAS v1 vs v2/v3: v1 does not consume idx 2 as structured_purpose; v2/v3 distinguishes N vs omitted/other
+    let hispas_v1 = decode_hispas(&RawSegment::new(
+        "HISPAS",
+        10,
+        1,
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(vec![
+                Element::text("J"),
+                Element::text("N"),
+                Element::text("urn:pain.001"),
+            ]),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(hispas_v1.structured_purpose, None);
+    assert_eq!(hispas_v1.sepa_descriptors, vec!["urn:pain.001"]);
+
+    let hispas_v2_n = decode_hispas(&RawSegment::new(
+        "HISPAS",
+        10,
+        2,
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(vec![
+                Element::text("J"),
+                Element::text("J"),
+                Element::text("N"),
+                Element::text("urn:pain.001"),
+            ]),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(hispas_v2_n.structured_purpose, Some(false));
+    assert_eq!(hispas_v2_n.sepa_descriptors, vec!["urn:pain.001"]);
+
+    let hispas_v3_other = decode_hispas(&RawSegment::new(
+        "HISPAS",
+        10,
+        3,
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(vec![
+                Element::text("J"),
+                Element::text("N"),
+                Element::text("urn:direct"),
+            ]),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(hispas_v3_other.structured_purpose, None);
+    assert_eq!(hispas_v3_other.sepa_descriptors, vec!["urn:direct"]);
+
+    // --- decode_hicazs & decode_hikazs & check_code_and_version ---
+    assert!(matches!(
+        decode_hicazs(&RawSegment::new("HIKAZS", 11, 1, vec![])),
+        Err(CodecError::UnexpectedSegment {
+            expected: "HICAZS",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hicazs(&RawSegment::new("HICAZS", 11, 2, vec![])),
+        Err(CodecError::UnsupportedVersion { version: 2, .. })
+    ));
+    assert!(matches!(
+        decode_hicazs(&RawSegment::new(
+            "HICAZS",
+            11,
+            1,
+            vec![Element::text("1"), Element::text("1"), Element::text("0")],
+        )),
+        Err(CodecError::MissingField {
+            field: "camt_params",
+            ..
+        })
+    ));
+
+    let hikazs_no_params = decode_hikazs(&RawSegment::new(
+        "HIKAZS",
+        12,
+        6,
+        vec![Element::text("1"), Element::text("1"), Element::text("0")],
+    ))
+    .unwrap();
+    assert_eq!(hikazs_no_params.days_stored, None);
+    assert_eq!(hikazs_no_params.entries_count_allowed, None);
+    assert_eq!(hikazs_no_params.all_accounts_allowed, None);
+
+    let hikazs_short_params = decode_hikazs(&RawSegment::new(
+        "HIKAZS",
+        12,
+        5,
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(vec![Element::text("90")]),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(hikazs_short_params.days_stored, Some(90));
+    assert_eq!(hikazs_short_params.entries_count_allowed, None);
+    assert_eq!(hikazs_short_params.all_accounts_allowed, None);
+
+    assert!(matches!(
+        decode_hikazs(&RawSegment::new("HICAZS", 12, 6, vec![])),
+        Err(CodecError::UnexpectedSegment {
+            expected: "HIKAZS",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hikazs(&RawSegment::new("HIKAZS", 12, 8, vec![])),
+        Err(CodecError::UnsupportedVersion { version: 8, .. })
+    ));
+}
+
+#[test]
+fn tan_segment_codecs_hhduc_and_hitab_error_paths() {
+    // --- TanProcess::from_wire ---
+    assert_eq!(TanProcess::from_wire("4"), Some(TanProcess::Process4));
+    assert_eq!(TanProcess::from_wire("2"), Some(TanProcess::Process2));
+    assert_eq!(TanProcess::from_wire("S"), Some(TanProcess::ProcessS));
+    assert_eq!(TanProcess::from_wire("1"), None);
+    assert_eq!(TanProcess::from_wire(""), None);
+
+    // --- HktanRequest::encode missing task_reference for process 2, S, cancel ---
+    for req in [
+        HktanRequest::process_2(6, ""),
+        HktanRequest::process_2(7, "   "),
+        HktanRequest::process_s(7, ""),
+        HktanRequest::cancel(6, ""),
+        HktanRequest {
+            version: 7,
+            tan_process: TanProcess::Process4,
+            order_code: None,
+            account_kti: None,
+            order_hash: None,
+            task_reference: None,
+            further_tan_follows: None,
+            cancel_order: Some(true),
+            tan_medium_name: None,
+        },
+    ] {
+        assert!(matches!(
+            req.encode(),
+            Err(CodecError::MissingField {
+                field: "task_reference",
+                ..
+            })
+        ));
+    }
+
+    // --- decode_hitan ---
+    assert!(matches!(
+        decode_hitan(&RawSegment::new("HKTAN", 3, 7, vec![])),
+        Err(CodecError::UnexpectedSegment {
+            expected: "HITAN",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hitan(&RawSegment::new("HITAN", 3, 5, vec![])),
+        Err(CodecError::UnsupportedVersion { version: 5, .. })
+    ));
+    assert!(matches!(
+        decode_hitan(&RawSegment::new("HITAN", 3, 7, vec![Element::text("9")])),
+        Err(CodecError::InvalidField {
+            field: "tan_process",
+            ..
+        })
+    ));
+
+    // Binary order_hash, Text HHD_UC, nochallenge stripped, empty DEG valid_until
+    let hitan_ok = decode_hitan(&RawSegment::new(
+        "HITAN",
+        3,
+        7,
+        vec![
+            Element::text("4"),
+            Element::binary(vec![0xDE, 0xAD]),
+            Element::text("REF-1"),
+            Element::text("nochallenge"),
+            Element::text("1234ABCD"),
+            Element::group(vec![]),
+            Element::text("iPhone"),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(hitan_ok.order_hash, Some(vec![0xDE, 0xAD]));
+    assert_eq!(hitan_ok.challenge_text, None);
+    assert_eq!(hitan_ok.challenge_hhduc, Some(b"1234ABCD".to_vec()));
+    assert_eq!(hitan_ok.valid_until, None);
+    assert_eq!(hitan_ok.tan_medium_name.as_deref(), Some("iPhone"));
+
+    // Valid valid_until datetime
+    let hitan_dt = decode_hitan(&RawSegment::new(
+        "HITAN",
+        3,
+        6,
+        vec![
+            Element::text("4"),
+            Element::Empty,
+            Element::text("REF-2"),
+            Element::Empty,
+            Element::Empty,
+            Element::group(vec![Element::text("20260315"), Element::text("143059")]),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        hitan_dt.valid_until,
+        Some(DateTime::constant(2026, 3, 15, 14, 30, 59, 0))
+    );
+
+    // Malformed valid_until date and time
+    for (date, time, expected_field) in [
+        ("20260230", "120000", "valid_until.date"),
+        ("00000000", "120000", "valid_until.date"),
+        ("202601", "120000", "valid_until.date"),
+        ("20260315", "1200", "valid_until.time"),
+        ("20260315", "12a000", "valid_until.time"),
+        ("20260315", "250000", "valid_until"),
+    ] {
+        let seg = RawSegment::new(
+            "HITAN",
+            3,
+            7,
+            vec![
+                Element::text("4"),
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::Empty,
+                Element::group(vec![Element::text(date), Element::text(time)]),
+            ],
+        );
+        let err = decode_hitan(&seg).unwrap_err();
+        assert!(
+            matches!(err, CodecError::InvalidField { field, .. } if field == expected_field),
+            "HITAN valid_until ({date}:{time}) expected {expected_field}, got {err:?}"
+        );
+    }
+
+    // --- decode_hhduc malformed matrix image edge cases ---
+    assert_eq!(decode_hhduc(&[]), None);
+    // Truncated < 4 bytes with non-printable byte
+    assert_eq!(decode_hhduc(&[0x00, 0x01, 0xFF]), None);
+    // Zero mime length with non-printable payload
+    assert_eq!(decode_hhduc(&[0x00, 0x00, 0x00, 0x01, 0xFF]), None);
+    // Mime length exceeds buffer
+    assert_eq!(decode_hhduc(&[0x00, 0x20, b'a', b'/', b'b', 0xFF]), None);
+    // Bad mime (no slash)
+    assert_eq!(
+        decode_hhduc(&[0x00, 0x04, b't', b'e', b'x', b't', 0x00, 0x01, 0xFF]),
+        None
+    );
+    // Data length == 0
+    let mut zero_data = vec![0x00, 0x09];
+    zero_data.extend_from_slice(b"image/png");
+    zero_data.extend_from_slice(&[0x00, 0x00]);
+    assert_eq!(decode_hhduc(&zero_data), None);
+    // Payload length mismatch (declared 10 bytes, only 2 bytes present)
+    let mut short_data = vec![0x00, 0x09];
+    short_data.extend_from_slice(b"image/png");
+    short_data.extend_from_slice(&[0x00, 0x0A, 0x89, 0x50]);
+    assert_eq!(decode_hhduc(&short_data), None);
+
+    // Valid matrix image
+    let mut valid_img = vec![0x00, 0x09];
+    valid_img.extend_from_slice(b"image/png");
+    valid_img.extend_from_slice(&[0x00, 0x02, 0x89, 0x50]);
+    assert_eq!(
+        decode_hhduc(&valid_img),
+        Some(TanMedia::Image {
+            mime_type: "image/png".into(),
+            data: vec![0x89, 0x50],
+        })
+    );
+
+    // --- decode_hitab ---
+    assert!(matches!(
+        decode_hitab(&RawSegment::new("HKTAB", 3, 5, vec![])),
+        Err(CodecError::UnexpectedSegment {
+            expected: "HITAB",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hitab(&RawSegment::new("HITAB", 3, 3, vec![])),
+        Err(CodecError::UnsupportedVersion { version: 3, .. })
+    ));
+
+    // Entry with missing status (None), invalid/short dates (None), and skipped empty/nameless entries
+    let mut v5_entry = vec![Element::Empty; 15];
+    v5_entry[0] = Element::text("M"); // class
+    v5_entry[1] = Element::Empty; // missing status -> None
+    v5_entry[2] = Element::text("921"); // sec_func
+    v5_entry[10] = Element::text("00000000"); // invalid/zero valid_from -> None
+    v5_entry[11] = Element::text("202602"); // short valid_to -> None
+    v5_entry[13] = Element::text("pushTAN App"); // name (12 + 1)
+
+    let hitab_ok = decode_hitab(&RawSegment::new(
+        "HITAB",
+        4,
+        5,
+        vec![
+            Element::text("0"),
+            Element::Empty,             // skipped (empty)
+            Element::text("non-group"), // skipped (missing name at idx 13)
+            Element::group(v5_entry),   // parsed
+        ],
+    ))
+    .unwrap();
+    assert_eq!(hitab_ok.media.len(), 1);
+    assert_eq!(hitab_ok.media[0].name, "pushTAN App");
+    assert_eq!(hitab_ok.media[0].status, None);
+    assert_eq!(hitab_ok.media[0].valid_from, None);
+    assert_eq!(hitab_ok.media[0].valid_to, None);
+
+    // Invalid status code
+    let mut bad_status = vec![Element::Empty; 14];
+    bad_status[1] = Element::text("abc");
+    bad_status[12] = Element::text("Device"); // v4 name idx = 12
+    assert!(matches!(
+        decode_hitab(&RawSegment::new(
+            "HITAB",
+            4,
+            4,
+            vec![Element::text("0"), Element::group(bad_status)],
+        )),
+        Err(CodecError::InvalidField {
+            field: "status",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn segment_helpers_and_hisyn_error_paths() {
+    // segments::mod helpers
+    assert!(deg_components(&Element::Empty).is_empty());
+    assert_eq!(deg_components(&Element::text("x")), &[Element::text("x")]);
+
+    let elems = vec![Element::Empty, Element::text("notnum"), Element::text("Z")];
+    assert!(matches!(
+        req_str(&elems, 0, "TST", "f"),
+        Err(CodecError::MissingField { field: "f", .. })
+    ));
+    assert!(matches!(
+        req_u16(&elems, 1, "TST", "u16f"),
+        Err(CodecError::InvalidField { field: "u16f", .. })
+    ));
+    assert_eq!(opt_u16(&elems, 0, "TST", "u16f").unwrap(), None);
+    assert_eq!(opt_u16(&elems, 99, "TST", "u16f").unwrap(), None);
+    assert!(matches!(
+        opt_u16(&elems, 1, "TST", "u16f"),
+        Err(CodecError::InvalidField { field: "u16f", .. })
+    ));
+    assert!(matches!(
+        opt_u32(&elems, 1, "TST", "u32f"),
+        Err(CodecError::InvalidField { field: "u32f", .. })
+    ));
+    assert!(matches!(
+        parse_jn("Z", "TST", "flag"),
+        Err(CodecError::InvalidField { field: "flag", .. })
+    ));
+
+    // decode_hisyn error paths
+    assert!(matches!(
+        decode_hisyn(&RawSegment::new("HKSYN", 4, 4, vec![])),
+        Err(CodecError::UnexpectedSegment {
+            expected: "HISYN",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hisyn(&RawSegment::new("HISYN", 4, 3, vec![])),
+        Err(CodecError::UnsupportedVersion { version: 3, .. })
+    ));
+    assert!(matches!(
+        decode_hisyn(&RawSegment::new("HISYN", 4, 4, vec![Element::Empty])),
+        Err(CodecError::MissingField {
+            field: "system_id",
+            ..
+        })
+    ));
+    assert!(matches!(
+        decode_hisyn(&RawSegment::new("HISYN", 4, 4, vec![Element::text("   ")])),
+        Err(CodecError::InvalidField {
+            field: "system_id",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn bpd_upd_resilience_camt_selection_and_account_derivation_fallbacks() {
+    // 1. Bpd::from_segments preserves malformed known param segment as raw without failing
+    let mut segs = tokenize(
+        concat!(
+            "HIBPA:4:3+12+280:10000000+Test Bank+10+1+300'",
+            "HISPAS:5:3+1+1+0+BAD_JN:N'",
+            "HICAZS:6:1+1+1+0+90:J:N:urn?:iso?:std?:iso?:20022?:tech?:xsd?:pain.001.001.03:urn?:iso?:std?:iso?:20022?:tech?:xsd?:camt.052.001.01:urn?:iso?:std?:iso?:20022?:tech?:xsd?:camt.052.001.09:urn?:iso?:std?:iso?:20022?:tech?:xsd?:camt.052.001.bad'",
+            "HIKAZS:7:7+1+1+0+180:J:N'",
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    // Add HITANS:6 with method 922 so we can test negotiate_hktan_version fallback
+    let mut hitans6_comps = vec![Element::text("N"), Element::text("N"), Element::text("0")];
+    hitans6_comps.extend(make_v6_tuple("922", "photoTAN", "J", "N", true));
+    segs.push(RawSegment::new(
+        "HITANS",
+        8,
+        6,
+        vec![
+            Element::text("1"),
+            Element::text("1"),
+            Element::text("0"),
+            Element::group(hitans6_comps),
+        ],
+    ));
+
+    let bpd = Bpd::from_segments(&segs).unwrap().unwrap();
+    assert_eq!(bpd.unparsed_segments.len(), 1);
+    assert_eq!(bpd.unparsed_segments[0].code, "HISPAS");
+
+    // Unknown sec_func not in HITANS falls back to OrderKind::Tan negotiation (6)
+    let unknown_sf = SecurityFunction::new("998").unwrap();
+    assert_eq!(bpd.negotiate_hktan_version(&unknown_sf).unwrap(), 6);
+
+    // Out-of-range (.01, .09) and non-camt.052 descriptors are all skipped
+    assert_eq!(bpd.select_supported_camt052_descriptor(), None);
+    // While select_camt_descriptor (unbounded) picks .09
+    assert_eq!(
+        bpd.select_camt_descriptor(),
+        Some("urn:iso:std:iso:20022:tech:xsd:camt.052.001.09")
+    );
+
+    // 2. Upd::from_segments skips unreadable HIUPD with warning instead of failing
+    let upd_segs = tokenize(
+        concat!(
+            "HIUPA:9:4+alice+3+0'",
+            "HIUPD:10:6+0012345::280:BADBLZ++alice'",
+            "HIUPD:11:6++DE00100000000000000001+alice+1++Alice++Giro++HKKAZ:1'",
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let upd = Upd::from_segments(&upd_segs).unwrap().unwrap();
+    assert_eq!(upd.accounts.len(), 1);
+    assert_eq!(
+        upd.accounts[0].iban.as_ref().map(Iban::as_str),
+        Some("DE00100000000000000001")
+    );
+
+    // 3. accounts_from_upd fallback paths:
+    //    - national key failing (whitespace account_number) with IBAN -> AccountKey::iban
+    //    - national key failing (whitespace account_number) without IBAN -> skipped
+    //    - IBAN-only entry without national fields -> AccountKey::iban + None currency preserved
+    //    - entry with neither national nor IBAN -> skipped
+    let synthetic_upd = Upd {
+        user_id: UserId::new("alice").unwrap(),
+        version: 3,
+        usage: 1, // non-exhaustive -> all BPD orders allowed
+        accounts: vec![
+            Hiupd {
+                account_number: Some("   ".into()),
+                subaccount: Some("01".into()),
+                blz: Some(Blz::new("10000000").unwrap()),
+                iban: Some(Iban::new("DE00100000000000000001").unwrap()),
+                customer_id: "alice".into(),
+                account_type: None,
+                currency: Some(Currency::new("EUR").unwrap()),
+                owner_name_1: None,
+                owner_name_2: Some("Secondary Only".into()),
+                product_name: Some("Fallback".into()),
+                allowed_orders: vec![],
+            },
+            Hiupd {
+                account_number: Some("   ".into()),
+                subaccount: None,
+                blz: Some(Blz::new("10000000").unwrap()),
+                iban: None,
+                customer_id: "alice".into(),
+                account_type: None,
+                currency: None,
+                owner_name_1: None,
+                owner_name_2: None,
+                product_name: None,
+                allowed_orders: vec![],
+            },
+            Hiupd {
+                account_number: None,
+                subaccount: None,
+                blz: None,
+                iban: Some(Iban::new("DE00100000000000000002").unwrap()),
+                customer_id: "alice".into(),
+                account_type: None,
+                currency: None,
+                owner_name_1: Some("OnlyFirst".into()),
+                owner_name_2: None,
+                product_name: None,
+                allowed_orders: vec![],
+            },
+            Hiupd {
+                account_number: None,
+                subaccount: None,
+                blz: None,
+                iban: None,
+                customer_id: "alice".into(),
+                account_type: None,
+                currency: None,
+                owner_name_1: None,
+                owner_name_2: None,
+                product_name: None,
+                allowed_orders: vec![],
+            },
+        ],
+    };
+
+    let derived = accounts_from_upd(&bpd, &synthetic_upd);
+    assert_eq!(derived.len(), 2);
+    assert_eq!(
+        derived[0].key,
+        AccountKey::iban(
+            Iban::new("DE00100000000000000001").unwrap(),
+            Some("01".into()),
+        )
+    );
+    assert_eq!(derived[0].owner_name.as_deref(), Some("Secondary Only"));
+    assert_eq!(
+        derived[0].currency.as_ref().map(Currency::as_str),
+        Some("EUR")
+    );
+    assert_eq!(
+        derived[1].key,
+        AccountKey::iban(Iban::new("DE00100000000000000002").unwrap(), None)
+    );
+    assert_eq!(derived[1].owner_name.as_deref(), Some("OnlyFirst"));
+    assert_eq!(derived[1].currency, None);
+    assert!(derived[1].capabilities.camt);
+    assert!(derived[1].capabilities.mt940);
+    assert_eq!(derived[1].capabilities.days_stored, Some(90));
 }
 
 proptest! {
