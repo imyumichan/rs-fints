@@ -133,4 +133,33 @@ mod tests {
         let hisyn = decode_hisyn(&segs[0]).unwrap();
         assert_eq!(hisyn.system_id.as_str(), "SYS987654321");
     }
+
+    #[test]
+    fn decode_hisyn_error_paths() {
+        assert!(matches!(
+            decode_hisyn(&RawSegment::new("HKSYN", 4, 4, vec![])),
+            Err(CodecError::UnexpectedSegment {
+                expected: "HISYN",
+                ..
+            })
+        ));
+        assert!(matches!(
+            decode_hisyn(&RawSegment::new("HISYN", 4, 3, vec![])),
+            Err(CodecError::UnsupportedVersion { version: 3, .. })
+        ));
+        assert!(matches!(
+            decode_hisyn(&RawSegment::new("HISYN", 4, 4, vec![Element::Empty])),
+            Err(CodecError::MissingField {
+                field: "system_id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            decode_hisyn(&RawSegment::new("HISYN", 4, 4, vec![Element::text("   ")])),
+            Err(CodecError::InvalidField {
+                field: "system_id",
+                ..
+            })
+        ));
+    }
 }

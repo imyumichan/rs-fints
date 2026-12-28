@@ -293,4 +293,34 @@ mod tests {
             b"TEST:3:1+DE89370400440532013000:BYLADEM1001:123456:01:280:12030000'"
         );
     }
+
+    #[test]
+    fn segment_helpers_validate_missing_and_malformed_fields() {
+        assert!(deg_components(&Element::Empty).is_empty());
+        assert_eq!(deg_components(&Element::text("x")), &[Element::text("x")]);
+
+        let elems = vec![Element::Empty, Element::text("notnum"), Element::text("Z")];
+        assert!(matches!(
+            req_str(&elems, 0, "TST", "f"),
+            Err(CodecError::MissingField { field: "f", .. })
+        ));
+        assert!(matches!(
+            req_u16(&elems, 1, "TST", "u16f"),
+            Err(CodecError::InvalidField { field: "u16f", .. })
+        ));
+        assert_eq!(opt_u16(&elems, 0, "TST", "u16f").unwrap(), None);
+        assert_eq!(opt_u16(&elems, 99, "TST", "u16f").unwrap(), None);
+        assert!(matches!(
+            opt_u16(&elems, 1, "TST", "u16f"),
+            Err(CodecError::InvalidField { field: "u16f", .. })
+        ));
+        assert!(matches!(
+            opt_u32(&elems, 1, "TST", "u32f"),
+            Err(CodecError::InvalidField { field: "u32f", .. })
+        ));
+        assert!(matches!(
+            parse_jn("Z", "TST", "flag"),
+            Err(CodecError::InvalidField { field: "flag", .. })
+        ));
+    }
 }
