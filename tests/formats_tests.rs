@@ -1019,6 +1019,391 @@ fn camt052_fails_closed_on_invalid_utf8_unknown_replacement_malformed_decl_and_u
         parse_camt052(&iso_8859_7, false, BookingIdSource::None),
         Err(FinTSError::Parse(ref msg)) if msg.contains("unmappable")
     ));
+
+    // 9. UTF-16LE/BE with unsupported declared encoding fails closed
+    let utf16_unsup_doc = format!(
+        "<?xml version=\"1.0\" encoding=\"NO-SUCH-CHARSET\"?>\n{}",
+        String::from_utf8(ascii_body).unwrap()
+    );
+    let mut utf16le_unsup = vec![0xFF, 0xFE];
+    utf16le_unsup.extend_from_slice(&encode_utf16_le(&utf16_unsup_doc));
+    assert!(matches!(
+        parse_camt052(&utf16le_unsup, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("unsupported encoding")
+    ));
+    let mut utf16be_unsup = vec![0xFE, 0xFF];
+    utf16be_unsup.extend_from_slice(&encode_utf16_be(&utf16_unsup_doc));
+    assert!(matches!(
+        parse_camt052(&utf16be_unsup, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref msg)) if msg.contains("unsupported encoding")
+    ));
+}
+
+#[test]
+fn camt052_covers_counterparty_fallbacks_entry_fees_non_iban_accounts_and_missing_status() {
+    let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt>
+    <Rpt>
+      <CreDtTm>2026-13-45</CreDtTm>
+      <Acct><Ccy>EUR</Ccy></Acct>
+      <Ntry>
+        <Amt Ccy="EUR">100.00</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <Chrgs>
+          <TtlChrgsAndTaxAmt Ccy="EUR">1.50</TtlChrgsAndTaxAmt>
+        </Chrgs>
+        <NtryDtls>
+          <TxDtls>
+            <RltdPties>
+              <Cdtr><Pty><Nm>Only Creditor On Credit</Nm></Pty></Cdtr>
+              <CdtrAcct><Id><Othr><Id>9988776655</Id></Othr></Id></CdtrAcct>
+            </RltdPties>
+            <RmtInf><Ustrd>   </Ustrd></RmtInf>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+      <Ntry>
+        <Amt Ccy="EUR">45.00</Amt>
+        <CdtDbtInd>DBIT</CdtDbtInd>
+        <Sts><Cd>BOOK</Cd></Sts>
+        <NtryDtls>
+          <TxDtls>
+            <RltdPties>
+              <Dbtr>
+                <Pty>
+                  <Nm>Only Debtor On Debit</Nm>
+                  <Id><PrvtId><Othr><Id>DEBT-PRVT-77</Id></Othr></PrvtId></Id>
+                </Pty>
+              </Dbtr>
+              <DbtrAcct><Id><Othr><Id>0011223344</Id></Othr></Id></DbtrAcct>
+            </RltdPties>
+          </TxDtls>
+        </NtryDtls>
+      </Ntry>
+      <Ntry>
+        <Amt Ccy="EUR">12.00</Amt>
+        <CdtDbtInd>CRDT</CdtDbtInd>
+      </Ntry>
+    </Rpt>
+  </BkToCstmrAcctRpt>
+</Document>"#;
+
+    // Parse with default_pending = false -> missing <Sts> becomes Unknown("")
+    let txns_booked = parse_camt052(xml, false, BookingIdSource::None).unwrap();
+    assert_eq!(txns_booked.len(), 3);
+
+    // 1. CRDT with only Cdtr falls back to Cdtr, entry-level fees parsed, whitespace <Ustrd> -> None
+    let t0 = &txns_booked[0];
+    assert_eq!(
+        t0.fees,
+        Some(Money::new(
+            Decimal::from_str("1.50").unwrap(),
+            Currency::new("EUR").unwrap(),
+        ))
+    );
+    assert_eq!(t0.remittance, None);
+    let cp0 = t0.counterparty.as_ref().unwrap();
+    assert_eq!(cp0.name.as_deref(), Some("Only Creditor On Credit"));
+    assert_eq!(cp0.iban, None);
+    assert_eq!(cp0.account_number.as_deref(), Some("9988776655"));
+
+    // 2. DBIT with only Dbtr falls back to Dbtr, non-IBAN DbtrAcct -> account_number, PrvtId -> debtor_id
+    let t1 = &txns_booked[1];
+    let cp1 = t1.counterparty.as_ref().unwrap();
+    assert_eq!(cp1.name.as_deref(), Some("Only Debtor On Debit"));
+    assert_eq!(cp1.iban, None);
+    assert_eq!(cp1.account_number.as_deref(), Some("0011223344"));
+    assert_eq!(t1.debtor_id.as_deref(), Some("DEBT-PRVT-77"));
+
+    // 3. Missing <Sts> with default_pending=false -> Unknown(""); invalid CreDtTm ignored
+    assert_eq!(
+        txns_booked[2].status,
+        TransactionStatus::Unknown(String::new())
+    );
+    assert_eq!(txns_booked[2].report_date_fallback, None);
+
+    // Parse with default_pending = true -> missing <Sts> becomes Pending
+    let txns_pending = parse_camt052(xml, true, BookingIdSource::None).unwrap();
+    assert_eq!(txns_pending[2].status, TransactionStatus::Pending);
+    assert_eq!(txns_pending[2].report_date_fallback, None);
+}
+
+#[test]
+fn camt052_rejects_invalid_cdt_dbt_missing_required_fields_and_invalid_currencies() {
+    let wrap = |rpt_inner: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">
+  <BkToCstmrAcctRpt><Rpt>{rpt_inner}</Rpt></BkToCstmrAcctRpt>
+</Document>"#
+        )
+        .into_bytes()
+    };
+
+    // Invalid CdtDbtInd on Ntry and on TxDtls
+    let bad_dir_ntry = wrap("<Ntry><Amt Ccy=\"EUR\">10.00</Amt><CdtDbtInd>XXXX</CdtDbtInd></Ntry>");
+    assert!(matches!(
+        parse_camt052(&bad_dir_ntry, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref m)) if m.contains("CdtDbtInd")
+    ));
+    let bad_dir_detail = wrap(
+        "<Ntry><Amt Ccy=\"EUR\">10.00</Amt><CdtDbtInd>CRDT</CdtDbtInd>\
+         <NtryDtls><TxDtls><CdtDbtInd>XXXX</CdtDbtInd></TxDtls></NtryDtls></Ntry>",
+    );
+    assert!(matches!(
+        parse_camt052(&bad_dir_detail, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref m)) if m.contains("CdtDbtInd")
+    ));
+
+    // Missing <Amt> on <Ntry>
+    let missing_amt = wrap("<Ntry><CdtDbtInd>CRDT</CdtDbtInd></Ntry>");
+    assert!(matches!(
+        parse_camt052(&missing_amt, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref m)) if m.contains("<Amt>")
+    ));
+
+    // Missing <CdtDbtInd> on <Ntry>
+    let missing_dir = wrap("<Ntry><Amt Ccy=\"EUR\">10.00</Amt></Ntry>");
+    assert!(matches!(
+        parse_camt052(&missing_dir, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref m)) if m.contains("<CdtDbtInd>")
+    ));
+
+    // Invalid report Acct/Ccy
+    let bad_rpt_ccy = wrap(
+        "<Acct><Ccy>EU</Ccy></Acct><Ntry><Amt Ccy=\"EUR\">10.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Ntry>",
+    );
+    assert!(matches!(
+        parse_camt052(&bad_rpt_ccy, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref m)) if m.contains("Acct/Ccy")
+    ));
+
+    // Invalid Ntry/Amt Ccy
+    let bad_ntry_ccy = wrap("<Ntry><Amt Ccy=\"123\">10.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Ntry>");
+    assert!(matches!(
+        parse_camt052(&bad_ntry_ccy, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref m)) if m.contains("Ntry/Amt Ccy")
+    ));
+
+    // Invalid TxDtls/Amt Ccy
+    let bad_tx_ccy = wrap(
+        "<Ntry><Amt Ccy=\"EUR\">10.00</Amt><CdtDbtInd>CRDT</CdtDbtInd>\
+         <NtryDtls><TxDtls><Amt Ccy=\"BAD1\">10.00</Amt></TxDtls></NtryDtls></Ntry>",
+    );
+    assert!(matches!(
+        parse_camt052(&bad_tx_ccy, false, BookingIdSource::None),
+        Err(FinTSError::Parse(ref m)) if m.contains("TxDtls/Amt Ccy")
+    ));
+
+    // Invalid ISO dates in BookgDt (strict -> FinTSError::Parse) and CreDtTm (fallback -> None)
+    for bad_iso in [
+        "2026-03",
+        "not-a-date",
+        "2026/03/14",
+        "2026-ab-01",
+        "2026-13-45",
+    ] {
+        let bad_bookg = wrap(&format!(
+            "<Ntry><Amt Ccy=\"EUR\">10.00</Amt><CdtDbtInd>CRDT</CdtDbtInd>\
+             <BookgDt><Dt>{bad_iso}</Dt></BookgDt></Ntry>"
+        ));
+        assert!(
+            matches!(
+                parse_camt052(&bad_bookg, false, BookingIdSource::None),
+                Err(FinTSError::Parse(ref m)) if m.contains("BookgDt")
+            ),
+            "expected BookgDt error for '{bad_iso}'"
+        );
+
+        let bad_cre = wrap(&format!(
+            "<CreDtTm>{bad_iso}</CreDtTm>\
+             <Ntry><Amt Ccy=\"EUR\">10.00</Amt><CdtDbtInd>CRDT</CdtDbtInd>\
+             <NtryDtls><TxDtls><RmtInf><Ustrd>   </Ustrd><Ustrd>&#x9;&#xA;</Ustrd></RmtInf></TxDtls></NtryDtls></Ntry>"
+        ));
+        let txns = parse_camt052(&bad_cre, false, BookingIdSource::None).unwrap();
+        assert_eq!(txns.len(), 1);
+        assert_eq!(txns[0].report_date_fallback, None);
+        assert_eq!(txns[0].booking_date, None);
+        assert_eq!(txns[0].remittance, None);
+        assert_eq!(txns[0].counterparty, None);
+    }
+
+    // Valid ISO date in BookgDt parses cleanly
+    let valid_date = wrap(
+        "<Ntry><Amt Ccy=\"EUR\">10.00</Amt><CdtDbtInd>CRDT</CdtDbtInd>\
+         <BookgDt><Dt>2026-03-14</Dt></BookgDt></Ntry>",
+    );
+    let txns = parse_camt052(&valid_date, false, BookingIdSource::None).unwrap();
+    assert_eq!(txns[0].booking_date, Some(Date::constant(2026, 3, 14)));
+}
+
+#[test]
+fn mt940_backfills_currency_from_62f_62m_handles_non_tag_lines_and_rejects_malformed_61() {
+    // 1. Block 1 has no :60F: and backfills from :62F:; Block 2 has no :60F: and backfills from :62M:
+    //    while continuation lines resembling malformed tags stay inside :86:, and 19xx/20xx dates parse.
+    let raw = concat!(
+        ":20:BLK1\r\n",
+        ":61:991231C10,00NMSCNONREF\r\n",
+        ":86:First line\r\n",
+        ":61x:body\r\n",
+        ":61AB:body\r\n",
+        ":61A\r\n",
+        ":ab:body\r\n",
+        "plain line\r\n",
+        ":61:260314D5,50NMSCNONREF\r\n",
+        ":62F:C260314EUR100,00\r\n",
+        "-\r\n",
+        ":20:BLK2\r\n",
+        ":61:260312C20,00NMSCNONREF\r\n",
+        ":62M:D260312CHF50,00\r\n",
+        "-\r\n",
+    );
+    let txns = parse_mt940(raw.as_bytes(), false).unwrap();
+    assert_eq!(txns.len(), 3);
+    assert_eq!(txns[0].value_date, Some(Date::constant(1999, 12, 31)));
+    assert_eq!(txns[1].value_date, Some(Date::constant(2026, 3, 14)));
+    assert_eq!(txns[0].currency.as_ref().map(Currency::as_str), Some("EUR"));
+    assert_eq!(txns[1].currency.as_ref().map(Currency::as_str), Some("EUR"));
+    assert_eq!(txns[2].currency.as_ref().map(Currency::as_str), Some("CHF"));
+    assert_eq!(
+        txns[0].remittance.as_deref(),
+        Some("First line:61x:body:61AB:body:61A:ab:bodyplain line")
+    );
+
+    // 2. Malformed :61: missing C/D/RC/RD mark
+    let missing_mark = b":20:X\r\n:61:2603140314X10,00NMSCNONREF\r\n-\r\n";
+    assert!(matches!(
+        parse_mt940(missing_mark, false),
+        Err(FinTSError::Parse(ref m)) if m.contains("missing C/D/RC/RD")
+    ));
+
+    // 3. Malformed :61: missing amount
+    let missing_amt = b":20:X\r\n:61:260314CNMSCNONREF\r\n-\r\n";
+    assert!(matches!(
+        parse_mt940(missing_amt, false),
+        Err(FinTSError::Parse(ref m)) if m.contains("missing amount")
+    ));
+
+    // 4. Malformed :61: comma-only / unparseable decimal amounts
+    let comma_only = b":20:X\r\n:61:260314C,NMSCNONREF\r\n-\r\n";
+    assert!(matches!(
+        parse_mt940(comma_only, false),
+        Err(FinTSError::Parse(ref m)) if m.contains("invalid amount")
+    ));
+    let multi_comma = b":20:X\r\n:61:260314C1,2,3NMSCNONREF\r\n-\r\n";
+    assert!(matches!(
+        parse_mt940(multi_comma, false),
+        Err(FinTSError::Parse(ref m)) if m.contains("invalid decimal")
+    ));
+
+    // 5. Malformed :61: invalid value dates (wrong length, non-numeric, invalid calendar)
+    for bad_val in [
+        ":61:2603\r\n",
+        ":61:2603140C10,00NMSCNONREF\r\n",
+        ":61:26ab14C10,00NMSCNONREF\r\n",
+        ":61:261345C10,00NMSCNONREF\r\n",
+    ] {
+        let msg = format!(":20:X\r\n{bad_val}-\r\n");
+        assert!(
+            matches!(
+                parse_mt940(msg.as_bytes(), false),
+                Err(FinTSError::Parse(_))
+            ),
+            "expected Parse error for '{bad_val}'"
+        );
+    }
+
+    // 6. Malformed :61: invalid MMDD booking dates (wrong length, non-numeric, invalid calendar)
+    for bad_book in ["03", "03140", "03ab", "1345"] {
+        let msg = format!(":20:X\r\n:61:260314{bad_book}C10,00NMSCNONREF\r\n-\r\n");
+        assert!(
+            matches!(
+                parse_mt940(msg.as_bytes(), false),
+                Err(FinTSError::Parse(_))
+            ),
+            "expected Parse error for booking date '{bad_book}'"
+        );
+    }
+}
+
+#[test]
+fn tag86_covers_empty_input_blz_variants_unknown_subfields_and_suffix_sepa_money() {
+    // 1. Empty and whitespace-only :86: input returns default
+    assert_eq!(parse_tag86(""), Default::default());
+    assert_eq!(parse_tag86("  \r\n\t "), Default::default());
+
+    // 2. Numeric 8-digit BLZ and non-8-digit bank code fallback in ?30, plus unknown ?99 preserved literally
+    let blz8 = parse_tag86("166?20SVWZ+Hello?99World?3012030000?32Payer");
+    assert_eq!(blz8.remittance.as_deref(), Some("Hello?99World"));
+    assert_eq!(
+        blz8.counterparty.as_ref().and_then(|c| c.blz.as_deref()),
+        Some("12030000")
+    );
+    assert_eq!(
+        blz8.counterparty.as_ref().and_then(|c| c.bic.as_deref()),
+        None
+    );
+
+    let short_blz = parse_tag86("166?20Simple?30120300?32Payer");
+    assert_eq!(
+        short_blz
+            .counterparty
+            .as_ref()
+            .and_then(|c| c.blz.as_deref()),
+        Some("120300")
+    );
+
+    // 3. SEPA money with suffix-currency format (OAMT+12,34EUR, COAM+1,50 USD) and trailing subtag
+    let suffix_money = parse_tag86(
+        "166?20OAMT+12,34EUR?21COAM+1,50 USD?22SVWZ+Überweisung € OCMT+99,00EUR?23EREF+",
+    );
+    assert_eq!(
+        suffix_money.original_amount,
+        Some(Money::new(
+            Decimal::from_str("12.34").unwrap(),
+            Currency::new("EUR").unwrap(),
+        ))
+    );
+    assert_eq!(
+        suffix_money.fees,
+        Some(Money::new(
+            Decimal::from_str("1.50").unwrap(),
+            Currency::new("USD").unwrap(),
+        ))
+    );
+    assert_eq!(
+        suffix_money.remittance.as_deref(),
+        Some("Überweisung € OCMT+99,00EUR")
+    );
+    assert_eq!(suffix_money.end_to_end_id, None);
+
+    // 4. Invalid / empty SEPA money amounts yield None across all parse_sepa_money/parse_decimal_comma edges
+    let invalid_money = parse_tag86("166?20OAMT+EUR?21COAM+12,34?22SVWZ+Fallback");
+    assert_eq!(invalid_money.original_amount, None);
+    assert_eq!(invalid_money.fees, None);
+    assert_eq!(invalid_money.remittance.as_deref(), Some("Fallback"));
+
+    for bad_token in [
+        "EUR",
+        "",
+        "12,34",
+        "EUR,",
+        ",EUR",
+        "abcEUR",
+        "12xEUR",
+        "EURnot-a-num",
+        "USDabc",
+    ] {
+        let raw = format!("166?20OAMT+{bad_token}?21COAM+{bad_token}");
+        let parsed = parse_tag86(&raw);
+        assert_eq!(
+            parsed.original_amount, None,
+            "OAMT+{bad_token} should yield None"
+        );
+        assert_eq!(parsed.fees, None, "COAM+{bad_token} should yield None");
+    }
 }
 
 fn xml_escape_text(raw: &str) -> String {
