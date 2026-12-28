@@ -5,11 +5,14 @@
 use std::collections::HashMap;
 
 use jiff::Timestamp;
-use jiff::civil::Date;
+use jiff::civil::{Date, Time};
 use proptest::prelude::*;
 use rs_fints::return_code::{ResponseCodes, ReturnCodeKind, ReturnCodeScope, classify};
+use rs_fints::segments::balance::{decode_hisal, encode_hksal};
 use rs_fints::segments::params::decode_hitans;
-use rs_fints::segments::transactions::encode_hkcaz;
+use rs_fints::segments::transactions::{
+    decode_hicaz, decode_hikaz, decode_hispa, encode_hkcaz, encode_hkkaz, encode_hkspa,
+};
 use rs_fints::wire::envelope::{EnvelopeConfig, unwrap_pin_tan, wrap_pin_tan};
 use rs_fints::wire::{Element, RawSegment, WireError, serialize, tokenize};
 use rs_fints::{
@@ -643,6 +646,876 @@ fn fail_closed_on_missing_or_malformed_hirmg_hirms_and_envelope() {
     assert_eq!(unwrapped.actual_length, mismatched.len());
     assert_eq!(unwrapped.dialog_id, "DLG1");
     assert_eq!(unwrapped.segments.len(), 1);
+}
+
+#[test]
+fn hksal_encode_validation_and_error_paths() {
+    let base = dummy_account();
+
+    // v5 and v6 require national BLZ and account_number
+    for version in [5u16, 6] {
+        let mut no_blz = base.clone();
+        no_blz.blz = None;
+        let err = encode_hksal(version, &no_blz, false).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Addressing(ref m) if m.contains("BLZ")),
+            "v{version} missing BLZ: {err:?}"
+        );
+
+        let mut no_num = base.clone();
+        no_num.account_number = None;
+        let err = encode_hksal(version, &no_num, false).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Addressing(ref m) if m.contains("account_number")),
+            "v{version} missing account_number: {err:?}"
+        );
+    }
+
+    // v7 requires IBAN
+    let mut no_iban = base.clone();
+    no_iban.iban = None;
+    let err = encode_hksal(7, &no_iban, false).unwrap_err();
+    assert!(
+        matches!(err, FinTSError::Addressing(ref m) if m.contains("IBAN")),
+        "v7 missing IBAN: {err:?}"
+    );
+
+    // Unsupported versions (v4, v8)
+    for version in [4u16, 8] {
+        let err = encode_hksal(version, &base, false).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Codec(ref m) if m.contains("unsupported version")),
+            "v{version} unsupported: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn hisal_decode_optional_balances_kti_fallback_and_error_paths() {
+    // 1. Optional balances omitted (`None`) or `Element::Empty` / empty DEG
+    let seg_min = RawSegment::new(
+        "HISAL",
+        4,
+        7,
+        vec![
+            Element::group(vec![
+                Element::text("DE00100000000000000001"),
+                Element::text("TESTDEFFXXX"),
+            ]),
+            Element::Empty,
+            Element::text("EUR"),
+            Element::group(vec![
+                Element::text("D"),
+                Element::text("0,00"),
+                Element::text("EUR"),
+                Element::text("20260315"),
+            ]),
+        ],
+    );
+    let bal_min = decode_hisal(&seg_min).unwrap();
+    assert_eq!(bal_min.product_name, None);
+    assert!(bal_min.booked.money.amount.is_zero());
+    assert_eq!(bal_min.booked.time, None);
+    assert_eq!(bal_min.pending, None);
+    assert_eq!(bal_min.credit_line, None);
+    assert_eq!(bal_min.available, None);
+
+    let seg_empty_optionals = RawSegment::new(
+        "HISAL",
+        4,
+        7,
+        vec![
+            Element::group(vec![Element::text("DE00100000000000000001")]),
+            Element::text("Giro"),
+            Element::text("EUR"),
+            Element::group(vec![
+                Element::text("C"),
+                Element::text("100,"),
+                Element::text("EUR"),
+                Element::text("20260315"),
+                Element::text("093045"),
+            ]),
+            Element::Empty,
+            Element::group(vec![Element::Empty]),
+            Element::Empty,
+        ],
+    );
+    let bal_empty = decode_hisal(&seg_empty_optionals).unwrap();
+    assert_eq!(bal_empty.booked.time, Some(Time::constant(9, 30, 45, 0)));
+    assert_eq!(bal_empty.pending, None);
+    assert_eq!(bal_empty.credit_line, None);
+    assert_eq!(bal_empty.available, None);
+
+    // 2. KTI (v7) empty IBAN with valid national fallback (BLZ + account_number)
+    let seg_kti_fallback = RawSegment::new(
+        "HISAL",
+        4,
+        7,
+        vec![
+            Element::group(vec![
+                Element::Empty,
+                Element::Empty,
+                Element::text("0012345678"),
+                Element::text("00"),
+                Element::text("280"),
+                Element::text("10000000"),
+            ]),
+            Element::text("Giro"),
+            Element::text("EUR"),
+            Element::group(vec![
+                Element::text("C"),
+                Element::text("10,00"),
+                Element::text("EUR"),
+                Element::text("20260315"),
+            ]),
+        ],
+    );
+    let bal_kti = decode_hisal(&seg_kti_fallback).unwrap();
+    assert_eq!(
+        bal_kti.account_key,
+        AccountKey::national(
+            Blz::new("10000000").unwrap(),
+            "0012345678",
+            Some("00".into())
+        )
+        .unwrap()
+    );
+
+    // 3. KTV (v5/v6) valid decode
+    let seg_ktv = RawSegment::new(
+        "HISAL",
+        4,
+        6,
+        vec![
+            Element::group(vec![
+                Element::text("0012345678"),
+                Element::Empty,
+                Element::text("280"),
+                Element::text("10000000"),
+            ]),
+            Element::text("Giro"),
+            Element::text("EUR"),
+            Element::group(vec![
+                Element::text("C"),
+                Element::text("42,50"),
+                Element::text("EUR"),
+                Element::text("20260315"),
+            ]),
+        ],
+    );
+    assert_eq!(
+        decode_hisal(&seg_ktv).unwrap().account_key,
+        AccountKey::national(Blz::new("10000000").unwrap(), "0012345678", None).unwrap()
+    );
+
+    // 4. Table-driven error cases for decode_hisal
+    let valid_kti = Element::group(vec![Element::text("DE00100000000000000001")]);
+    let valid_booked = Element::group(vec![
+        Element::text("C"),
+        Element::text("10,00"),
+        Element::text("EUR"),
+        Element::text("20260315"),
+    ]);
+
+    let make_v7 = |acct: Element, ccy: &str, booked: Element, extra: Vec<Element>| {
+        let mut elems = vec![acct, Element::text("Giro"), Element::text(ccy), booked];
+        elems.extend(extra);
+        RawSegment::new("HISAL", 4, 7, elems)
+    };
+
+    let cases: Vec<(&str, RawSegment, &str)> = vec![
+        (
+            "unexpected segment code",
+            RawSegment::new("HKSAL", 4, 7, vec![]),
+            "expected segment HISAL",
+        ),
+        (
+            "unsupported version 4",
+            RawSegment::new("HISAL", 4, 4, vec![]),
+            "unsupported version 4",
+        ),
+        (
+            "unsupported version 8",
+            RawSegment::new("HISAL", 4, 8, vec![]),
+            "unsupported version 8",
+        ),
+        (
+            "missing account DE",
+            RawSegment::new("HISAL", 4, 7, vec![]),
+            "missing required field 'account'",
+        ),
+        (
+            "invalid account currency",
+            make_v7(valid_kti.clone(), "EU1", valid_booked.clone(), vec![]),
+            "field 'currency'",
+        ),
+        (
+            "missing booked_balance",
+            RawSegment::new(
+                "HISAL",
+                4,
+                7,
+                vec![
+                    valid_kti.clone(),
+                    Element::text("Giro"),
+                    Element::text("EUR"),
+                ],
+            ),
+            "missing required field 'booked_balance'",
+        ),
+        // KTV (v6) errors
+        (
+            "ktv invalid blz",
+            RawSegment::new(
+                "HISAL",
+                4,
+                6,
+                vec![
+                    Element::group(vec![
+                        Element::text("0012345678"),
+                        Element::Empty,
+                        Element::text("280"),
+                        Element::text("1234"),
+                    ]),
+                    Element::Empty,
+                    Element::text("EUR"),
+                    valid_booked.clone(),
+                ],
+            ),
+            "field 'blz'",
+        ),
+        (
+            "ktv missing account_number",
+            RawSegment::new(
+                "HISAL",
+                4,
+                5,
+                vec![
+                    Element::group(vec![
+                        Element::Empty,
+                        Element::Empty,
+                        Element::text("280"),
+                        Element::text("10000000"),
+                    ]),
+                    Element::Empty,
+                    Element::text("EUR"),
+                    valid_booked.clone(),
+                ],
+            ),
+            "missing required field 'account_number'",
+        ),
+        (
+            "ktv whitespace account_number",
+            RawSegment::new(
+                "HISAL",
+                4,
+                6,
+                vec![
+                    Element::group(vec![
+                        Element::text("   "),
+                        Element::Empty,
+                        Element::text("280"),
+                        Element::text("10000000"),
+                    ]),
+                    Element::Empty,
+                    Element::text("EUR"),
+                    valid_booked.clone(),
+                ],
+            ),
+            "field 'account_number'",
+        ),
+        // KTI (v7) errors
+        (
+            "kti invalid iban",
+            make_v7(
+                Element::group(vec![Element::text("NOTANIBAN")]),
+                "EUR",
+                valid_booked.clone(),
+                vec![],
+            ),
+            "field 'iban'",
+        ),
+        (
+            "kti invalid blz",
+            make_v7(
+                Element::group(vec![
+                    Element::Empty,
+                    Element::Empty,
+                    Element::text("0012345678"),
+                    Element::Empty,
+                    Element::text("280"),
+                    Element::text("BADBLZ"),
+                ]),
+                "EUR",
+                valid_booked.clone(),
+                vec![],
+            ),
+            "field 'blz'",
+        ),
+        (
+            "kti whitespace national account_number",
+            make_v7(
+                Element::group(vec![
+                    Element::Empty,
+                    Element::Empty,
+                    Element::text("   "),
+                    Element::Empty,
+                    Element::text("280"),
+                    Element::text("10000000"),
+                ]),
+                "EUR",
+                valid_booked.clone(),
+                vec![],
+            ),
+            "field 'account_number'",
+        ),
+        (
+            "kti missing both iban and national",
+            make_v7(
+                Element::group(vec![Element::Empty, Element::text("TESTDEFFXXX")]),
+                "EUR",
+                valid_booked.clone(),
+                vec![],
+            ),
+            "missing required field 'account'",
+        ),
+        // Money / currency / decimal / date / time validation
+        (
+            "booked_balance invalid currency",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text("10,00"),
+                    Element::text("12"),
+                    Element::text("20260315"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+        (
+            "credit_line invalid currency",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                valid_booked.clone(),
+                vec![
+                    Element::Empty,
+                    Element::group(vec![Element::text("500,00"), Element::text("E1")]),
+                ],
+            ),
+            "field 'credit_line'",
+        ),
+        (
+            "available invalid currency",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                valid_booked.clone(),
+                vec![
+                    Element::Empty,
+                    Element::Empty,
+                    Element::group(vec![Element::text("500,00"), Element::text("999")]),
+                ],
+            ),
+            "field 'available'",
+        ),
+        (
+            "decimal whitespace empty",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text("   "),
+                    Element::text("EUR"),
+                    Element::text("20260315"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+        (
+            "decimal comma-only",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text(","),
+                    Element::text("EUR"),
+                    Element::text("20260315"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+        (
+            "decimal non-numeric",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text("12,ab"),
+                    Element::text("EUR"),
+                    Element::text("20260315"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+        (
+            "date wrong length",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text("10,00"),
+                    Element::text("EUR"),
+                    Element::text("2026031"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+        (
+            "date non-numeric",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text("10,00"),
+                    Element::text("EUR"),
+                    Element::text("2026ab15"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+        (
+            "date impossible calendar day",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text("10,00"),
+                    Element::text("EUR"),
+                    Element::text("20260230"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+        (
+            "time wrong length",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text("10,00"),
+                    Element::text("EUR"),
+                    Element::text("20260315"),
+                    Element::text("10300"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+        (
+            "time non-numeric",
+            make_v7(
+                valid_kti.clone(),
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text("10,00"),
+                    Element::text("EUR"),
+                    Element::text("20260315"),
+                    Element::text("103x00"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+        (
+            "time impossible clock value",
+            make_v7(
+                valid_kti,
+                "EUR",
+                Element::group(vec![
+                    Element::text("C"),
+                    Element::text("10,00"),
+                    Element::text("EUR"),
+                    Element::text("20260315"),
+                    Element::text("259999"),
+                ]),
+                vec![],
+            ),
+            "field 'booked_balance'",
+        ),
+    ];
+
+    for (label, seg, expected_substr) in cases {
+        let err = decode_hisal(&seg).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Codec(ref m) if m.contains(expected_substr)),
+            "case '{label}' expected Codec containing '{expected_substr}', got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn transactions_segment_codecs_validation_and_error_paths() {
+    let base = dummy_account();
+
+    // --- encode_hkspa ---
+    for version in [0u16, 4] {
+        let err = encode_hkspa(version).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Codec(ref m) if m.contains("unsupported version")),
+            "HKSPA v{version}: {err:?}"
+        );
+    }
+    for version in 1u16..=3 {
+        assert_eq!(encode_hkspa(version).unwrap().version, version);
+    }
+
+    // --- decode_hispa ---
+    let hispa_skip_and_none = RawSegment::new(
+        "HISPA",
+        4,
+        3,
+        vec![
+            Element::Empty,
+            Element::group(vec![]),
+            Element::group(vec![
+                Element::text("J"),
+                Element::text("DE00100000000000000001"),
+                Element::Empty, // missing BIC -> None
+                Element::text("0000000001"),
+                Element::Empty,
+                Element::Empty,
+                Element::Empty, // missing BLZ -> None
+            ]),
+        ],
+    );
+    let parsed_hispa = decode_hispa(&hispa_skip_and_none).unwrap();
+    assert_eq!(parsed_hispa.len(), 1);
+    assert!(parsed_hispa[0].sepa_usable);
+    assert_eq!(parsed_hispa[0].bic, None);
+    assert_eq!(parsed_hispa[0].blz, None);
+
+    let hispa_err_cases: Vec<(&str, RawSegment, &str)> = vec![
+        (
+            "unexpected segment code",
+            RawSegment::new("HKSPA", 4, 3, vec![]),
+            "expected segment HISPA",
+        ),
+        (
+            "unsupported version 0",
+            RawSegment::new("HISPA", 4, 0, vec![]),
+            "unsupported version 0",
+        ),
+        (
+            "unsupported version 4",
+            RawSegment::new("HISPA", 4, 4, vec![]),
+            "unsupported version 4",
+        ),
+        (
+            "invalid iban",
+            RawSegment::new(
+                "HISPA",
+                4,
+                3,
+                vec![Element::group(vec![
+                    Element::text("J"),
+                    Element::text("BADIBAN"),
+                ])],
+            ),
+            "field 'iban'",
+        ),
+        (
+            "invalid bic",
+            RawSegment::new(
+                "HISPA",
+                4,
+                3,
+                vec![Element::group(vec![
+                    Element::text("J"),
+                    Element::Empty,
+                    Element::text("123"),
+                ])],
+            ),
+            "field 'bic'",
+        ),
+        (
+            "invalid blz",
+            RawSegment::new(
+                "HISPA",
+                4,
+                3,
+                vec![Element::group(vec![
+                    Element::text("N"),
+                    Element::Empty,
+                    Element::Empty,
+                    Element::Empty,
+                    Element::Empty,
+                    Element::text("280"),
+                    Element::text("SHORT"),
+                ])],
+            ),
+            "field 'blz'",
+        ),
+    ];
+    for (label, seg, expected_substr) in hispa_err_cases {
+        let err = decode_hispa(&seg).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Codec(ref m) if m.contains(expected_substr)),
+            "HISPA case '{label}': {err:?}"
+        );
+    }
+
+    // --- encode_hkcaz ---
+    let mut no_iban = base.clone();
+    no_iban.iban = None;
+    let err = encode_hkcaz(
+        &no_iban,
+        false,
+        "urn:iso:std:iso:20022:tech:xsd:camt.052.001.08",
+        DateRange::unbounded(),
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err, FinTSError::Addressing(ref m) if m.contains("IBAN")));
+
+    // --- decode_hicaz ---
+    let acct_elem = Element::group(vec![Element::text("DE00100000000000000001")]);
+    let camt_urn = Element::text("urn:iso:std:iso:20022:tech:xsd:camt.052.001.08");
+
+    // None / Empty DE 3 and empty binary DE 4
+    let hicaz_none_de3 = RawSegment::new("HICAZ", 4, 1, vec![acct_elem.clone(), camt_urn.clone()]);
+    let r = decode_hicaz(&hicaz_none_de3).unwrap();
+    assert!(r.booked_xmls.is_empty());
+    assert_eq!(r.pending_xml, None);
+
+    let hicaz_empty_de3_de4 = RawSegment::new(
+        "HICAZ",
+        4,
+        1,
+        vec![
+            acct_elem.clone(),
+            camt_urn.clone(),
+            Element::Empty,
+            Element::binary(Vec::new()),
+        ],
+    );
+    let r = decode_hicaz(&hicaz_empty_de3_de4).unwrap();
+    assert!(r.booked_xmls.is_empty());
+    assert_eq!(r.pending_xml, None);
+
+    let hicaz_empty_bin_de3 = RawSegment::new(
+        "HICAZ",
+        4,
+        1,
+        vec![
+            acct_elem.clone(),
+            camt_urn.clone(),
+            Element::binary(Vec::new()),
+        ],
+    );
+    let r = decode_hicaz(&hicaz_empty_bin_de3).unwrap();
+    assert!(r.booked_xmls.is_empty());
+    assert_eq!(r.pending_xml, None);
+
+    // Group in DE 3 with Empty + empty Binary + non-empty Binary
+    let hicaz_group_mixed = RawSegment::new(
+        "HICAZ",
+        4,
+        1,
+        vec![
+            acct_elem.clone(),
+            camt_urn.clone(),
+            Element::group(vec![
+                Element::Empty,
+                Element::binary(Vec::new()),
+                Element::binary(b"<camt/>".to_vec()),
+            ]),
+            Element::Empty,
+        ],
+    );
+    let r = decode_hicaz(&hicaz_group_mixed).unwrap();
+    assert_eq!(r.booked_xmls, vec![b"<camt/>".to_vec()]);
+    assert_eq!(r.pending_xml, None);
+
+    let hicaz_err_cases: Vec<(&str, RawSegment, &str)> = vec![
+        (
+            "unexpected segment code",
+            RawSegment::new("HKCAZ", 4, 1, vec![]),
+            "expected segment HICAZ",
+        ),
+        (
+            "unsupported version",
+            RawSegment::new("HICAZ", 4, 2, vec![]),
+            "unsupported version 2",
+        ),
+        (
+            "missing account (None)",
+            RawSegment::new("HICAZ", 4, 1, vec![]),
+            "missing required field 'account'",
+        ),
+        (
+            "missing account (Empty)",
+            RawSegment::new("HICAZ", 4, 1, vec![Element::Empty, camt_urn.clone()]),
+            "missing required field 'account'",
+        ),
+        (
+            "group with non-binary item in DE 3",
+            RawSegment::new(
+                "HICAZ",
+                4,
+                1,
+                vec![
+                    acct_elem.clone(),
+                    camt_urn.clone(),
+                    Element::group(vec![Element::text("not-binary")]),
+                ],
+            ),
+            "field 'booked_xmls'",
+        ),
+        (
+            "non-binary text in DE 3",
+            RawSegment::new(
+                "HICAZ",
+                4,
+                1,
+                vec![acct_elem.clone(), camt_urn.clone(), Element::text("raw")],
+            ),
+            "field 'booked_xmls'",
+        ),
+        (
+            "non-binary in DE 4",
+            RawSegment::new(
+                "HICAZ",
+                4,
+                1,
+                vec![
+                    acct_elem,
+                    camt_urn,
+                    Element::Empty,
+                    Element::text("bad-pending"),
+                ],
+            ),
+            "field 'pending_xml'",
+        ),
+    ];
+    for (label, seg, expected_substr) in hicaz_err_cases {
+        let err = decode_hicaz(&seg).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Codec(ref m) if m.contains(expected_substr)),
+            "HICAZ case '{label}': {err:?}"
+        );
+    }
+
+    // --- encode_hkkaz ---
+    for version in [5u16, 6] {
+        let mut no_blz = base.clone();
+        no_blz.blz = None;
+        let err =
+            encode_hkkaz(version, &no_blz, false, DateRange::unbounded(), None, None).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Addressing(ref m) if m.contains("BLZ")),
+            "HKKAZ v{version} missing BLZ: {err:?}"
+        );
+
+        let mut no_num = base.clone();
+        no_num.account_number = None;
+        let err =
+            encode_hkkaz(version, &no_num, false, DateRange::unbounded(), None, None).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Addressing(ref m) if m.contains("account_number")),
+            "HKKAZ v{version} missing account_number: {err:?}"
+        );
+    }
+
+    let err = encode_hkkaz(7, &no_iban, false, DateRange::unbounded(), None, None).unwrap_err();
+    assert!(matches!(err, FinTSError::Addressing(ref m) if m.contains("IBAN")));
+
+    let hkkaz_v7 = encode_hkkaz(7, &base, true, DateRange::unbounded(), Some(25), None).unwrap();
+    assert_eq!(hkkaz_v7.version, 7);
+
+    for version in [4u16, 8] {
+        let err =
+            encode_hkkaz(version, &base, false, DateRange::unbounded(), None, None).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Codec(ref m) if m.contains("unsupported version")),
+            "HKKAZ v{version}: {err:?}"
+        );
+    }
+
+    // --- decode_hikaz ---
+    let hikaz_empty_cases = [
+        RawSegment::new("HIKAZ", 4, 6, vec![]),
+        RawSegment::new("HIKAZ", 4, 6, vec![Element::Empty, Element::Empty]),
+        RawSegment::new(
+            "HIKAZ",
+            4,
+            7,
+            vec![Element::binary(Vec::new()), Element::binary(Vec::new())],
+        ),
+    ];
+    for seg in hikaz_empty_cases {
+        let decoded = decode_hikaz(&seg).unwrap();
+        assert_eq!(decoded.booked_mt940, None);
+        assert_eq!(decoded.pending_mt942, None);
+    }
+
+    let hikaz_err_cases: Vec<(&str, RawSegment, &str)> = vec![
+        (
+            "unexpected segment code",
+            RawSegment::new("HKKAZ", 4, 6, vec![]),
+            "expected segment HIKAZ",
+        ),
+        (
+            "unsupported version 4",
+            RawSegment::new("HIKAZ", 4, 4, vec![]),
+            "unsupported version 4",
+        ),
+        (
+            "unsupported version 8",
+            RawSegment::new("HIKAZ", 4, 8, vec![]),
+            "unsupported version 8",
+        ),
+        (
+            "non-binary DE 1",
+            RawSegment::new("HIKAZ", 4, 6, vec![Element::text("not-binary")]),
+            "field 'booked_mt940'",
+        ),
+        (
+            "non-binary DE 2",
+            RawSegment::new(
+                "HIKAZ",
+                4,
+                6,
+                vec![Element::Empty, Element::text("not-binary")],
+            ),
+            "field 'pending_mt942'",
+        ),
+    ];
+    for (label, seg, expected_substr) in hikaz_err_cases {
+        let err = decode_hikaz(&seg).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Codec(ref m) if m.contains(expected_substr)),
+            "HIKAZ case '{label}': {err:?}"
+        );
+    }
 }
 
 proptest! {
