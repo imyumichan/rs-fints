@@ -528,6 +528,7 @@ pub fn accounts_from_upd(bpd: &Bpd, upd: &Upd) -> Vec<Account> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{Currency, Iban};
     use crate::wire::tokenize;
 
     #[test]
@@ -579,5 +580,143 @@ mod tests {
         assert!(!accounts[0].capabilities.mt940);
         assert_eq!(accounts[0].capabilities.days_stored, Some(90));
         assert_eq!(accounts[0].owner_name.as_deref(), Some("Alice Example"));
+    }
+
+    #[test]
+    fn bpd_upd_resilience_camt_selection_and_account_derivation_fallbacks() {
+        // 1. Bpd::from_segments preserves malformed known param segment as raw without failing
+        let segs = tokenize(
+            concat!(
+                "HIBPA:4:3+12+280:10000000+Test Bank+10+1+300'",
+                "HISPAS:5:3+1+1+0+BAD_JN:N'",
+                "HICAZS:6:1+1+1+0+90:J:N:urn?:iso?:std?:iso?:20022?:tech?:xsd?:pain.001.001.03:urn?:iso?:std?:iso?:20022?:tech?:xsd?:camt.052.001.01:urn?:iso?:std?:iso?:20022?:tech?:xsd?:camt.052.001.09:urn?:iso?:std?:iso?:20022?:tech?:xsd?:camt.052.001.bad'",
+                "HIKAZS:7:7+1+1+0+180:J:N'",
+                "HITANS:8:6+1+1+0+N:N:0:922:2:photoTAN:HHD:1.4:photoTAN:6:2:TAN:3:1:1:N:0:0:N:J:00:1:N:3'",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let bpd = Bpd::from_segments(&segs).unwrap().unwrap();
+        assert_eq!(bpd.unparsed_segments.len(), 1);
+        assert_eq!(bpd.unparsed_segments[0].code, "HISPAS");
+
+        // Unknown sec_func not in HITANS falls back to OrderKind::Tan negotiation (6)
+        let unknown_sf = SecurityFunction::new("998").unwrap();
+        assert_eq!(bpd.negotiate_hktan_version(&unknown_sf).unwrap(), 6);
+
+        // Out-of-range (.01, .09) and non-camt.052 descriptors are all skipped
+        assert_eq!(bpd.select_supported_camt052_descriptor(), None);
+        // While select_camt_descriptor (unbounded) picks .09
+        assert_eq!(
+            bpd.select_camt_descriptor(),
+            Some("urn:iso:std:iso:20022:tech:xsd:camt.052.001.09")
+        );
+
+        // 2. Upd::from_segments skips unreadable HIUPD with warning instead of failing
+        let upd_segs = tokenize(
+            concat!(
+                "HIUPA:9:4+alice+3+0'",
+                "HIUPD:10:6+0012345::280:BADBLZ++alice'",
+                "HIUPD:11:6++DE00100000000000000001+alice+1++Alice++Giro++HKKAZ:1'",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let upd = Upd::from_segments(&upd_segs).unwrap().unwrap();
+        assert_eq!(upd.accounts.len(), 1);
+        assert_eq!(
+            upd.accounts[0].iban.as_ref().map(Iban::as_str),
+            Some("DE00100000000000000001")
+        );
+
+        // 3. accounts_from_upd fallback paths:
+        //    - national key failing (whitespace account_number) with IBAN -> AccountKey::iban
+        //    - national key failing (whitespace account_number) without IBAN -> skipped
+        //    - IBAN-only entry without national fields -> AccountKey::iban + None currency preserved
+        //    - entry with neither national nor IBAN -> skipped
+        let synthetic_upd = Upd {
+            user_id: UserId::new("alice").unwrap(),
+            version: 3,
+            usage: 1, // non-exhaustive -> all BPD orders allowed
+            accounts: vec![
+                Hiupd {
+                    account_number: Some("   ".into()),
+                    subaccount: Some("01".into()),
+                    blz: Some(Blz::new("10000000").unwrap()),
+                    iban: Some(Iban::new("DE00100000000000000001").unwrap()),
+                    customer_id: "alice".into(),
+                    account_type: None,
+                    currency: Some(Currency::new("EUR").unwrap()),
+                    owner_name_1: None,
+                    owner_name_2: Some("Secondary Only".into()),
+                    product_name: Some("Fallback".into()),
+                    allowed_orders: vec![],
+                },
+                Hiupd {
+                    account_number: Some("   ".into()),
+                    subaccount: None,
+                    blz: Some(Blz::new("10000000").unwrap()),
+                    iban: None,
+                    customer_id: "alice".into(),
+                    account_type: None,
+                    currency: None,
+                    owner_name_1: None,
+                    owner_name_2: None,
+                    product_name: None,
+                    allowed_orders: vec![],
+                },
+                Hiupd {
+                    account_number: None,
+                    subaccount: None,
+                    blz: None,
+                    iban: Some(Iban::new("DE00100000000000000002").unwrap()),
+                    customer_id: "alice".into(),
+                    account_type: None,
+                    currency: None,
+                    owner_name_1: Some("OnlyFirst".into()),
+                    owner_name_2: None,
+                    product_name: None,
+                    allowed_orders: vec![],
+                },
+                Hiupd {
+                    account_number: None,
+                    subaccount: None,
+                    blz: None,
+                    iban: None,
+                    customer_id: "alice".into(),
+                    account_type: None,
+                    currency: None,
+                    owner_name_1: None,
+                    owner_name_2: None,
+                    product_name: None,
+                    allowed_orders: vec![],
+                },
+            ],
+        };
+
+        let derived = accounts_from_upd(&bpd, &synthetic_upd);
+        assert_eq!(derived.len(), 2);
+        assert_eq!(
+            derived[0].key,
+            AccountKey::iban(
+                Iban::new("DE00100000000000000001").unwrap(),
+                Some("01".into()),
+            )
+        );
+        assert_eq!(derived[0].owner_name.as_deref(), Some("Secondary Only"));
+        assert_eq!(
+            derived[0].currency.as_ref().map(Currency::as_str),
+            Some("EUR")
+        );
+        assert_eq!(
+            derived[1].key,
+            AccountKey::iban(Iban::new("DE00100000000000000002").unwrap(), None)
+        );
+        assert_eq!(derived[1].owner_name.as_deref(), Some("OnlyFirst"));
+        assert_eq!(derived[1].currency, None);
+        assert!(derived[1].capabilities.camt);
+        assert!(derived[1].capabilities.mt940);
+        assert_eq!(derived[1].capabilities.days_stored, Some(90));
     }
 }

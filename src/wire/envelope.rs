@@ -457,4 +457,103 @@ mod tests {
         let no_hnvsd = b"HNHBK:1:3+000000000038+300+DLG1+1'HNHBS:2:1+1'";
         assert!(unwrap_pin_tan(no_hnvsd).is_err());
     }
+
+    #[test]
+    fn wrap_binary_payload_and_unwrap_hnhbk_validation_and_inner_transform() {
+        // 1. wrap_pin_tan with Element::Binary inside business segment
+        let cfg = sample_config("922");
+        let pin = Pin::new("12345").unwrap();
+        let biz_with_bin = vec![RawSegment::new(
+            "HKTAN",
+            0,
+            7,
+            vec![
+                Element::text("4"),
+                Element::text("HKSAL"),
+                Element::Empty,
+                Element::binary(vec![0x01, 0x02, 0x03, 0x04]),
+            ],
+        )];
+        let wrapped = wrap_pin_tan(&cfg, &biz_with_bin, &pin, None).unwrap();
+        let unwrapped = unwrap_pin_tan(&wrapped).unwrap();
+        assert_eq!(unwrapped.segments[1].code, "HKTAN");
+        assert_eq!(
+            unwrapped.segments[1].element(3),
+            Some(&Element::binary(vec![0x01, 0x02, 0x03, 0x04]))
+        );
+
+        // 2. unwrap_pin_tan_with_inner_transform malformed HNHBK cases & inner transform hook
+        let inner = b"HIRMG:2:2+0010::OK'";
+        let inner_str = std::str::from_utf8(inner).unwrap();
+        let bad_hnhbk_cases = [
+            (
+                "missing declared length",
+                format!(
+                    "HNHBK:1:3++300+DLG1+1'HNVSD:999:1+@{}@{}'",
+                    inner.len(),
+                    inner_str
+                ),
+                "missing declared length",
+            ),
+            (
+                "non-numeric declared length",
+                format!(
+                    "HNHBK:1:3+notanum+300+DLG1+1'HNVSD:999:1+@{}@{}'",
+                    inner.len(),
+                    inner_str
+                ),
+                "invalid declared length",
+            ),
+            (
+                "missing dialog ID",
+                format!(
+                    "HNHBK:1:3+000000000050+300++1'HNVSD:999:1+@{}@{}'",
+                    inner.len(),
+                    inner_str
+                ),
+                "missing dialog ID",
+            ),
+            (
+                "missing message number",
+                format!(
+                    "HNHBK:1:3+000000000050+300+DLG1'HNVSD:999:1+@{}@{}'",
+                    inner.len(),
+                    inner_str
+                ),
+                "missing message number",
+            ),
+            (
+                "non-numeric message number",
+                format!(
+                    "HNHBK:1:3+000000000050+300+DLG1+xyz'HNVSD:999:1+@{}@{}'",
+                    inner.len(),
+                    inner_str
+                ),
+                "invalid message number",
+            ),
+        ];
+        for (label, raw, expected_substr) in bad_hnhbk_cases {
+            let err =
+                unwrap_pin_tan_with_inner_transform(raw.as_bytes(), |b| b.to_vec()).unwrap_err();
+            assert!(
+                matches!(err, FinTSError::InvalidResponse(ref m) if m.contains(expected_substr)),
+                "HNHBK case '{label}': {err:?}"
+            );
+        }
+
+        // Declared length mismatch with Stage-2 inner transform repairing inner payload
+        let repaired_msg = format!(
+            "HNHBK:1:3+000000008888+300+DLG2+7'HNVSD:999:1+@{}@{inner_str}\r\n'HNHBS:3:1+7'",
+            inner.len() + 2,
+        );
+        let unwrapped_repaired =
+            unwrap_pin_tan_with_inner_transform(repaired_msg.as_bytes(), |b| {
+                b.strip_suffix(b"\r\n").unwrap_or(b).to_vec()
+            })
+            .unwrap();
+        assert_eq!(unwrapped_repaired.declared_length, 8888);
+        assert_eq!(unwrapped_repaired.dialog_id, "DLG2");
+        assert_eq!(unwrapped_repaired.message_number, 7);
+        assert_eq!(unwrapped_repaired.segments.len(), 1);
+    }
 }

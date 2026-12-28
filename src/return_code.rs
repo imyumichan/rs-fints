@@ -523,4 +523,94 @@ mod tests {
             assert!(ResponseCodes::parse(&bad).is_err());
         }
     }
+
+    #[test]
+    fn classify_temporary_unsupported_and_parser_parameter_edge_cases() {
+        for code in ["9040", "9955", "9999"] {
+            let rc = ReturnCode {
+                code: code.into(),
+                text: "temp".into(),
+                scope: ReturnCodeScope::Message,
+                reference_element: None,
+                parameters: vec![],
+            };
+            assert_eq!(classify(&rc), ErrorCategory::Temporary, "code {code}");
+        }
+        for code in ["9030", "9160", "9370", "9380"] {
+            let rc = ReturnCode {
+                code: code.into(),
+                text: "unsupported".into(),
+                scope: ReturnCodeScope::Message,
+                reference_element: None,
+                parameters: vec![],
+            };
+            assert_eq!(classify(&rc), ErrorCategory::Unsupported, "code {code}");
+        }
+
+        let missing_code_seg = RawSegment::new(
+            "HIRMG",
+            2,
+            2,
+            vec![Element::group(vec![
+                Element::Empty,
+                Element::Empty,
+                Element::text("no code"),
+            ])],
+        );
+        assert!(matches!(
+            ResponseCodes::parse(&[missing_code_seg]),
+            Err(FinTSError::InvalidResponse(ref m)) if m.contains("missing return code")
+        ));
+
+        for bad_param in [
+            Element::binary(vec![0x01, 0x02]),
+            Element::group(vec![Element::text("nested")]),
+        ] {
+            let seg = RawSegment::new(
+                "HIRMG",
+                2,
+                2,
+                vec![Element::group(vec![
+                    Element::text("0010"),
+                    Element::Empty,
+                    Element::text("OK"),
+                    bad_param,
+                ])],
+            );
+            assert!(matches!(
+                ResponseCodes::parse(&[seg]),
+                Err(FinTSError::InvalidResponse(ref m)) if m.contains("non-text parameter")
+            ));
+        }
+
+        let hirmg_edge = RawSegment::new(
+            "HIRMG",
+            2,
+            2,
+            vec![
+                Element::group(vec![Element::text("0010"), Element::Empty]), // omitted text -> ""
+                Element::group(vec![
+                    Element::text("3920"),
+                    Element::Empty,
+                    Element::text("Zugelassen"),
+                    Element::Empty,        // pushed as ""
+                    Element::text("921"),  // valid
+                    Element::text("abc"),  // non-numeric -> ignored
+                    Element::text("9999"), // >3 digits -> ignored
+                    Element::text("921"),  // duplicate -> deduplicated
+                    Element::text("922"),  // valid
+                ]),
+            ],
+        );
+        let parsed = ResponseCodes::parse(&[hirmg_edge]).unwrap();
+        assert_eq!(parsed.codes[0].text, "");
+        assert_eq!(parsed.codes[1].parameters[0], "");
+        assert_eq!(
+            parsed.allowed_security_functions(),
+            vec![
+                SecurityFunction::new("921").unwrap(),
+                SecurityFunction::new("922").unwrap(),
+            ]
+        );
+    }
 }

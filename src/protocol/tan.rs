@@ -461,4 +461,76 @@ mod tests {
         assert_eq!(c_decoupled.polls_remaining, Some(30));
         assert_eq!(c_decoupled.auto_polling_allowed, Some(true));
     }
+
+    #[test]
+    fn task_reference_override_never_and_missing_task_reference_edge_cases() {
+        // TaskReference validation and Display
+        assert!(matches!(
+            TaskReference::new(""),
+            Err(FinTSError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            TaskReference::new("   "),
+            Err(FinTSError::InvalidResponse(_))
+        ));
+        let tref = TaskReference::try_from("TASK-XYZ".to_owned()).unwrap();
+        assert_eq!(format!("{tref}"), "TASK-XYZ");
+        assert_eq!(String::from(tref), "TASK-XYZ");
+
+        // should_attach_hktan with TanOverride::Never (both HKIDN and business order)
+        let bpd = make_bpd();
+        let session =
+            SessionState::new(Blz::new("10000000").unwrap(), UserId::new("alice").unwrap());
+        let two_step = SecurityFunction::new("921").unwrap();
+
+        let mut profile_never = default_profile();
+        profile_never.tan_overrides =
+            &[("HKIDN", TanOverride::Never), ("HKCAZ", TanOverride::Never)];
+        assert!(!should_attach_hktan(
+            &two_step,
+            &profile_never,
+            &session,
+            Some(&bpd),
+            "HKIDN"
+        ));
+        assert!(!should_attach_hktan(
+            &two_step,
+            &profile_never,
+            &session,
+            Some(&bpd),
+            "HKCAZ"
+        ));
+
+        // build_challenge missing task_reference -> InvalidResponse
+        let hitan_no_ref = HitanResponse {
+            version: 7,
+            tan_process: TanProcess::Process4,
+            order_hash: None,
+            task_reference: None,
+            challenge_text: Some("Prompt".into()),
+            challenge_hhduc: None,
+            valid_until: None,
+            tan_medium_name: None,
+        };
+        let codes_0030 = ResponseCodes {
+            codes: vec![ReturnCode {
+                code: "0030".into(),
+                text: "Auftrag empfangen".into(),
+                scope: ReturnCodeScope::Segment {
+                    number: 3,
+                    order_code: None,
+                },
+                reference_element: None,
+                parameters: vec![],
+            }],
+        };
+        let err = build_challenge(
+            &hitan_no_ref,
+            &codes_0030,
+            None,
+            Timestamp::from_second(1_773_576_000).unwrap(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FinTSError::InvalidResponse(_)));
+    }
 }

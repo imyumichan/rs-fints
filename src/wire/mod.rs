@@ -557,4 +557,69 @@ mod tests {
         let err = tokenize(b"HKIDN:3:2+abc?").unwrap_err();
         assert!(matches!(err, WireError::UnexpectedEof(_)));
     }
+
+    #[test]
+    fn tokenizer_eof_header_and_serializer_code_edge_cases() {
+        assert!(matches!(
+            tokenize(b"HKIDN:3:2"),
+            Err(WireError::UnexpectedEof("segment header"))
+        ));
+        assert!(matches!(
+            tokenize(b"HKIDN:3:2+"),
+            Err(WireError::UnexpectedEof("data element"))
+        ));
+        assert!(matches!(
+            tokenize(b"HKIDN:3:2+abc?"),
+            Err(WireError::UnexpectedEof("escape sequence"))
+        ));
+        assert!(matches!(
+            tokenize(b"HKIDN:3:2+abc"),
+            Err(WireError::UnexpectedEof("element delimiter"))
+        ));
+        assert!(matches!(
+            tokenize(b"HNVSD:999:1+@123"),
+            Err(WireError::UnexpectedEof("binary length terminator '@'"))
+        ));
+        assert!(matches!(
+            tokenize(b"HNVSD:999:1+@3@abc"),
+            Err(WireError::UnexpectedEof("delimiter after binary payload"))
+        ));
+        assert!(matches!(
+            tokenize(b"HNVSD:999:1+@10@abc'"),
+            Err(WireError::BinaryLengthOutOfBounds {
+                declared: 10,
+                remaining: 4
+            })
+        ));
+
+        for bad_header in [
+            &b"HKIDN:3'"[..],       // missing version
+            &b"HKIDN:3:2:1:9'"[..], // too many parts
+            &b"HKIDN:x:2'"[..],     // non-numeric seg num
+            &b"HKIDN:3:x'"[..],     // non-numeric version
+            &b"HIRMS:3:2:x'"[..],   // non-numeric ref
+        ] {
+            assert!(
+                matches!(tokenize(bad_header), Err(WireError::InvalidHeader(_))),
+                "expected InvalidHeader for {}",
+                String::from_utf8_lossy(bad_header)
+            );
+        }
+        assert!(matches!(
+            tokenize(b"bad:3:2'"),
+            Err(WireError::InvalidSegmentCode(_))
+        ));
+
+        for bad_code in ["", "H", "TOOLONG", "HK-ID", "hkidn"] {
+            let mut out = Vec::new();
+            let seg = RawSegment::new(bad_code, 1, 1, vec![]);
+            assert!(
+                matches!(
+                    serialize_segment_into(&seg, &mut out),
+                    Err(WireError::InvalidSegmentCode(_))
+                ),
+                "expected InvalidSegmentCode for '{bad_code}'"
+            );
+        }
+    }
 }

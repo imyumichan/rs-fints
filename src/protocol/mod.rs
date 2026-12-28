@@ -588,4 +588,72 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(core.next_message_number(), 1);
     }
+
+    struct FixedResponseTransport(Vec<u8>);
+
+    impl Transport for FixedResponseTransport {
+        fn exchange<'a>(
+            &'a self,
+            _url: &'a str,
+            _fints_message: &'a [u8],
+        ) -> BoxFuture<'a, std::result::Result<Vec<u8>, TransportError>> {
+            let resp = self.0.clone();
+            Box::pin(async move { Ok(resp) })
+        }
+    }
+
+    #[tokio::test]
+    async fn client_debug_bank_getter_and_dialog_core_state_edge_cases() {
+        let inner = b"HIRMG:2:2+0010::OK'";
+        let mismatched_msg_num_resp = format!(
+            "HNHBK:1:3+000000000000+300+DLG-MISMATCH+99'HNVSD:999:1+@{}@{}'HNHBS:3:1+99'",
+            inner.len(),
+            std::str::from_utf8(inner).unwrap()
+        )
+        .into_bytes();
+
+        let bank_cfg = BankConfig::new(
+            Blz::new("10000000").unwrap(),
+            "https://fints.example.invalid/fints",
+        )
+        .unwrap();
+        let client = BankClient::builder(
+            ProductId::new("TESTPROD1").unwrap(),
+            ProductVersion::new("1.0").unwrap(),
+            bank_cfg.clone(),
+        )
+        .with_quirks(QuirkPipeline::empty())
+        .with_transport(Arc::new(FixedResponseTransport(mismatched_msg_num_resp)))
+        .build()
+        .unwrap();
+
+        assert_eq!(client.bank(), &bank_cfg);
+        let debug_str = format!("{client:?}");
+        assert!(debug_str.contains("BankClient"));
+        assert!(debug_str.contains("TESTPROD1"));
+        assert!(debug_str.contains("fints.example.invalid"));
+
+        let sys_id = SystemId::new("SYS-42").unwrap();
+        let mut core = DialogCore::new(sys_id.clone(), SecurityFunction::pin_only());
+        assert_eq!(core.system_id(), &sys_id);
+        assert!(!core.is_ended());
+
+        let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+        let hksyn = RawSegment::new("HKSYN", 0, 3, vec![Element::text("0")]);
+        let resp = core
+            .exchange_with_quirks(&client, &creds, std::slice::from_ref(&hksyn), None)
+            .await
+            .unwrap();
+        assert_eq!(resp.dialog_id, "DLG-MISMATCH");
+        assert_eq!(resp.message_number, 99);
+        assert_eq!(core.dialog_id(), "DLG-MISMATCH");
+
+        core.mark_ended();
+        assert!(core.is_ended());
+        let ended_err = core
+            .exchange_with_quirks(&client, &creds, &[hksyn], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(ended_err, FinTSError::InvalidState(_)));
+    }
 }
