@@ -324,11 +324,11 @@ See the [dummybank guide](crates/dummybank/README.md) for configuration builders
 
 ## Tested Banks
 
-| Bank (Backend) | Profile | Sync & `HKTAB` | Login SCA | Accounts | Balance | Transactions | Last Tested |
+| Bank / affiliation | Profile | Sync & `HKTAB` | Login SCA | Accounts | Balance | Transactions | Last Tested |
 |---|---|---|---|---|---|---|---|
-| **1822direkt** *(Finanz Informatik)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
-| **norisbank** *(Deutsche Bank)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
-| **comdirect** *(comdirect)* | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
+| **1822direkt (Frankfurter Sparkasse)** | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
+| **norisbank (Deutsche Bank Group)** | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
+| **comdirect (Commerzbank brand)** | `default` | ✅ | ✅ | ✅ | ✅ | ✅ | 2026-12 |
 
 `✅` indicates a live read-only run using `default_profile()` covering synchronisation and TAN media discovery (`HKSYN`/`HKTAB`), login SCA (`open`), account discovery (`HIUPD`/`HKSPA`), balances (`HKSAL`), and statement retrieval (`HKCAZ`/`HKKAZ`).
 
