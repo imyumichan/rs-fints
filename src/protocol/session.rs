@@ -178,7 +178,12 @@ impl SessionState {
     }
 
     /// Decode the cached UPD wire segments into a typed [`Upd`], if present.
+    ///
+    /// Returns `Ok(None)` immediately when `upd_version == 0` (dialog-only UPD v0).
     pub fn upd(&self) -> Result<Option<Upd>> {
+        if self.upd_version == 0 {
+            return Ok(None);
+        }
         let Some(wire) = &self.upd_wire else {
             return Ok(None);
         };
@@ -457,6 +462,12 @@ impl PausedDialog {
             return Err(FinTSError::StateFormat(format!(
                 "unsupported session state format '{}', expected '{SESSION_STATE_FORMAT}'",
                 paused.session_state.format
+            )));
+        }
+        if paused.session_state.blz != paused.blz {
+            return Err(FinTSError::StateFormat(format!(
+                "paused dialog session_state BLZ ({}) does not match paused dialog BLZ ({})",
+                paused.session_state.blz, paused.blz
             )));
         }
         if paused.session_state.upd_version == 0 {

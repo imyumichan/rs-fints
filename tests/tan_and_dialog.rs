@@ -642,6 +642,69 @@ async fn open_applies_opt_in_ing_and_consorsbank_presets() {
 }
 
 #[tokio::test]
+async fn consorsbank_freeze_and_thaw_normalizes_user_id_and_rejects_mismatch() {
+    // Given: a Consorsbank client (UserIdRule::Append001If9Or10Digits) and two equivalent
+    // user IDs ("123456789" <-> "123456789001") plus a distinct third user ID ("987654321").
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
+            .with_blz("70120400")
+            .with_login_sca(LoginScaMode::Exempt),
+    ));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client_with_profile(
+        Arc::clone(&bank),
+        "70120400",
+        "https://consors.invalid/fints",
+        clock,
+        Some(consorsbank()),
+    );
+    let creds_short = Credentials::new(
+        UserId::new("123456789").unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+    let creds_long = Credentials::new(
+        UserId::new("123456789001").unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+    let creds_other = Credentials::new(
+        UserId::new("987654321").unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+
+    // When / Then (1): freeze with 9-digit user ID, reject unrelated user ID, and thaw with "001"-suffixed ID.
+    let state_short = sync_and_select(&client, &creds_short, "70120400", "921", None).await;
+    let (dlg_short, step_short) = open(&client, &creds_short, &state_short).await.unwrap();
+    assert!(matches!(step_short, Step::Done(_)));
+    let paused_short = dlg_short.freeze().unwrap();
+
+    assert!(matches!(
+        Dialog::thaw(paused_short.clone(), &client, &creds_other),
+        Err(FinTSError::ThawMismatch(_))
+    ));
+
+    let (thawed_long, pending_long) = Dialog::thaw(paused_short, &client, &creds_long).unwrap();
+    assert!(pending_long.is_none());
+    thawed_long.end().await.unwrap();
+
+    // When / Then (2): freeze with "001"-suffixed user ID, reject unrelated user ID, and thaw with 9-digit ID.
+    let state_long = sync_and_select(&client, &creds_long, "70120400", "921", None).await;
+    let (dlg_long, step_long) = open(&client, &creds_long, &state_long).await.unwrap();
+    assert!(matches!(step_long, Step::Done(_)));
+    let paused_long = dlg_long.freeze().unwrap();
+
+    assert!(matches!(
+        Dialog::thaw(paused_long.clone(), &client, &creds_other),
+        Err(FinTSError::ThawMismatch(_))
+    ));
+
+    let (thawed_short, pending_short) = Dialog::thaw(paused_long, &client, &creds_short).unwrap();
+    assert!(pending_short.is_none());
+    thawed_short.end().await.unwrap();
+
+    assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
 async fn open_uses_generic_profile_for_former_ing_and_consorsbank_blzs() {
     let creds = Credentials::new(
         UserId::new("1234567890").unwrap(),
@@ -2655,4 +2718,425 @@ async fn open_returns_empty_accounts_when_bank_omits_upd() {
 
     dialog.end().await.unwrap();
     assert!(bank.all_dialogs_ended());
+}
+
+#[tokio::test]
+async fn user_id_mismatch_rejected_with_invalid_config_before_network_io() {
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client(
+        Arc::clone(&bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+    );
+
+    let state_uid = "SECRET_STATE_USER_111";
+    let creds_uid = "SECRET_CREDS_USER_222";
+    let state = SessionState::new(
+        Blz::new("12030000").unwrap(),
+        UserId::new(state_uid).unwrap(),
+    );
+    let creds = Credentials::new(UserId::new(creds_uid).unwrap(), Pin::new("12345").unwrap());
+    let sf = SecurityFunction::new("921").unwrap();
+
+    for (label, err) in [
+        (
+            "synchronise",
+            synchronise(&client, &creds, &state).await.unwrap_err(),
+        ),
+        ("open", open(&client, &creds, &state).await.unwrap_err()),
+        (
+            "fetch_tan_media",
+            fetch_tan_media(&client, &creds, &state, &sf)
+                .await
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(
+            matches!(err, FinTSError::InvalidConfig(_)),
+            "expected InvalidConfig from {label}, got {err:?}"
+        );
+        for surface in [format!("{err}"), format!("{err:?}")] {
+            assert!(
+                !surface.contains(state_uid),
+                "{label} error leaked state user_id: {surface}"
+            );
+            assert!(
+                !surface.contains(creds_uid),
+                "{label} error leaked creds user_id: {surface}"
+            );
+        }
+    }
+
+    assert_eq!(
+        bank.recorded_requests().len(),
+        0,
+        "user_id mismatch guards must reject before any transport exchange"
+    );
+}
+
+#[tokio::test]
+async fn user_id_3072_rotation_accepts_old_and_new_credentials_and_rejects_third_user() {
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
+            .with_changed_user_id("alice_rotated")
+            .with_login_sca(LoginScaMode::Exempt),
+    ));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client(
+        Arc::clone(&bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+    );
+
+    let old_creds = Credentials::new(
+        UserId::new("alice_legacy").unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+    let new_creds = Credentials::new(
+        UserId::new("alice_rotated").unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+    let third_creds = Credentials::new(
+        UserId::new("charlie_intruder").unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+    let sf = SecurityFunction::new("921").unwrap();
+
+    // synchronise receives 3072 -> state.user_id = "alice_rotated", previous_user_id = Some("alice_legacy")
+    let initial = SessionState::new(Blz::new("12030000").unwrap(), old_creds.user_id.clone());
+    let mut rotated = synchronise(&client, &old_creds, &initial)
+        .await
+        .unwrap()
+        .value;
+    rotated.tan_method = Some(sf.clone());
+    assert_eq!(rotated.user_id.as_str(), "alice_rotated");
+    assert_eq!(
+        rotated.previous_user_id.as_ref().map(UserId::as_str),
+        Some("alice_legacy")
+    );
+
+    // Both old creds (matching previous_user_id) and updated creds (matching user_id) are accepted
+    for creds in [&old_creds, &new_creds] {
+        let (dlg, step) = open(&client, creds, &rotated).await.unwrap();
+        assert!(matches!(step, Step::Done(_)));
+        dlg.end().await.unwrap();
+
+        let media = fetch_tan_media(&client, creds, &rotated, &sf)
+            .await
+            .unwrap();
+        assert!(!media.value.0.is_empty());
+    }
+    assert!(bank.all_dialogs_ended());
+
+    // An unrelated third user is rejected before any transport exchange
+    let reqs_before = bank.recorded_requests().len();
+    for err in [
+        open(&client, &third_creds, &rotated).await.unwrap_err(),
+        fetch_tan_media(&client, &third_creds, &rotated, &sf)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(err, FinTSError::InvalidConfig(_)));
+        for surface in [format!("{err}"), format!("{err:?}")] {
+            assert!(!surface.contains("alice_legacy"));
+            assert!(!surface.contains("alice_rotated"));
+            assert!(!surface.contains("charlie_intruder"));
+        }
+    }
+    assert_eq!(bank.recorded_requests().len(), reqs_before);
+}
+
+#[tokio::test]
+async fn user_id_rule_append001_equivalence_accepts_both_directions_and_rejects_other() {
+    let bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
+            .with_blz("70120400")
+            .with_login_sca(LoginScaMode::Exempt),
+    ));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client_with_profile(
+        Arc::clone(&bank),
+        "70120400",
+        "https://consors.invalid/fints",
+        clock,
+        Some(consorsbank()),
+    );
+
+    let short_uid = UserId::new("123456789").unwrap();
+    let long_uid = UserId::new("123456789001").unwrap();
+    let other_uid = UserId::new("987654321").unwrap();
+
+    let short_creds = Credentials::new(short_uid.clone(), Pin::new("12345").unwrap());
+    let long_creds = Credentials::new(long_uid.clone(), Pin::new("12345").unwrap());
+    let other_creds = Credentials::new(other_uid, Pin::new("12345").unwrap());
+    let sf = SecurityFunction::new("921").unwrap();
+
+    // Direction 1: SessionState("123456789") + Credentials("123456789001")
+    let state_short = SessionState::new(Blz::new("70120400").unwrap(), short_uid);
+    let mut synced_short = synchronise(&client, &long_creds, &state_short)
+        .await
+        .unwrap()
+        .value;
+    synced_short.tan_method = Some(sf.clone());
+    let (dlg1, step1) = open(&client, &long_creds, &synced_short).await.unwrap();
+    assert!(matches!(step1, Step::Done(_)));
+    dlg1.end().await.unwrap();
+    let _ = fetch_tan_media(&client, &long_creds, &synced_short, &sf)
+        .await
+        .unwrap();
+
+    // Direction 2: SessionState("123456789001") + Credentials("123456789")
+    let state_long = SessionState::new(Blz::new("70120400").unwrap(), long_uid);
+    let mut synced_long = synchronise(&client, &short_creds, &state_long)
+        .await
+        .unwrap()
+        .value;
+    synced_long.tan_method = Some(sf.clone());
+    let (dlg2, step2) = open(&client, &short_creds, &synced_long).await.unwrap();
+    assert!(matches!(step2, Step::Done(_)));
+    dlg2.end().await.unwrap();
+    assert!(bank.all_dialogs_ended());
+
+    // Unrelated user "987654321" rejected before any transport exchange
+    let reqs_before = bank.recorded_requests().len();
+    let err = open(&client, &other_creds, &synced_short)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FinTSError::InvalidConfig(_)));
+    assert!(!format!("{err}").contains("987654321"));
+    assert!(!format!("{err:?}").contains("123456789"));
+    assert_eq!(bank.recorded_requests().len(), reqs_before);
+}
+
+#[tokio::test]
+async fn session_state_upd_v0_returns_none_and_clears_stale_upd_wire() {
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client(
+        Arc::clone(&bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+    );
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let mut state = sync_and_select(&client, &creds, "12030000", "921", None).await;
+    assert!(state.upd_version > 0);
+    assert!(state.upd_wire.is_some());
+    assert!(state.upd().unwrap().is_some());
+
+    // Manually set upd_version = 0 while keeping upd_wire populated in memory
+    state.upd_version = 0;
+    assert!(state.upd_wire.is_some());
+    assert!(
+        state.upd().unwrap().is_none(),
+        "SessionState::upd() must return Ok(None) when upd_version == 0 even if upd_wire is Some"
+    );
+
+    // apply_param_updates during synchronise when bank omits UPD also clears stale upd_wire
+    let no_upd_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let no_upd_transport = Arc::new(InspectingTransport {
+        inner: Arc::clone(&no_upd_bank),
+        captures: Arc::new(Mutex::new(Vec::new())),
+        rewrite_response: |resp| {
+            rewrite_response_inner_segments(resp, |inner| {
+                inner.retain(|s| s.code != "HIUPA" && s.code != "HIUPD");
+            })
+        },
+    });
+    let no_upd_client =
+        make_client_with_any_transport(no_upd_transport, Arc::new(FakeClock::new(1_700_000_000)));
+    let resynced = synchronise(&no_upd_client, &creds, &state)
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(resynced.upd_version, 0);
+    assert!(
+        resynced.upd_wire.is_none(),
+        "apply_param_updates must clear stale upd_wire whenever upd_version == 0"
+    );
+}
+
+#[tokio::test]
+async fn paused_dialog_from_json_rejects_mismatched_session_state_blz() {
+    let bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let client = make_client(
+        Arc::clone(&bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+    );
+    let creds = Credentials::new(UserId::new("alice").unwrap(), Pin::new("12345").unwrap());
+    let state = sync_and_select(&client, &creds, "12030000", "921", None).await;
+    let (dlg, _) = open(&client, &creds, &state).await.unwrap();
+    let mut paused = dlg.freeze().unwrap();
+
+    // Tamper session_state.blz so it differs from paused.blz
+    paused.session_state.blz = Blz::new("50010517").unwrap();
+    let json = paused.to_json().unwrap();
+    let err = PausedDialog::from_json(&json).unwrap_err();
+    assert!(
+        matches!(err, FinTSError::StateFormat(ref m) if m.contains("BLZ")),
+        "expected StateFormat for mismatched session_state.blz, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn thaw_enforces_session_blz_user_id_3072_rotation_and_clears_upd_v0_wire() {
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let base_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let base_client = make_client(
+        Arc::clone(&base_bank),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        Arc::clone(&clock),
+    );
+    let old_creds = Credentials::new(
+        UserId::new("alice_before_3072").unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+    let synced_state = sync_and_select(&base_client, &old_creds, "12030000", "922", None).await;
+
+    // 1. Freeze/thaw baseline for in-memory tampering checks
+    let (base_dlg, _) = open(&base_client, &old_creds, &synced_state).await.unwrap();
+    let valid_paused = base_dlg.freeze().unwrap();
+
+    // 1a. Rejects paused.session_state.blz != paused.blz with ThawMismatch
+    let mut bad_inner_blz = valid_paused.clone();
+    bad_inner_blz.session_state.blz = Blz::new("50010517").unwrap();
+    assert!(matches!(
+        Dialog::thaw(bad_inner_blz, &base_client, &old_creds),
+        Err(FinTSError::ThawMismatch(ref m)) if m.contains("BLZ")
+    ));
+
+    // 1b. Rejects mismatched paused.session_state.user_id (neither user_id nor previous_user_id matches)
+    let mut bad_inner_uid = valid_paused.clone();
+    bad_inner_uid.session_state.user_id = UserId::new("SECRET_OTHER_SESSION_UID").unwrap();
+    bad_inner_uid.session_state.previous_user_id =
+        Some(UserId::new("SECRET_OTHER_PREV_UID").unwrap());
+    let err_uid = Dialog::thaw(bad_inner_uid, &base_client, &old_creds).unwrap_err();
+    assert!(matches!(err_uid, FinTSError::ThawMismatch(_)));
+    for surface in [format!("{err_uid}"), format!("{err_uid:?}")] {
+        assert!(!surface.contains("alice_before_3072"));
+        assert!(!surface.contains("SECRET_OTHER_SESSION_UID"));
+        assert!(!surface.contains("SECRET_OTHER_PREV_UID"));
+    }
+
+    // 1c. Clears paused.session_state.upd_wire when upd_version == 0 and does not expose stale accounts
+    let mut stale_upd_v0 = valid_paused;
+    stale_upd_v0.accounts.clear();
+    stale_upd_v0.session_state.upd_version = 0;
+    assert!(stale_upd_v0.session_state.upd_wire.is_some());
+    let (thawed_v0, _) = Dialog::thaw(stale_upd_v0, &base_client, &old_creds).unwrap();
+    assert!(
+        thawed_v0.session_state().upd_wire.is_none(),
+        "Dialog::thaw must clear upd_wire when upd_version == 0"
+    );
+    assert!(
+        thawed_v0.accounts().is_empty(),
+        "Dialog::thaw must not reconstruct stale accounts from UPD v0 upd_wire"
+    );
+
+    // 2. Accepts freeze -> thaw when open() received 3072 + 0030 (manual TAN) before freeze()
+    let bank_3072_0030 = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
+            .with_changed_user_id("alice_after_3072")
+            .with_login_sca(LoginScaMode::ManualTan {
+                expected_tan: "654321".into(),
+                challenge_text: "Enter TAN after 3072".into(),
+                hhduc: None,
+                max_wrong_attempts: 2,
+            }),
+    ));
+    let client_3072_0030 = make_client(
+        Arc::clone(&bank_3072_0030),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        Arc::clone(&clock),
+    );
+    let (dlg_0030, step_0030) = open(&client_3072_0030, &old_creds, &synced_state)
+        .await
+        .unwrap();
+    assert!(matches!(step_0030, Step::NeedTan { .. }));
+
+    let paused_0030 = dlg_0030.freeze().unwrap();
+    assert_eq!(paused_0030.user_id.as_str(), "alice_before_3072");
+    assert_eq!(
+        paused_0030.session_state.user_id.as_str(),
+        "alice_after_3072"
+    );
+    assert_eq!(
+        paused_0030
+            .session_state
+            .previous_user_id
+            .as_ref()
+            .map(UserId::as_str),
+        Some("alice_before_3072")
+    );
+
+    let (mut thawed_0030, pending_0030) =
+        Dialog::thaw(paused_0030, &client_3072_0030, &old_creds).unwrap();
+    let Some(PendingResume::Open(resume_0030)) = pending_0030 else {
+        panic!("expected PendingResume::Open after 3072 + 0030 thaw");
+    };
+    let Step::Done(_) = thawed_0030
+        .submit_tan(resume_0030, &Tan::new("654321").unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Step::Done after submit_tan");
+    };
+    thawed_0030.end().await.unwrap();
+    assert!(bank_3072_0030.all_dialogs_ended());
+
+    // 3. Accepts freeze -> thaw when open() received 3072 + 3955 (decoupled pushTAN) before freeze()
+    let mut synced_decoupled = synced_state;
+    synced_decoupled.tan_method = Some(SecurityFunction::new("921").unwrap());
+    let bank_3072_3955 = Arc::new(DummyBank::new(
+        DummyBankConfig::default()
+            .with_changed_user_id("alice_after_3072")
+            .with_login_sca(LoginScaMode::DecoupledPushTan {
+                pending_polls: 0,
+                challenge_text: "Approve pushTAN after 3072".into(),
+            }),
+    ));
+    let client_3072_3955 = make_client(
+        Arc::clone(&bank_3072_3955),
+        "12030000",
+        "https://dummybank.invalid/fints",
+        clock,
+    );
+    let (dlg_3955, step_3955) = open(&client_3072_3955, &old_creds, &synced_decoupled)
+        .await
+        .unwrap();
+    assert!(matches!(step_3955, Step::NeedTan { .. }));
+
+    let paused_3955 = dlg_3955.freeze().unwrap();
+    assert_eq!(paused_3955.user_id.as_str(), "alice_before_3072");
+    assert_eq!(
+        paused_3955.session_state.user_id.as_str(),
+        "alice_after_3072"
+    );
+    assert_eq!(
+        paused_3955
+            .session_state
+            .previous_user_id
+            .as_ref()
+            .map(UserId::as_str),
+        Some("alice_before_3072")
+    );
+
+    let (mut thawed_3955, pending_3955) =
+        Dialog::thaw(paused_3955, &client_3072_3955, &old_creds).unwrap();
+    let Some(PendingResume::Open(resume_3955)) = pending_3955 else {
+        panic!("expected PendingResume::Open after 3072 + 3955 thaw");
+    };
+    let Step::Done(_) = thawed_3955.poll(resume_3955).await.unwrap() else {
+        panic!("expected Step::Done after decoupled poll");
+    };
+    thawed_3955.end().await.unwrap();
+    assert!(bank_3072_3955.all_dialogs_ended());
 }

@@ -3,7 +3,7 @@
 
 use jiff::Timestamp;
 
-use crate::banks::{InitMode, TanOverride};
+use crate::banks::{InitMode, TanOverride, UserIdRule};
 use crate::error::{FinTSError, OrderKind, Result};
 use crate::jobs::{Completed, Dialog, Resume, Step};
 use crate::protocol::params::{Bpd, TanMedium, Upd, accounts_from_upd};
@@ -32,6 +32,41 @@ pub struct Opened {
     pub session_state: SessionState,
 }
 
+pub(crate) fn session_matches_credentials(
+    state: &SessionState,
+    creds: &Credentials,
+    rule: UserIdRule,
+) -> bool {
+    let creds_id = rule.apply(&creds.user_id);
+    if rule.apply(&state.user_id) == creds_id {
+        return true;
+    }
+    state
+        .previous_user_id
+        .as_ref()
+        .is_some_and(|prev| rule.apply(prev) == creds_id)
+}
+
+fn validate_session_identity(
+    client: &BankClient,
+    creds: &Credentials,
+    state: &SessionState,
+) -> Result<()> {
+    if state.blz != *client.blz() {
+        return Err(FinTSError::InvalidConfig(format!(
+            "SessionState BLZ ({}) does not match BankClient BLZ ({})",
+            state.blz,
+            client.blz()
+        )));
+    }
+    if !session_matches_credentials(state, creds, client.profile().user_id_rule) {
+        return Err(FinTSError::InvalidConfig(
+            "SessionState user_id does not match supplied Credentials".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Synchronise with the bank using a temporary PIN-only (`999`) dialog (`HKIDN` + `HKVVB` + `HKSYN:3`).
 ///
 /// Updates `system_id`, BPD, UPD (omitting UPD v0 wire data per Formals C.3.2.3),
@@ -40,7 +75,9 @@ pub struct Opened {
 ///
 /// # Errors
 ///
-/// - [`FinTSError::InvalidConfig`] if `state.blz` does not match `client.blz()`.
+/// - [`FinTSError::InvalidConfig`] if `state.blz` does not match `client.blz()`, or if
+///   `state.user_id` (and `state.previous_user_id`, if set) does not match `creds.user_id`
+///   under `client.profile().user_id_rule`.
 /// - [`FinTSError::Transport`] if the underlying [`crate::Transport`] fails.
 /// - [`FinTSError::Bank`] if the bank rejects synchronisation with a `9xxx` return code
 ///   (the temporary dialog is still closed with a best-effort `HKEND:1`).
@@ -50,13 +87,7 @@ pub async fn synchronise(
     creds: &Credentials,
     state: &SessionState,
 ) -> Result<Completed<SessionState>> {
-    if state.blz != *client.blz() {
-        return Err(FinTSError::InvalidConfig(format!(
-            "SessionState BLZ ({}) does not match BankClient BLZ ({})",
-            state.blz,
-            client.blz()
-        )));
-    }
+    validate_session_identity(client, creds, state)?;
 
     let mut core = DialogCore::new(SystemId::unassigned(), SecurityFunction::pin_only());
     let wire_customer_id = client
@@ -118,18 +149,18 @@ pub async fn synchronise(
 /// - On `0030` (manual TAN) or `3955` (decoupled pushTAN), returns [`Step::NeedTan`] with a
 ///   [`Resume<Opened>`](crate::Resume) handle for [`Dialog::submit_tan`], [`Dialog::poll`],
 ///   [`Dialog::cancel`], or [`Dialog::freeze`].
+///
+/// # Errors
+///
+/// Returns [`FinTSError::InvalidConfig`] if `state.blz` does not match `client.blz()` or
+/// `state.user_id` (and `state.previous_user_id`, if set) does not match `creds.user_id`
+/// under `client.profile().user_id_rule`.
 pub async fn open(
     client: &BankClient,
     creds: &Credentials,
     state: &SessionState,
 ) -> Result<(Dialog, Step<Opened>)> {
-    if state.blz != *client.blz() {
-        return Err(FinTSError::InvalidConfig(format!(
-            "SessionState BLZ ({}) does not match BankClient BLZ ({})",
-            state.blz,
-            client.blz()
-        )));
-    }
+    validate_session_identity(client, creds, state)?;
 
     let cached_bpd = state.bpd()?;
     let cached_upd = state.upd()?;
@@ -291,19 +322,19 @@ pub async fn open(
 /// with a non-exempt `0030`/`3955` challenge, this function closes the temporary dialog and
 /// returns [`FinTSError::UnsupportedOperation`] (leaving [`crate::PendingResume::TanMedia`]
 /// and [`PendingJobState::TanMedia`] reserved).
+///
+/// # Errors
+///
+/// Returns [`FinTSError::InvalidConfig`] if `state.blz` does not match `client.blz()` or
+/// `state.user_id` (and `state.previous_user_id`, if set) does not match `creds.user_id`
+/// under `client.profile().user_id_rule`.
 pub async fn fetch_tan_media(
     client: &BankClient,
     creds: &Credentials,
     state: &SessionState,
     security_function: &SecurityFunction,
 ) -> Result<Completed<(Vec<TanMedium>, SessionState)>> {
-    if state.blz != *client.blz() {
-        return Err(FinTSError::InvalidConfig(format!(
-            "SessionState BLZ ({}) does not match BankClient BLZ ({})",
-            state.blz,
-            client.blz()
-        )));
-    }
+    validate_session_identity(client, creds, state)?;
 
     let bpd = state.bpd()?.ok_or(FinTSError::NoBpd)?;
     let hktab_ver = bpd.negotiate_version(OrderKind::TanMedia)?;
@@ -525,6 +556,9 @@ pub(crate) fn apply_param_updates(
     if let Some(ref upd) = parsed_upd {
         let upd_segments = extract_upd_segments(segments);
         state.set_upd_segments(upd.version, &upd_segments)?;
+    }
+    if state.upd_version == 0 {
+        state.upd_wire = None;
     }
 
     let allowed = codes.allowed_security_functions();

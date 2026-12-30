@@ -35,6 +35,7 @@ use crate::formats::StatementResult;
 use crate::jobs::balance::finalize_balance_response;
 use crate::jobs::open::{
     Opened, apply_param_updates, finalize_sepa_accounts_response, merge_sepa_accounts_into,
+    session_matches_credentials,
 };
 use crate::jobs::transactions::resume_transactions_after_tan;
 use crate::protocol::params::{Bpd, TanMedium, Upd, accounts_from_upd};
@@ -654,13 +655,16 @@ impl Dialog {
     /// Reconstruct an active [`Dialog`] (and any pending typed [`PendingResume`]) from a
     /// [`PausedDialog`] frozen earlier in the same or another process.
     ///
-    /// Verifies format tags and requires exact match on `blz`, `url`, and `user_id`
-    /// ([`FinTSError::ThawMismatch`] on any mismatch). Does **not** enforce expiry: callers
+    /// Verifies format tags, requires exact match on `blz`, `url`, and `session_state.blz`,
+    /// and verifies both `paused.user_id` and `session_state.user_id` (or `previous_user_id`),
+    /// normalized via `client.profile().user_id_rule`, match `creds.user_id`
+    /// ([`FinTSError::ThawMismatch`] on any mismatch). Clears any stale `upd_wire` when
+    /// `session_state.upd_version == 0`. Does **not** enforce expiry: callers
     /// should check both `paused.expires_at` and
     /// `paused.pending_job.as_ref().and_then(|j| j.challenge().valid_until)` before resuming,
     /// and handle bank-side `9951` ([`crate::ErrorCategory::TanExpired`]) rejections.
     pub fn thaw(
-        paused: PausedDialog,
+        mut paused: PausedDialog,
         client: &BankClient,
         creds: &Credentials,
     ) -> Result<(Self, Option<PendingResume>)> {
@@ -683,14 +687,26 @@ impl Dialog {
                 client.blz()
             )));
         }
+        if paused.session_state.blz != paused.blz {
+            return Err(FinTSError::ThawMismatch(format!(
+                "paused dialog session_state BLZ ({}) does not match paused dialog BLZ ({})",
+                paused.session_state.blz, paused.blz
+            )));
+        }
         if paused.url != client.url() {
             return Err(FinTSError::ThawMismatch(
                 "paused dialog URL does not match BankClient URL".into(),
             ));
         }
-        if paused.user_id != creds.user_id {
+        let user_id_rule = client.profile().user_id_rule;
+        if user_id_rule.apply(&paused.user_id) != user_id_rule.apply(&creds.user_id) {
             return Err(FinTSError::ThawMismatch(
                 "paused dialog user_id does not match supplied Credentials".into(),
+            ));
+        }
+        if !session_matches_credentials(&paused.session_state, creds, user_id_rule) {
+            return Err(FinTSError::ThawMismatch(
+                "paused dialog session_state user_id does not match supplied Credentials".into(),
             ));
         }
         if paused.dialog_id.trim().is_empty() || paused.dialog_id == "0" {
@@ -703,6 +719,10 @@ impl Dialog {
                 "paused dialog next_message_number must be >= 2, got {}",
                 paused.next_message_number
             )));
+        }
+
+        if paused.session_state.upd_version == 0 {
+            paused.session_state.upd_wire = None;
         }
 
         let bpd = paused.session_state.bpd()?;
