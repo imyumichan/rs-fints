@@ -4,6 +4,7 @@
 [![docs.rs](https://docs.rs/rs-fints/badge.svg)](https://docs.rs/rs-fints)
 [![CI](https://github.com/imyumichan/rs-fints/actions/workflows/ci.yml/badge.svg)](https://github.com/imyumichan/rs-fints/actions/workflows/ci.yml)
 [![Docs](https://github.com/imyumichan/rs-fints/actions/workflows/docs.yml/badge.svg)](https://github.com/imyumichan/rs-fints/actions/workflows/docs.yml)
+[![codecov](https://codecov.io/gh/imyumichan/rs-fints/graph/badge.svg)](https://codecov.io/gh/imyumichan/rs-fints)
 [![MSRV: 1.88](https://img.shields.io/badge/MSRV-1.88-blue.svg)](Cargo.toml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#license)
 

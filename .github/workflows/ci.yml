@@ -91,6 +91,28 @@ jobs:
       - name: "Crates: Test xtask"
         run: cargo test -p xtask --lib --bins --tests --all-features -- --skip doc_check_
 
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Generate coverage report
+        run: cargo llvm-cov --workspace --lib --bins --tests --all-features --lcov --output-path lcov.info -- --skip doc_check_
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: true
+
   package:
     name: "Packaged Crate (true tooling-off)"
     runs-on: ubuntu-latest
