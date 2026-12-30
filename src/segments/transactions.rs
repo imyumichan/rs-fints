@@ -69,31 +69,28 @@ pub fn decode_hispa(seg: &RawSegment) -> Result<Vec<SepaAccount>> {
 
         let iban = match opt_str(comps, 1) {
             None => None,
-            Some(raw) => Some(Iban::new(raw).map_err(|_| CodecError::InvalidField {
-                segment: "HISPA".into(),
-                field: "iban",
-                value: raw.to_owned(),
-            })?),
+            Some(raw) => Some(
+                Iban::new(raw)
+                    .map_err(|_| CodecError::invalid_field_redacted("HISPA", "iban", raw))?,
+            ),
         };
 
         let bic = match opt_str(comps, 2) {
             None => None,
-            Some(raw) => Some(Bic::new(raw).map_err(|_| CodecError::InvalidField {
-                segment: "HISPA".into(),
-                field: "bic",
-                value: raw.to_owned(),
-            })?),
+            Some(raw) => Some(
+                Bic::new(raw)
+                    .map_err(|_| CodecError::invalid_field_redacted("HISPA", "bic", raw))?,
+            ),
         };
 
         let account_number = opt_str(comps, 3).map(str::to_owned);
         let subaccount = opt_str(comps, 4).map(str::to_owned);
         let blz = match opt_str(comps, 6) {
             None => None,
-            Some(raw) => Some(Blz::new(raw).map_err(|_| CodecError::InvalidField {
-                segment: "HISPA".into(),
-                field: "blz",
-                value: raw.to_owned(),
-            })?),
+            Some(raw) => Some(
+                Blz::new(raw)
+                    .map_err(|_| CodecError::invalid_field_redacted("HISPA", "blz", raw))?,
+            ),
         };
 
         accounts.push(SepaAccount {

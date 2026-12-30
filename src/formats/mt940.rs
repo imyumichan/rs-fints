@@ -177,14 +177,16 @@ fn parse_tag61(
 
     if b.len() < 10 {
         return Err(FinTSError::Parse(format!(
-            "MT940 :61: line too short: '{line1}'"
+            "MT940 :61: line too short (len {})",
+            line1.len()
         )));
     }
 
     // 1. Value date YYMMDD (verify ASCII digits before slicing so multi-byte UTF-8 never panics)
     if !b[..6].iter().all(u8::is_ascii_digit) {
         return Err(FinTSError::Parse(format!(
-            "MT940 :61: invalid value date in '{line1}'"
+            "MT940 :61: invalid value date (len {})",
+            line1.len()
         )));
     }
     let value_date = parse_yymmdd(&line1[..6])?;
@@ -217,7 +219,8 @@ fn parse_tag61(
         (true, false)
     } else {
         return Err(FinTSError::Parse(format!(
-            "MT940 :61: missing C/D/RC/RD mark in '{line1}'"
+            "MT940 :61: missing C/D/RC/RD mark (len {})",
+            line1.len()
         )));
     };
 
@@ -236,7 +239,8 @@ fn parse_tag61(
     let raw_amt = &line1[amt_start..pos];
     if raw_amt.is_empty() {
         return Err(FinTSError::Parse(format!(
-            "MT940 :61: missing amount in '{line1}'"
+            "MT940 :61: missing amount (len {})",
+            line1.len()
         )));
     }
 

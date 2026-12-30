@@ -252,11 +252,8 @@ pub fn decode_hitan(seg: &RawSegment) -> Result<HitanResponse, CodecError> {
     }
 
     let raw_proc = req_str(&seg.elements, 0, "HITAN", "tan_process")?;
-    let tan_process = TanProcess::from_wire(raw_proc).ok_or_else(|| CodecError::InvalidField {
-        segment: "HITAN".into(),
-        field: "tan_process",
-        value: raw_proc.to_owned(),
-    })?;
+    let tan_process = TanProcess::from_wire(raw_proc)
+        .ok_or_else(|| CodecError::invalid_field_redacted("HITAN", "tan_process", raw_proc))?;
 
     let order_hash = seg.element(1).and_then(|e| match e {
         Element::Binary(b) if !b.is_empty() => Some(b.clone()),
@@ -501,11 +498,10 @@ pub fn decode_hitab(seg: &RawSegment) -> Result<HitabResponse, CodecError> {
         let class = opt_str(comps, 0).map(str::to_owned);
         let status = match opt_str(comps, 1) {
             None => None,
-            Some(raw) => Some(raw.parse::<u8>().map_err(|_| CodecError::InvalidField {
-                segment: "HITAB".into(),
-                field: "status",
-                value: raw.to_owned(),
-            })?),
+            Some(raw) => Some(
+                raw.parse::<u8>()
+                    .map_err(|_| CodecError::invalid_field_redacted("HITAB", "status", raw))?,
+            ),
         };
         let security_function = if seg.version >= 5 {
             opt_str(comps, 2).and_then(|s| SecurityFunction::new(s).ok())
@@ -548,40 +544,25 @@ fn parse_fints_datetime(comps: &[Element]) -> Result<DateTime, CodecError> {
     let date_raw = req_str(comps, 0, "HITAN", "valid_until.date")?;
     let time_raw = req_str(comps, 1, "HITAN", "valid_until.time")?;
 
-    let date = parse_fints_date_opt(date_raw).ok_or_else(|| CodecError::InvalidField {
-        segment: "HITAN".into(),
-        field: "valid_until.date",
-        value: date_raw.to_owned(),
-    })?;
+    let date = parse_fints_date_opt(date_raw)
+        .ok_or_else(|| CodecError::invalid_field_redacted("HITAN", "valid_until.date", date_raw))?;
 
     if time_raw.len() != 6 || !time_raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(CodecError::InvalidField {
-            segment: "HITAN".into(),
-            field: "valid_until.time",
-            value: time_raw.to_owned(),
-        });
+        return Err(CodecError::invalid_field_redacted(
+            "HITAN",
+            "valid_until.time",
+            time_raw,
+        ));
     }
     let hour: i8 = time_raw[0..2]
         .parse()
-        .map_err(|_| CodecError::InvalidField {
-            segment: "HITAN".into(),
-            field: "valid_until.time",
-            value: time_raw.to_owned(),
-        })?;
+        .map_err(|_| CodecError::invalid_field_redacted("HITAN", "valid_until.time", time_raw))?;
     let minute: i8 = time_raw[2..4]
         .parse()
-        .map_err(|_| CodecError::InvalidField {
-            segment: "HITAN".into(),
-            field: "valid_until.time",
-            value: time_raw.to_owned(),
-        })?;
+        .map_err(|_| CodecError::invalid_field_redacted("HITAN", "valid_until.time", time_raw))?;
     let second: i8 = time_raw[4..6]
         .parse()
-        .map_err(|_| CodecError::InvalidField {
-            segment: "HITAN".into(),
-            field: "valid_until.time",
-            value: time_raw.to_owned(),
-        })?;
+        .map_err(|_| CodecError::invalid_field_redacted("HITAN", "valid_until.time", time_raw))?;
 
     DateTime::new(
         date.year(),
@@ -592,10 +573,12 @@ fn parse_fints_datetime(comps: &[Element]) -> Result<DateTime, CodecError> {
         second,
         0,
     )
-    .map_err(|_| CodecError::InvalidField {
-        segment: "HITAN".into(),
-        field: "valid_until",
-        value: format!("{date_raw}:{time_raw}"),
+    .map_err(|_| {
+        CodecError::invalid_field_redacted(
+            "HITAN",
+            "valid_until",
+            &format!("{date_raw}:{time_raw}"),
+        )
     })
 }
 

@@ -120,11 +120,8 @@ pub fn decode_hisal(seg: &RawSegment) -> Result<AccountBalance> {
     let product_name = opt_str(&seg.elements, 1).map(decode_iso8859_1_as_bank_text);
 
     let raw_ccy = req_str(&seg.elements, 2, "HISAL", "currency")?;
-    let currency = Currency::new(raw_ccy).map_err(|_| CodecError::InvalidField {
-        segment: "HISAL".into(),
-        field: "currency",
-        value: raw_ccy.to_owned(),
-    })?;
+    let currency = Currency::new(raw_ccy)
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", "currency", raw_ccy))?;
 
     let booked_elem = seg.element(3).ok_or_else(|| CodecError::MissingField {
         segment: "HISAL".into(),
@@ -167,48 +164,33 @@ fn decode_account_key(version: u16, comps: &[Element]) -> Result<AccountKey> {
         let number = req_str(comps, 0, "HISAL", "account_number")?;
         let subaccount = opt_str(comps, 1).map(str::to_owned);
         let raw_blz = req_str(comps, 3, "HISAL", "blz")?;
-        let blz = Blz::new(raw_blz).map_err(|_| CodecError::InvalidField {
-            segment: "HISAL".into(),
-            field: "blz",
-            value: raw_blz.to_owned(),
-        })?;
+        let blz = Blz::new(raw_blz)
+            .map_err(|_| CodecError::invalid_field_redacted("HISAL", "blz", raw_blz))?;
         AccountKey::national(blz, number, subaccount).map_err(|_| {
-            CodecError::InvalidField {
-                segment: "HISAL".into(),
-                field: "account_number",
-                value: number.to_owned(),
-            }
-            .into()
+            CodecError::invalid_field_redacted("HISAL", "account_number", number).into()
         })
     } else {
         // KTI: iban:bic[:number:subaccount:280:blz]
         let iban = match opt_str(comps, 0) {
             None => None,
-            Some(raw) => Some(Iban::new(raw).map_err(|_| CodecError::InvalidField {
-                segment: "HISAL".into(),
-                field: "iban",
-                value: raw.to_owned(),
-            })?),
+            Some(raw) => Some(
+                Iban::new(raw)
+                    .map_err(|_| CodecError::invalid_field_redacted("HISAL", "iban", raw))?,
+            ),
         };
         let number = opt_str(comps, 2);
         let subaccount = opt_str(comps, 3).map(str::to_owned);
         let blz = match opt_str(comps, 5) {
             None => None,
-            Some(raw) => Some(Blz::new(raw).map_err(|_| CodecError::InvalidField {
-                segment: "HISAL".into(),
-                field: "blz",
-                value: raw.to_owned(),
-            })?),
+            Some(raw) => Some(
+                Blz::new(raw)
+                    .map_err(|_| CodecError::invalid_field_redacted("HISAL", "blz", raw))?,
+            ),
         };
 
         if let (Some(blz), Some(num)) = (blz, number) {
             AccountKey::national(blz, num, subaccount).map_err(|_| {
-                CodecError::InvalidField {
-                    segment: "HISAL".into(),
-                    field: "account_number",
-                    value: num.to_owned(),
-                }
-                .into()
+                CodecError::invalid_field_redacted("HISAL", "account_number", num).into()
             })
         } else if let Some(iban) = iban {
             Ok(AccountKey::iban(iban, subaccount))
@@ -228,12 +210,7 @@ fn decode_balance_entry(comps: &[Element], field: &'static str) -> Result<Balanc
         "C" => false,
         "D" => true,
         other => {
-            return Err(CodecError::InvalidField {
-                segment: "HISAL".into(),
-                field,
-                value: other.to_owned(),
-            }
-            .into());
+            return Err(CodecError::invalid_field_redacted("HISAL", field, other).into());
         }
     };
 
@@ -244,11 +221,8 @@ fn decode_balance_entry(comps: &[Element], field: &'static str) -> Result<Balanc
     }
 
     let raw_ccy = req_str(comps, 2, "HISAL", field)?;
-    let currency = Currency::new(raw_ccy).map_err(|_| CodecError::InvalidField {
-        segment: "HISAL".into(),
-        field,
-        value: raw_ccy.to_owned(),
-    })?;
+    let currency = Currency::new(raw_ccy)
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw_ccy))?;
 
     let raw_date = req_str(comps, 3, "HISAL", field)?;
     let date = parse_yyyymmdd(raw_date, field)?;
@@ -269,11 +243,8 @@ fn decode_fints_money(comps: &[Element], field: &'static str) -> Result<Money> {
     let raw_amt = req_str(comps, 0, "HISAL", field)?;
     let amount = parse_fints_decimal(raw_amt, field)?;
     let raw_ccy = req_str(comps, 1, "HISAL", field)?;
-    let currency = Currency::new(raw_ccy).map_err(|_| CodecError::InvalidField {
-        segment: "HISAL".into(),
-        field,
-        value: raw_ccy.to_owned(),
-    })?;
+    let currency = Currency::new(raw_ccy)
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw_ccy))?;
     Ok(Money::new(amount, currency))
 }
 
@@ -281,89 +252,44 @@ fn parse_fints_decimal(raw: &str, field: &'static str) -> Result<Decimal> {
     let replaced = raw.trim().replace(',', ".");
     let cleaned = replaced.strip_suffix('.').unwrap_or(&replaced);
     if cleaned.is_empty() {
-        return Err(CodecError::InvalidField {
-            segment: "HISAL".into(),
-            field,
-            value: raw.to_owned(),
-        }
-        .into());
+        return Err(CodecError::invalid_field_redacted("HISAL", field, raw).into());
     }
-    Decimal::from_str(cleaned).map_err(|_| {
-        CodecError::InvalidField {
-            segment: "HISAL".into(),
-            field,
-            value: raw.to_owned(),
-        }
-        .into()
-    })
+    Decimal::from_str(cleaned)
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw).into())
 }
 
 fn parse_yyyymmdd(raw: &str, field: &'static str) -> Result<Date> {
     if raw.len() != 8 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(CodecError::InvalidField {
-            segment: "HISAL".into(),
-            field,
-            value: raw.to_owned(),
-        }
-        .into());
+        return Err(CodecError::invalid_field_redacted("HISAL", field, raw).into());
     }
-    let year: i16 = raw[0..4].parse().map_err(|_| CodecError::InvalidField {
-        segment: "HISAL".into(),
-        field,
-        value: raw.to_owned(),
-    })?;
-    let month: i8 = raw[4..6].parse().map_err(|_| CodecError::InvalidField {
-        segment: "HISAL".into(),
-        field,
-        value: raw.to_owned(),
-    })?;
-    let day: i8 = raw[6..8].parse().map_err(|_| CodecError::InvalidField {
-        segment: "HISAL".into(),
-        field,
-        value: raw.to_owned(),
-    })?;
-    Date::new(year, month, day).map_err(|_| {
-        CodecError::InvalidField {
-            segment: "HISAL".into(),
-            field,
-            value: raw.to_owned(),
-        }
-        .into()
-    })
+    let year: i16 = raw[0..4]
+        .parse()
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw))?;
+    let month: i8 = raw[4..6]
+        .parse()
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw))?;
+    let day: i8 = raw[6..8]
+        .parse()
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw))?;
+    Date::new(year, month, day)
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw).into())
 }
 
 fn parse_hhmmss(raw: &str, field: &'static str) -> Result<Time> {
     if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(CodecError::InvalidField {
-            segment: "HISAL".into(),
-            field,
-            value: raw.to_owned(),
-        }
-        .into());
+        return Err(CodecError::invalid_field_redacted("HISAL", field, raw).into());
     }
-    let hour: i8 = raw[0..2].parse().map_err(|_| CodecError::InvalidField {
-        segment: "HISAL".into(),
-        field,
-        value: raw.to_owned(),
-    })?;
-    let min: i8 = raw[2..4].parse().map_err(|_| CodecError::InvalidField {
-        segment: "HISAL".into(),
-        field,
-        value: raw.to_owned(),
-    })?;
-    let sec: i8 = raw[4..6].parse().map_err(|_| CodecError::InvalidField {
-        segment: "HISAL".into(),
-        field,
-        value: raw.to_owned(),
-    })?;
-    Time::new(hour, min, sec, 0).map_err(|_| {
-        CodecError::InvalidField {
-            segment: "HISAL".into(),
-            field,
-            value: raw.to_owned(),
-        }
-        .into()
-    })
+    let hour: i8 = raw[0..2]
+        .parse()
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw))?;
+    let min: i8 = raw[2..4]
+        .parse()
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw))?;
+    let sec: i8 = raw[4..6]
+        .parse()
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw))?;
+    Time::new(hour, min, sec, 0)
+        .map_err(|_| CodecError::invalid_field_redacted("HISAL", field, raw).into())
 }
 
 #[cfg(test)]

@@ -317,11 +317,8 @@ pub fn decode_hibpa(seg: &RawSegment) -> Result<Hibpa, CodecError> {
     })?;
     let kik = deg_components(kik_elem);
     let raw_blz = req_str(kik, 1, "HIBPA", "blz")?;
-    let blz = Blz::new(raw_blz).map_err(|_| CodecError::InvalidField {
-        segment: "HIBPA".into(),
-        field: "blz",
-        value: raw_blz.to_owned(),
-    })?;
+    let blz = Blz::new(raw_blz)
+        .map_err(|_| CodecError::invalid_field_redacted("HIBPA", "blz", raw_blz))?;
 
     let bank_name = decode_iso8859_1_as_bank_text(req_str(&seg.elements, 2, "HIBPA", "bank_name")?);
     let max_transactions = req_u32(&seg.elements, 3, "HIBPA", "max_transactions")?;
@@ -356,11 +353,8 @@ pub fn decode_hikom(seg: &RawSegment) -> Result<Hikom, CodecError> {
     })?;
     let kik = deg_components(kik_elem);
     let raw_blz = req_str(kik, 1, "HIKOM", "blz")?;
-    let blz = Blz::new(raw_blz).map_err(|_| CodecError::InvalidField {
-        segment: "HIKOM".into(),
-        field: "blz",
-        value: raw_blz.to_owned(),
-    })?;
+    let blz = Blz::new(raw_blz)
+        .map_err(|_| CodecError::invalid_field_redacted("HIKOM", "blz", raw_blz))?;
 
     let default_language = opt_u16(&seg.elements, 1, "HIKOM", "default_language")?;
     let mut comm_params = Vec::new();
@@ -501,11 +495,8 @@ pub fn decode_hitans(seg: &RawSegment) -> Result<Hitans, CodecError> {
 
 fn parse_hitans_method(version: u16, tuple: &[Element]) -> Result<HitansMethod, CodecError> {
     let raw_sf = req_str(tuple, 0, "HITANS", "sec_func")?;
-    let sec_func = SecurityFunction::new(raw_sf).map_err(|_| CodecError::InvalidField {
-        segment: "HITANS".into(),
-        field: "sec_func",
-        value: raw_sf.to_owned(),
-    })?;
+    let sec_func = SecurityFunction::new(raw_sf)
+        .map_err(|_| CodecError::invalid_field_redacted("HITANS", "sec_func", raw_sf))?;
 
     let tan_process = req_str(tuple, 1, "HITANS", "tan_process")?.to_owned();
     let tech_id = req_str(tuple, 2, "HITANS", "tech_id")?.to_owned();
@@ -606,11 +597,11 @@ fn parse_tan_medium_req(raw: &str) -> Result<u8, CodecError> {
         "0" => Ok(0),
         "1" => Ok(1),
         "2" => Ok(2),
-        other => Err(CodecError::InvalidField {
-            segment: "HITANS".into(),
-            field: "tan_medium_req",
-            value: other.to_owned(),
-        }),
+        other => Err(CodecError::invalid_field_redacted(
+            "HITANS",
+            "tan_medium_req",
+            other,
+        )),
     }
 }
 
@@ -619,11 +610,8 @@ pub fn decode_hiupa(seg: &RawSegment) -> Result<Hiupa, CodecError> {
     check_code_and_version(seg, "HIUPA", &[4])?;
 
     let raw_uid = req_str(&seg.elements, 0, "HIUPA", "user_id")?;
-    let user_id = UserId::new(raw_uid).map_err(|_| CodecError::InvalidField {
-        segment: "HIUPA".into(),
-        field: "user_id",
-        value: raw_uid.to_owned(),
-    })?;
+    let user_id = UserId::new(raw_uid)
+        .map_err(|_| CodecError::invalid_field_redacted("HIUPA", "user_id", raw_uid))?;
     let upd_version = req_u32(&seg.elements, 1, "HIUPA", "upd_version")?;
     let upd_usage = req_u16(&seg.elements, 2, "HIUPA", "upd_usage")?;
 
@@ -646,11 +634,10 @@ pub fn decode_hiupd(seg: &RawSegment) -> Result<Hiupd, CodecError> {
             let num = opt_str(ktv, 0).map(str::to_owned);
             let sub = opt_str(ktv, 1).map(str::to_owned);
             let blz = match opt_str(ktv, 3) {
-                Some(raw) => Some(Blz::new(raw).map_err(|_| CodecError::InvalidField {
-                    segment: "HIUPD".into(),
-                    field: "blz",
-                    value: raw.to_owned(),
-                })?),
+                Some(raw) => Some(
+                    Blz::new(raw)
+                        .map_err(|_| CodecError::invalid_field_redacted("HIUPD", "blz", raw))?,
+                ),
                 None => None,
             };
             (num, sub, blz)
@@ -660,22 +647,19 @@ pub fn decode_hiupd(seg: &RawSegment) -> Result<Hiupd, CodecError> {
     };
 
     let iban = match opt_str(&seg.elements, 1) {
-        Some(raw) => Some(Iban::new(raw).map_err(|_| CodecError::InvalidField {
-            segment: "HIUPD".into(),
-            field: "iban",
-            value: raw.to_owned(),
-        })?),
+        Some(raw) => Some(
+            Iban::new(raw).map_err(|_| CodecError::invalid_field_redacted("HIUPD", "iban", raw))?,
+        ),
         None => None,
     };
 
     let customer_id = req_str(&seg.elements, 2, "HIUPD", "customer_id")?.to_owned();
     let account_type = opt_u16(&seg.elements, 3, "HIUPD", "account_type")?;
     let currency = match opt_str(&seg.elements, 4) {
-        Some(raw) => Some(Currency::new(raw).map_err(|_| CodecError::InvalidField {
-            segment: "HIUPD".into(),
-            field: "currency",
-            value: raw.to_owned(),
-        })?),
+        Some(raw) => Some(
+            Currency::new(raw)
+                .map_err(|_| CodecError::invalid_field_redacted("HIUPD", "currency", raw))?,
+        ),
         None => None,
     };
     let owner_name_1 = opt_str(&seg.elements, 5).map(decode_iso8859_1_as_bank_text);
@@ -877,11 +861,9 @@ fn parse_u16_list(
     let mut out = Vec::new();
     for comp in deg_components(e) {
         if let Some(raw) = comp.as_text().filter(|s| !s.is_empty()) {
-            let val = raw.parse::<u16>().map_err(|_| CodecError::InvalidField {
-                segment: seg.to_owned(),
-                field,
-                value: raw.to_owned(),
-            })?;
+            let val = raw
+                .parse::<u16>()
+                .map_err(|_| CodecError::invalid_field_redacted(seg, field, raw))?;
             out.push(val);
         }
     }

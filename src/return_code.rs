@@ -67,7 +67,7 @@ pub enum ReturnCodeScope {
 }
 
 /// Single parsed return code entry from `HIRMG` or `HIRMS`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReturnCode {
     /// 4-digit FinTS return code (e.g., `"0010"`, `"3920"`, `"9942"`).
     pub code: String,
@@ -79,6 +79,49 @@ pub struct ReturnCode {
     pub reference_element: Option<String>,
     /// Additional positional parameters returned after the status text.
     pub parameters: Vec<String>,
+}
+
+struct RedactedParams<'a> {
+    code: &'a str,
+    params: &'a [String],
+}
+
+impl fmt::Debug for RedactedParams<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        if self.code == "3072" {
+            for param in self.params {
+                if param.is_empty() {
+                    list.entry(&"");
+                } else {
+                    list.entry(&"****");
+                }
+            }
+        } else {
+            for param in self.params {
+                list.entry(param);
+            }
+        }
+        list.finish()
+    }
+}
+
+impl fmt::Debug for ReturnCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReturnCode")
+            .field("code", &self.code)
+            .field("text", &self.text)
+            .field("scope", &self.scope)
+            .field("reference_element", &self.reference_element)
+            .field(
+                "parameters",
+                &RedactedParams {
+                    code: &self.code,
+                    params: &self.parameters,
+                },
+            )
+            .finish()
+    }
 }
 
 impl ReturnCode {
@@ -124,7 +167,7 @@ impl fmt::Display for ReturnCode {
 }
 
 /// Non-fatal bank notice (`3xxx`) surfaced to callers when not consumed internally.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     /// 4-digit FinTS warning code.
     pub code: String,
@@ -134,6 +177,23 @@ pub struct Notice {
     pub parameters: Vec<String>,
     /// Whether the notice originated at message or segment level.
     pub scope: ReturnCodeScope,
+}
+
+impl fmt::Debug for Notice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Notice")
+            .field("code", &self.code)
+            .field("text", &self.text)
+            .field(
+                "parameters",
+                &RedactedParams {
+                    code: &self.code,
+                    params: &self.parameters,
+                },
+            )
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 impl From<&ReturnCode> for Notice {
@@ -381,8 +441,9 @@ fn parse_return_segment(
 
         if !is_valid_return_code(raw_code) {
             return Err(FinTSError::InvalidResponse(format!(
-                "{} entry has invalid return code '{raw_code}'",
-                seg.code
+                "{} entry has invalid return code (len {})",
+                seg.code,
+                raw_code.len()
             )));
         }
 

@@ -6,10 +6,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use dummybank::{DummyBank, DummyBankConfig, LoginScaMode, TestAccountFixture, TestCamtPage};
+use rs_fints::formats::mt940::parse_mt940;
 use rs_fints::{
-    BankClient, BankConfig, Blz, Credentials, DateRange, Dialog, ErrorCategory, FetchOptions,
-    FinTSError, PausedDialog, PendingResume, Pin, ProductId, ProductVersion, SecurityFunction,
-    SessionState, Step, Tan, Transport, UserId, open, synchronise,
+    BankClient, BankConfig, BankError, Blz, Credentials, DateRange, Dialog, ErrorCategory,
+    FetchOptions, FinTSError, Notice, PausedDialog, PendingResume, Pin, ProductId, ProductVersion,
+    ReturnCode, ReturnCodeScope, SecurityFunction, SessionState, Step, Tan, Transport, UserId,
+    open, synchronise,
 };
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -71,7 +73,12 @@ impl Subscriber for LogCaptureSubscriber {
 #[tokio::test]
 async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tracing_logs() {
     let canary_pin = "CANARY_PIN_7391";
+    let canary_wrong_pin = "WRONG_CANARY_PIN_0000";
     let canary_tan = "CANARY_TAN_8426";
+    let canary_user_id = "CANARY_USER_4815";
+    let canary_customer_id = "CANARY_CUST_1623";
+    let canary_account_number = "9988776655";
+    let canary_system_id = "CANARY_SYS_ID_9042";
     let canary_iban = "DE00100000000000099988";
     let canary_owner = "Canary Owner Person";
     let canary_remittance = "Canary Remittance Secret Payroll";
@@ -106,8 +113,9 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
     let bank_cfg = DummyBankConfig {
         blz: "10000000".into(),
         expected_pin: canary_pin.into(),
+        assigned_system_id: canary_system_id.into(),
         accounts: vec![TestAccountFixture {
-            account_number: "0000099988".into(),
+            account_number: canary_account_number.into(),
             subaccount: Some("00".into()),
             blz: "10000000".into(),
             iban: canary_iban.into(),
@@ -146,14 +154,16 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
     .build()
     .unwrap();
 
-    let uid = UserId::new("dummy_user_redaction").unwrap();
+    let uid = UserId::new(canary_user_id).unwrap();
+    let cust_id = UserId::new(canary_customer_id).unwrap();
     let pin = Pin::new(canary_pin).unwrap();
     let tan = Tan::new(canary_tan).unwrap();
-    let creds = Credentials::new(uid.clone(), pin.clone());
+    let creds = Credentials::new(uid.clone(), pin.clone()).with_customer_id(cust_id.clone());
     let initial = SessionState::new(Blz::new("10000000").unwrap(), uid.clone());
 
     // 1. Wrong-PIN failure -> inspect FinTSError Display & Debug
-    let wrong_creds = Credentials::new(uid.clone(), Pin::new("WRONG_CANARY_PIN_0000").unwrap());
+    let wrong_creds = Credentials::new(uid.clone(), Pin::new(canary_wrong_pin).unwrap())
+        .with_customer_id(cust_id);
     let wrong_pin_err = synchronise(&client, &wrong_creds, &initial)
         .await
         .unwrap_err();
@@ -166,6 +176,7 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
 
     // 2. Full success flow: synchronise -> open -> freeze -> thaw -> submit_tan -> balance -> transactions -> end
     let mut state = synchronise(&client, &creds, &initial).await.unwrap().value;
+    assert_eq!(state.system_id.as_str(), canary_system_id);
     state.tan_method = Some(SecurityFunction::new("922").unwrap());
     let session_json = state.to_json().unwrap();
     let session_debug = format!("{state:?}");
@@ -174,6 +185,7 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
     assert!(matches!(open_step, Step::NeedTan { .. }));
 
     let paused = dialog.freeze().unwrap();
+    let paused_dialog_id = paused.dialog_id.clone();
     let paused_json = paused.to_json().unwrap();
     let paused_debug = format!("{paused:?}");
 
@@ -183,6 +195,7 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
         &creds,
     )
     .unwrap();
+    let dialog_debug = format!("{thawed:?}");
     let Some(PendingResume::Open(resume)) = pending else {
         panic!("expected PendingResume::Open");
     };
@@ -205,37 +218,68 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
     thawed.end().await.unwrap();
     assert!(bank.all_dialogs_ended());
 
-    // 3. Collect all inspected surfaces
+    // 3. Verify PIN/TAN never leak across Display, Debug, Errors, or persisted JSON
     let pin_tan_surfaces = [
         ("Pin Display", format!("{pin}")),
         ("Pin Debug", format!("{pin:?}")),
         ("Tan Display", format!("{tan}")),
         ("Tan Debug", format!("{tan:?}")),
         ("Credentials Debug", format!("{creds:?}")),
-        ("FinTSError Display", err_display),
-        ("FinTSError Debug", err_debug),
+        ("FinTSError Display", err_display.clone()),
+        ("FinTSError Debug", err_debug.clone()),
         ("SessionState JSON", session_json),
-        ("SessionState Debug", session_debug),
+        ("SessionState Debug", session_debug.clone()),
         ("PausedDialog JSON", paused_json),
-        ("PausedDialog Debug", paused_debug),
+        ("PausedDialog Debug", paused_debug.clone()),
+        ("Dialog Debug", dialog_debug.clone()),
     ];
 
     for (label, text) in &pin_tan_surfaces {
+        for secret in [canary_pin, canary_wrong_pin, canary_tan] {
+            assert!(
+                !text.contains(secret),
+                "canary secret '{secret}' leaked into {label}: {text}"
+            );
+        }
+    }
+
+    // 4. Verify Credentials/SessionState/PausedDialog/Dialog Debug also redact identifiers & PII
+    let creds_debug = format!("{creds:?}");
+    for forbidden in [canary_pin, canary_tan, canary_user_id, canary_customer_id] {
         assert!(
-            !text.contains(canary_pin),
-            "canary PIN leaked into {label}: {text}"
-        );
-        assert!(
-            !text.contains("WRONG_CANARY_PIN_0000"),
-            "wrong canary PIN leaked into {label}: {text}"
-        );
-        assert!(
-            !text.contains(canary_tan),
-            "canary TAN leaked into {label}: {text}"
+            !creds_debug.contains(forbidden),
+            "sensitive canary '{forbidden}' leaked into Credentials Debug: {creds_debug}"
         );
     }
 
-    // 4. Verify tracing subscriber actually captured library events and ZERO secrets/PII leaked
+    for (label, text) in [
+        ("SessionState Debug", &session_debug),
+        ("PausedDialog Debug", &paused_debug),
+        ("Dialog Debug", &dialog_debug),
+        ("FinTSError Display", &err_display),
+        ("FinTSError Debug", &err_debug),
+    ] {
+        for forbidden in [
+            canary_pin,
+            canary_wrong_pin,
+            canary_tan,
+            canary_user_id,
+            canary_customer_id,
+            canary_account_number,
+            canary_system_id,
+            paused_dialog_id.as_str(),
+            canary_iban,
+            canary_owner,
+            canary_remittance,
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "sensitive canary '{forbidden}' leaked into {label}: {text}"
+            );
+        }
+    }
+
+    // 5. Verify tracing subscriber actually captured library events and ZERO secrets/PII leaked
     let logs = capture.captured();
     assert!(
         !logs.is_empty(),
@@ -244,8 +288,12 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
     let all_logs = logs.join("\n");
     for forbidden in [
         canary_pin,
-        "WRONG_CANARY_PIN_0000",
+        canary_wrong_pin,
         canary_tan,
+        canary_user_id,
+        canary_customer_id,
+        canary_account_number,
+        canary_system_id,
         canary_iban,
         canary_owner,
         canary_remittance,
@@ -253,6 +301,320 @@ async fn redacts_canary_pin_tan_and_pii_across_debug_display_json_errors_and_tra
         assert!(
             !all_logs.contains(forbidden),
             "sensitive canary '{forbidden}' leaked into tracing logs:\n{all_logs}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn redacts_canaries_across_error_paths_and_warnings() {
+    // 1. Malformed HIUPD IBAN triggers Upd::from_segments tracing::warn! without leaking canary
+    let canary_bad_iban = "INVALID_CANARY_IBAN_5519";
+    let bank_cfg = DummyBankConfig {
+        blz: "10000000".into(),
+        expected_pin: "12345".into(),
+        accounts: vec![TestAccountFixture {
+            account_number: "0000012345".into(),
+            subaccount: Some("00".into()),
+            blz: "10000000".into(),
+            iban: canary_bad_iban.into(),
+            currency: "EUR".into(),
+            owner_name: "Malformed Iban Owner".into(),
+            product_name: "Dummy Giro".into(),
+            allowed_orders: vec!["HKSAL".into()],
+        }],
+        ..Default::default()
+    };
+
+    let capture = LogCaptureSubscriber::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let bank = Arc::new(DummyBank::new(bank_cfg));
+    let client = BankClient::builder(
+        ProductId::new("DUMMYPROD123").unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        BankConfig::new(
+            Blz::new("10000000").unwrap(),
+            "https://dummy-bank.invalid/fints",
+        )
+        .unwrap(),
+    )
+    .with_transport(Arc::clone(&bank) as Arc<dyn Transport>)
+    .build()
+    .unwrap();
+
+    let uid = UserId::new("CANARY_HIUPD_UID_101").unwrap();
+    let creds = Credentials::new(uid.clone(), Pin::new("12345").unwrap());
+    let initial = SessionState::new(Blz::new("10000000").unwrap(), uid);
+
+    let synced = synchronise(&client, &creds, &initial).await.unwrap().value;
+    let logs = capture.captured();
+    assert!(
+        logs.iter().any(
+            |line| line.contains("[WARN") && line.contains("skipping unreadable HIUPD segment")
+        ),
+        "expected Upd::from_segments warning for malformed HIUPD IBAN; captured logs:\n{}",
+        logs.join("\n")
+    );
+    let all_logs = logs.join("\n");
+    assert!(
+        all_logs.contains("segment HIUPD has invalid value for field 'iban'"),
+        "expected HIUPD invalid iban field warning in log:\n{all_logs}"
+    );
+    assert!(
+        !all_logs.contains(canary_bad_iban),
+        "malformed HIUPD IBAN canary leaked into tracing logs:\n{all_logs}"
+    );
+    let synced_debug = format!("{synced:?}");
+    assert!(!synced_debug.contains(canary_bad_iban));
+    assert!(bank.all_dialogs_ended());
+
+    // 2. 3072 changed user/customer ID on BankError & Notice redacts non-empty params to "****",
+    //    preserves "", and keeps non-3072 parameters verbatim
+    let canary_new_uid = "CANARY_3072_NEW_UID_8811";
+    let canary_new_cust = "CANARY_3072_NEW_CUST_9922";
+
+    let rc_9942 = ReturnCode {
+        code: "9942".into(),
+        text: "PIN ungültig.".into(),
+        scope: ReturnCodeScope::Message,
+        reference_element: None,
+        parameters: Vec::new(),
+    };
+    let rc_3072 = ReturnCode {
+        code: "3072".into(),
+        text: "Benutzerkennung oder Kunden-ID geändert.".into(),
+        scope: ReturnCodeScope::Message,
+        reference_element: None,
+        parameters: vec![canary_new_uid.into(), canary_new_cust.into(), String::new()],
+    };
+    let rc_3920 = ReturnCode {
+        code: "3920".into(),
+        text: "Zugelassene Zwei-Schritt-Verfahren für den Benutzer.".into(),
+        scope: ReturnCodeScope::Segment {
+            number: 3,
+            order_code: Some("HKIDN".into()),
+        },
+        reference_element: None,
+        parameters: vec!["921".into(), "922".into()],
+    };
+
+    let bank_err = FinTSError::Bank(Box::new(BankError {
+        primary: rc_9942.clone(),
+        category: ErrorCategory::WrongPin,
+        all_codes: vec![rc_9942, rc_3072.clone(), rc_3920.clone()],
+    }));
+    let bank_err_display = format!("{bank_err}");
+    let bank_err_debug = format!("{bank_err:?}");
+    for surface in [&bank_err_display, &bank_err_debug] {
+        assert!(
+            !surface.contains(canary_new_uid),
+            "3072 new_uid canary leaked: {surface}"
+        );
+        assert!(
+            !surface.contains(canary_new_cust),
+            "3072 new_cust canary leaked: {surface}"
+        );
+    }
+    assert!(
+        bank_err_debug.contains(r#"parameters: ["****", "****", ""]"#),
+        "expected 3072 Debug to redact non-empty params and preserve empty string: {bank_err_debug}"
+    );
+    assert!(
+        bank_err_debug.contains(r#"parameters: ["921", "922"]"#),
+        "expected non-3072 ReturnCode Debug to preserve parameters verbatim: {bank_err_debug}"
+    );
+
+    let notice_3072_debug = format!("{:?}", Notice::from(&rc_3072));
+    assert!(!notice_3072_debug.contains(canary_new_uid));
+    assert!(!notice_3072_debug.contains(canary_new_cust));
+    assert!(
+        notice_3072_debug.contains(r#"parameters: ["****", "****", ""]"#),
+        "expected 3072 Notice Debug to redact non-empty params and preserve empty string: {notice_3072_debug}"
+    );
+
+    let notice_3920_debug = format!("{:?}", Notice::from(&rc_3920));
+    assert!(
+        notice_3920_debug.contains(r#"parameters: ["921", "922"]"#),
+        "expected non-3072 Notice Debug to preserve parameters verbatim: {notice_3920_debug}"
+    );
+
+    // 3. FinTSError::Parse from malformed MT940 :61: omits canary reference/amount in Display & Debug
+    let mt940_cases = [
+        (
+            "CANARY_MT940_BADDATE_1122",
+            ":20:STARTUMS\r\n:61:BADDAT_CANARY_MT940_BADDATE_1122\r\n",
+        ),
+        (
+            "CANARY_MT940_MARK_3344",
+            ":20:STARTUMS\r\n:61:260314X987,65NMSC//CANARY_MT940_MARK_3344\r\n",
+        ),
+        (
+            "CANARY_MT940_NOAMT_5566",
+            ":20:STARTUMS\r\n:61:260314CNMSC//CANARY_MT940_NOAMT_5566\r\n",
+        ),
+    ];
+    for (canary, payload) in mt940_cases {
+        let err = parse_mt940(payload.as_bytes(), false).unwrap_err();
+        assert!(
+            matches!(err, FinTSError::Parse(_)),
+            "expected FinTSError::Parse for malformed MT940 :61:, got {err:?}"
+        );
+        let disp = format!("{err}");
+        let dbg = format!("{err:?}");
+        assert!(
+            !disp.contains(canary),
+            "MT940 :61: canary leaked in Display: {disp}"
+        );
+        assert!(
+            !dbg.contains(canary),
+            "MT940 :61: canary leaked in Debug: {dbg}"
+        );
+    }
+
+    // 4. FinTSError::InvalidConfig and FinTSError::ThawMismatch from mismatched user_id
+    //    omit both user IDs in Display and Debug
+    let canary_uid_a = "CANARY_UID_ALPHA_7711";
+    let canary_uid_b = "CANARY_UID_BETA_8822";
+    let canary_uid_c = "CANARY_UID_GAMMA_9933";
+
+    let state_a = SessionState::new(
+        Blz::new("10000000").unwrap(),
+        UserId::new(canary_uid_a).unwrap(),
+    );
+    let creds_b = Credentials::new(
+        UserId::new(canary_uid_b).unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+    let invalid_cfg_err = synchronise(&client, &creds_b, &state_a).await.unwrap_err();
+    assert!(matches!(invalid_cfg_err, FinTSError::InvalidConfig(_)));
+    for surface in [format!("{invalid_cfg_err}"), format!("{invalid_cfg_err:?}")] {
+        assert!(!surface.contains(canary_uid_a), "uid A leaked: {surface}");
+        assert!(!surface.contains(canary_uid_b), "uid B leaked: {surface}");
+    }
+
+    // Open a valid dialog for user A, freeze it, then attempt thaw with user B and with
+    // mismatched session_state.user_id = user C.
+    let creds_a = Credentials::new(
+        UserId::new(canary_uid_a).unwrap(),
+        Pin::new("12345").unwrap(),
+    );
+    let synced_a = synchronise(&client, &creds_a, &state_a)
+        .await
+        .unwrap()
+        .value;
+    let (dlg_a, _) = open(&client, &creds_a, &synced_a).await.unwrap();
+    let paused_a = dlg_a.freeze().unwrap();
+
+    let thaw_err_outer = Dialog::thaw(paused_a.clone(), &client, &creds_b).unwrap_err();
+    assert!(matches!(thaw_err_outer, FinTSError::ThawMismatch(_)));
+    for surface in [format!("{thaw_err_outer}"), format!("{thaw_err_outer:?}")] {
+        assert!(!surface.contains(canary_uid_a), "uid A leaked: {surface}");
+        assert!(!surface.contains(canary_uid_b), "uid B leaked: {surface}");
+    }
+
+    let mut paused_mismatch_inner = paused_a;
+    paused_mismatch_inner.session_state.user_id = UserId::new(canary_uid_c).unwrap();
+    let thaw_err_inner = Dialog::thaw(paused_mismatch_inner, &client, &creds_a).unwrap_err();
+    assert!(matches!(thaw_err_inner, FinTSError::ThawMismatch(_)));
+    for surface in [format!("{thaw_err_inner}"), format!("{thaw_err_inner:?}")] {
+        assert!(!surface.contains(canary_uid_a), "uid A leaked: {surface}");
+        assert!(!surface.contains(canary_uid_c), "uid C leaked: {surface}");
+    }
+
+    // 5. Malformed HIRMG return code canary via synchronise -> FinTSError::InvalidResponse
+    //    omits the canary and includes `(len N)` in both Display and Debug.
+    struct RawResponseTransport(Vec<u8>);
+    impl Transport for RawResponseTransport {
+        fn exchange<'a>(
+            &'a self,
+            _url: &'a str,
+            _fints_message: &'a [u8],
+        ) -> rs_fints::BoxFuture<'a, std::result::Result<Vec<u8>, rs_fints::TransportError>>
+        {
+            let resp = self.0.clone();
+            Box::pin(async move { Ok(resp) })
+        }
+    }
+
+    let canary_bad_code = "CANARY_BAD_CODE_4477";
+    let malformed_inner = format!("HIRMG:2:2+{canary_bad_code}::Malformed return code.'");
+    let mut malformed_wire = format!(
+        "HNHBK:1:3+000000000000+300+0+1'HNVSD:999:1+@{}@{}'HNHBS:3:1+1'",
+        malformed_inner.len(),
+        malformed_inner
+    )
+    .into_bytes();
+    let wire_len = format!("{:012}", malformed_wire.len());
+    malformed_wire[10..22].copy_from_slice(wire_len.as_bytes());
+
+    let bad_code_client = BankClient::builder(
+        ProductId::new("DUMMYPROD123").unwrap(),
+        ProductVersion::new("0.1").unwrap(),
+        BankConfig::new(
+            Blz::new("10000000").unwrap(),
+            "https://dummy-bank.invalid/fints",
+        )
+        .unwrap(),
+    )
+    .with_transport(Arc::new(RawResponseTransport(malformed_wire)) as Arc<dyn Transport>)
+    .build()
+    .unwrap();
+
+    let bad_code_err = synchronise(&bad_code_client, &creds_a, &state_a)
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_code_err, FinTSError::InvalidResponse(_)));
+    let expected_code_len = format!("(len {})", canary_bad_code.len());
+    for surface in [format!("{bad_code_err}"), format!("{bad_code_err:?}")] {
+        assert!(
+            !surface.contains(canary_bad_code),
+            "malformed HIRMG return code canary leaked: {surface}"
+        );
+        assert!(
+            surface.contains(&expected_code_len),
+            "expected '{expected_code_len}' in InvalidResponse: {surface}"
+        );
+    }
+
+    // 6. Direct CodecError::InvalidField Debug redaction (`<redacted len=N>`) on decode_hiupd.
+    #[cfg(feature = "tooling")]
+    {
+        use rs_fints::segments::CodecError;
+        use rs_fints::segments::params::decode_hiupd;
+        use rs_fints::wire::{Element, RawSegment};
+
+        let bad_hiupd = RawSegment::new(
+            "HIUPD",
+            5,
+            6,
+            vec![
+                Element::group(vec![
+                    Element::text("0000012345"),
+                    Element::text("00"),
+                    Element::text("280"),
+                    Element::text("10000000"),
+                ]),
+                Element::text(canary_bad_iban),
+                Element::text("cust1"),
+            ],
+        );
+        let codec_err = decode_hiupd(&bad_hiupd).unwrap_err();
+        assert!(matches!(
+            codec_err,
+            CodecError::InvalidField { field: "iban", .. }
+        ));
+        let codec_display = format!("{codec_err}");
+        let codec_debug = format!("{codec_err:?}");
+        let expected_redacted = format!("<redacted len={}>", canary_bad_iban.len());
+        for surface in [&codec_display, &codec_debug] {
+            assert!(
+                !surface.contains(canary_bad_iban),
+                "malformed HIUPD IBAN canary leaked in CodecError: {surface}"
+            );
+        }
+        assert!(
+            codec_debug.contains(&expected_redacted),
+            "expected '{expected_redacted}' in CodecError::InvalidField Debug: {codec_debug}"
         );
     }
 }

@@ -43,15 +43,29 @@ pub enum CodecError {
     },
 
     /// Data element or group component contained an unparseable value.
-    #[error("segment {segment} has invalid value '{value}' for field '{field}'")]
+    #[error("segment {segment} has invalid value for field '{field}'")]
     InvalidField {
         /// Segment code.
         segment: String,
         /// Logical field name.
         field: &'static str,
-        /// Raw offending string value.
+        /// Diagnostic description or redacted placeholder (`<redacted len=N>`) for wire-derived values.
         value: String,
     },
+}
+
+impl CodecError {
+    pub(crate) fn invalid_field_redacted(
+        segment: impl Into<String>,
+        field: &'static str,
+        raw: &str,
+    ) -> Self {
+        Self::InvalidField {
+            segment: segment.into(),
+            field,
+            value: format!("<redacted len={}>", raw.len()),
+        }
+    }
 }
 
 impl From<CodecError> for FinTSError {
@@ -115,11 +129,8 @@ pub fn req_u16(
     field: &'static str,
 ) -> Result<u16, CodecError> {
     let raw = req_str(elems, idx, seg, field)?;
-    raw.parse::<u16>().map_err(|_| CodecError::InvalidField {
-        segment: seg.to_owned(),
-        field,
-        value: raw.to_owned(),
-    })
+    raw.parse::<u16>()
+        .map_err(|_| CodecError::invalid_field_redacted(seg, field, raw))
 }
 
 /// Extract an optional `u16` field at `idx`.
@@ -134,11 +145,7 @@ pub fn opt_u16(
     };
     raw.parse::<u16>()
         .map(Some)
-        .map_err(|_| CodecError::InvalidField {
-            segment: seg.to_owned(),
-            field,
-            value: raw.to_owned(),
-        })
+        .map_err(|_| CodecError::invalid_field_redacted(seg, field, raw))
 }
 
 /// Extract a required `u32` field at `idx`.
@@ -149,11 +156,8 @@ pub fn req_u32(
     field: &'static str,
 ) -> Result<u32, CodecError> {
     let raw = req_str(elems, idx, seg, field)?;
-    raw.parse::<u32>().map_err(|_| CodecError::InvalidField {
-        segment: seg.to_owned(),
-        field,
-        value: raw.to_owned(),
-    })
+    raw.parse::<u32>()
+        .map_err(|_| CodecError::invalid_field_redacted(seg, field, raw))
 }
 
 /// Extract an optional `u32` field at `idx`.
@@ -168,11 +172,7 @@ pub fn opt_u32(
     };
     raw.parse::<u32>()
         .map(Some)
-        .map_err(|_| CodecError::InvalidField {
-            segment: seg.to_owned(),
-            field,
-            value: raw.to_owned(),
-        })
+        .map_err(|_| CodecError::invalid_field_redacted(seg, field, raw))
 }
 
 /// Parse a FinTS boolean flag (`"J"` = `true`, `"N"` = `false`).
@@ -180,11 +180,7 @@ pub fn parse_jn(value: &str, seg: &str, field: &'static str) -> Result<bool, Cod
     match value {
         "J" => Ok(true),
         "N" => Ok(false),
-        other => Err(CodecError::InvalidField {
-            segment: seg.to_owned(),
-            field,
-            value: other.to_owned(),
-        }),
+        other => Err(CodecError::invalid_field_redacted(seg, field, other)),
     }
 }
 

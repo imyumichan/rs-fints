@@ -83,11 +83,8 @@ pub fn decode_hisyn(seg: &RawSegment) -> Result<Hisyn, CodecError> {
     }
 
     let raw_id = req_str(&seg.elements, 0, "HISYN", "system_id")?;
-    let system_id = SystemId::new(raw_id).map_err(|_| CodecError::InvalidField {
-        segment: "HISYN".into(),
-        field: "system_id",
-        value: raw_id.to_owned(),
-    })?;
+    let system_id = SystemId::new(raw_id)
+        .map_err(|_| CodecError::invalid_field_redacted("HISYN", "system_id", raw_id))?;
 
     Ok(Hisyn { system_id })
 }
