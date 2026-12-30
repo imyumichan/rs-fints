@@ -43,7 +43,7 @@ cargo package -p rs-fints --locked
 
 ## Security considerations
 - `TraceMasker` is best effort: manually inspect masked traces (including Base64 payloads and free text like TAN device names) before sharing; never commit `*.json` traces.
-- `Dialog::freeze` / `Dialog::thaw` omits PIN/TAN from `PausedDialog` JSON, but callers must apply authenticated encryption and tenant isolation.
+- `SessionState` and `PausedDialog` JSON omit PIN/TAN, but callers must apply AEAD encryption, tenant isolation, and never deserialize untrusted client-supplied snapshots.
 - Live bank tests require authorization and a caller-supplied DK Product ID; never deliberately test wrong PINs or TANs.
 - Any future write/payment API must stay opt-in and never auto-retry uncertain outcomes.
 

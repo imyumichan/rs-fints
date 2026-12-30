@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Denied `clippy::print_stdout`, `clippy::print_stderr`, and `clippy::dbg_macro` in non-test library code and added `compile_fail` doctests asserting `Pin`, `Tan`, and `Credentials` cannot be serialized/deserialized (and `Credentials` does not implement `Display`).
+- Redacted wire-derived values in `CodecError::InvalidField`, malformed return-code and MT940 `:61:` parse errors, and `3072` user-ID parameters in `ReturnCode` / `Notice` `Debug` output.
+- Hardened session and dialog identity validation across `synchronise`, `open`, `fetch_tan_media`, `PausedDialog::from_json`, and `Dialog::thaw`, and enforced UPD v0 wire exclusion in `SessionState::upd()`, `apply_param_updates`, and `Dialog::thaw`.
+
 ### Fixed
 
 - Aligned library, architecture, troubleshooting, and companion-crate documentation with the implementation (`freeze`/`thaw` resume examples, `HttpTransport` loopback test opt-in, advisory `PausedDialog::expires_at` semantics, and wire encoding descriptions).
