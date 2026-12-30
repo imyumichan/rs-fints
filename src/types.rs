@@ -695,7 +695,23 @@ pub struct Account {
 
 /// User authentication credentials supplied to FinTS operations.
 ///
-/// Redacts `user_id`, `customer_id`, and `pin` in [`fmt::Debug`].
+/// Intentionally does **not** implement `serde::Serialize`, `serde::Deserialize`, or
+/// [`fmt::Display`], and redacts `user_id`, `customer_id`, and `pin` in [`fmt::Debug`].
+///
+/// ```compile_fail,E0277
+/// fn assert_impl<T: serde::Serialize>() {}
+/// assert_impl::<rs_fints::Credentials>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_impl<T: serde::Deserialize<'static>>() {}
+/// assert_impl::<rs_fints::Credentials>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_impl<T: std::fmt::Display>() {}
+/// assert_impl::<rs_fints::Credentials>();
+/// ```
 #[derive(Clone)]
 pub struct Credentials {
     /// Online-banking login identifier (`Benutzerkennung`).

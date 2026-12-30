@@ -31,8 +31,18 @@ use crate::error::{FinTSError, Result};
 
 /// Secret banking PIN wiped from memory on drop.
 ///
-/// `Pin` intentionally does **not** implement `serde::Serialize` and redacts its
-/// contents in both [`fmt::Debug`] and [`fmt::Display`].
+/// `Pin` intentionally does **not** implement `serde::Serialize` or `serde::Deserialize`
+/// and redacts its contents in both [`fmt::Debug`] and [`fmt::Display`].
+///
+/// ```compile_fail,E0277
+/// fn assert_impl<T: serde::Serialize>() {}
+/// assert_impl::<rs_fints::Pin>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_impl<T: serde::Deserialize<'static>>() {}
+/// assert_impl::<rs_fints::Pin>();
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pin(Zeroizing<String>);
 
@@ -67,8 +77,18 @@ impl fmt::Display for Pin {
 
 /// Secret Transaction Authentication Number (TAN) wiped from memory on drop.
 ///
-/// `Tan` intentionally does **not** implement `serde::Serialize` and redacts its
-/// contents in both [`fmt::Debug`] and [`fmt::Display`].
+/// `Tan` intentionally does **not** implement `serde::Serialize` or `serde::Deserialize`
+/// and redacts its contents in both [`fmt::Debug`] and [`fmt::Display`].
+///
+/// ```compile_fail,E0277
+/// fn assert_impl<T: serde::Serialize>() {}
+/// assert_impl::<rs_fints::Tan>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn assert_impl<T: serde::Deserialize<'static>>() {}
+/// assert_impl::<rs_fints::Tan>();
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Tan(Zeroizing<String>);
 
