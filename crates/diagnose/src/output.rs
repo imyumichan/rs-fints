@@ -1942,4 +1942,565 @@ mod tests {
         assert_eq!(err.kind, "serialization_error");
         assert_eq!(err.message, "boom \"quoted\" \\backslash\nnext line");
     }
+
+    #[test]
+    fn error_report_maps_all_fints_error_variants_and_error_categories() {
+        use rs_fints::{TransportError, TransportErrorKind, WireError};
+
+        let category_cases = [
+            (ErrorCategory::WrongPin, "wrong_pin"),
+            (ErrorCategory::AccountLocked, "account_locked"),
+            (ErrorCategory::WrongTan, "wrong_tan"),
+            (ErrorCategory::TanExpired, "tan_expired"),
+            (ErrorCategory::TanAlreadyUsed, "tan_already_used"),
+            (ErrorCategory::InvalidSystemId, "invalid_system_id"),
+            (ErrorCategory::ScaRequired, "sca_required"),
+            (ErrorCategory::Temporary, "temporary"),
+            (ErrorCategory::Unsupported, "unsupported"),
+            (ErrorCategory::OutcomeUnknown, "outcome_unknown"),
+            (ErrorCategory::Other, "other"),
+        ];
+        for (cat, expected) in category_cases {
+            assert_eq!(format_error_category(cat), expected);
+        }
+
+        let primary = ReturnCode {
+            code: "9075".to_owned(),
+            text: "SCA erforderlich".to_owned(),
+            scope: ReturnCodeScope::Message,
+            reference_element: None,
+            parameters: Vec::new(),
+        };
+        let variant_cases: Vec<(FinTSError, &str)> = vec![
+            (
+                FinTSError::Bank(Box::new(BankError {
+                    primary: primary.clone(),
+                    category: ErrorCategory::ScaRequired,
+                    all_codes: vec![primary],
+                })),
+                "bank_error",
+            ),
+            (
+                FinTSError::Transport(TransportError::new(
+                    TransportErrorKind::Timeout,
+                    "timed out",
+                )),
+                "transport_error",
+            ),
+            (FinTSError::InvalidConfig("bad".into()), "invalid_config"),
+            (
+                FinTSError::Wire(WireError::UnexpectedEof("segment")),
+                "wire_error",
+            ),
+            (
+                FinTSError::InvalidResponse("missing HIRMG".into()),
+                "invalid_response",
+            ),
+            (FinTSError::Codec("bad seg".into()), "codec_error"),
+            (FinTSError::NoBpd, "no_bpd"),
+            (
+                FinTSError::VersionMismatch {
+                    order: OrderKind::Balance,
+                    offered: vec![4],
+                    implemented: vec![5, 6, 7],
+                },
+                "version_mismatch",
+            ),
+            (FinTSError::StateFormat("bad json".into()), "state_format"),
+            (
+                FinTSError::ThawMismatch("blz mismatch".into()),
+                "thaw_mismatch",
+            ),
+            (
+                FinTSError::DecoupledMaxPolls { max_polls: 10 },
+                "decoupled_max_polls",
+            ),
+            (
+                FinTSError::UnsupportedOperation("nope".into()),
+                "unsupported_operation",
+            ),
+            (FinTSError::InvalidState("ended".into()), "invalid_state"),
+            (
+                FinTSError::Addressing("missing iban".into()),
+                "addressing_error",
+            ),
+            (FinTSError::Parse("invalid xml".into()), "parse_error"),
+            (FinTSError::PaginationCycle, "pagination_cycle"),
+            (
+                FinTSError::PaginationLimitExceeded { max_pages: 5 },
+                "pagination_limit_exceeded",
+            ),
+            (
+                FinTSError::ReadOnlyViolation {
+                    segment: "HKCCS".into(),
+                },
+                "read_only_violation",
+            ),
+        ];
+
+        for (err, expected_kind) in variant_cases {
+            let report = ErrorReport::from_fints_error(&err);
+            assert_eq!(report.kind, expected_kind);
+            assert!(!report.message.is_empty());
+            if expected_kind == "bank_error" {
+                assert_eq!(report.category.as_deref(), Some("sca_required"));
+                assert_eq!(report.primary_code.as_deref(), Some("9075"));
+                assert_eq!(report.return_codes.len(), 1);
+            } else {
+                assert!(report.category.is_none());
+                assert!(report.primary_code.is_none());
+                assert!(report.return_codes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn action_required_report_from_challenge_covers_flicker_and_raw_hhduc() {
+        use rs_fints::TaskReference;
+
+        let flicker_code = "0F8105123456041234";
+        let flicker_challenge = TanChallenge {
+            task_reference: TaskReference::new("REF-FLICKER").unwrap(),
+            challenge_text: Some("Hold reader".to_owned()),
+            challenge_markup: false,
+            media: Some(TanMedia::Flicker(flicker_code.to_owned())),
+            raw_hhduc: Some(flicker_code.as_bytes().to_vec()),
+            decoupled: false,
+            not_before: None,
+            auto_polling_allowed: None,
+            valid_until: None,
+            polls_remaining: None,
+            rejected: None,
+        };
+        let flicker_rep = ActionRequiredReport::from_challenge(&flicker_challenge, "enter TAN");
+        assert_eq!(flicker_rep.kind, "manual_tan");
+        assert_eq!(flicker_rep.media_kind.as_deref(), Some("flicker"));
+        assert!(flicker_rep.media_mime_type.is_none());
+        assert_eq!(flicker_rep.media_bytes_len, Some(flicker_code.len()));
+
+        let raw_challenge = TanChallenge {
+            task_reference: TaskReference::new("REF-RAW").unwrap(),
+            challenge_text: None,
+            challenge_markup: true,
+            media: None,
+            raw_hhduc: Some(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01]),
+            decoupled: true,
+            not_before: None,
+            auto_polling_allowed: Some(false),
+            valid_until: None,
+            polls_remaining: Some(3),
+            rejected: None,
+        };
+        let raw_rep = ActionRequiredReport::from_challenge(&raw_challenge, "approve in app");
+        assert_eq!(raw_rep.kind, "decoupled_approval");
+        assert!(raw_rep.decoupled);
+        assert_eq!(raw_rep.media_kind.as_deref(), Some("raw_hhduc"));
+        assert!(raw_rep.media_mime_type.is_none());
+        assert_eq!(raw_rep.media_bytes_len, Some(5));
+        assert_eq!(raw_rep.auto_polling_allowed, Some(false));
+        assert_eq!(raw_rep.polls_remaining, Some(3));
+    }
+
+    #[test]
+    fn profile_report_maps_append_rule_camt_booking_id_and_tan_override_always() {
+        const CUSTOM_PROFILE: BankProfile = BankProfile {
+            id: "custom-test",
+            maturity: ProfileMaturity::Provisional,
+            init_mode: InitMode::Standard,
+            user_id_rule: UserIdRule::Append001If9Or10Digits,
+            tan_overrides: &[
+                ("HKSAL", TanOverride::Always),
+                ("HKIDN", TanOverride::Never),
+            ],
+            booking_id_source: BookingIdSource::CamtEntryAcctSvcrRef,
+        };
+
+        let report = ProfileReport::from_profile(&CUSTOM_PROFILE);
+        assert_eq!(report.id, "custom-test");
+        assert_eq!(report.maturity, "provisional");
+        assert_eq!(report.init_mode, "standard");
+        assert!(report.direct_pin_only_sec_func.is_none());
+        assert_eq!(report.user_id_rule, "append_001_if_9_or_10_digits");
+        assert_eq!(report.booking_id_source, "camt_entry_acct_svcr_ref");
+        assert_eq!(
+            report.tan_overrides,
+            vec![
+                TanOverrideReport {
+                    order_code: "HKSAL".to_owned(),
+                    policy: "always".to_owned(),
+                },
+                TanOverrideReport {
+                    order_code: "HKIDN".to_owned(),
+                    policy: "never".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn capability_matrix_from_bpd_records_and_deduplicates_unparsed_segments() {
+        let wire = concat!(
+            "HIBPA:4:3+42+280:12030000+Test Bank+10+1:2+220:300+1000+60+600'",
+            "HIXXX:5:1+custom+one'",
+            "HIXXX:6:1+custom+dup'",
+            "HIYYY:7:2+other'"
+        );
+        let segs = rs_fints::wire::tokenize(wire.as_bytes()).unwrap();
+        let bpd = Bpd::from_segments(&segs).unwrap().unwrap();
+
+        let matrix = CapabilityMatrix::from_bpd(&bpd, &[]);
+        assert_eq!(
+            matrix.unparsed_bpd_segments,
+            vec!["HIXXX:1".to_owned(), "HIYYY:2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn mask_account_number_and_format_account_label_cover_short_national_and_unknown_fallbacks() {
+        use rs_fints::{AccountKey, Blz};
+
+        assert_eq!(mask_account_number_display(""), "****");
+        assert_eq!(mask_account_number_display("1234"), "****");
+        assert_eq!(mask_account_number_display("  99 "), "****");
+        assert_eq!(mask_account_number_display("0012345678"), "****5678");
+
+        let blz = Blz::new("12030000").unwrap();
+        let key = AccountKey::national(blz.clone(), "0012345678", None).unwrap();
+        let make_account = |blz: Option<Blz>, num: Option<&str>, sub: Option<&str>| Account {
+            key: key.clone(),
+            iban: None,
+            bic: None,
+            blz,
+            account_number: num.map(str::to_owned),
+            subaccount: sub.map(str::to_owned),
+            currency: None,
+            owner_name: None,
+            product_name: None,
+            capabilities: AccountCapabilities::default(),
+        };
+
+        // BLZ + account_number (no IBAN), with subaccount
+        let blz_and_num = make_account(Some(blz), Some("0012345678"), Some("01"));
+        assert_eq!(format_account_label(&blz_and_num), "12030000/0012345678:01");
+
+        // National account_number only (no IBAN, no BLZ), empty subaccount omitted
+        let num_only = make_account(None, Some("0012345678"), Some(""));
+        assert_eq!(format_account_label(&num_only), "0012345678");
+
+        // Unknown fallback (no IBAN, no BLZ, no account_number)
+        let unknown = make_account(None, None, None);
+        assert_eq!(format_account_label(&unknown), "unknown-account");
+    }
+
+    #[test]
+    fn render_text_diagnose_covers_unset_unassigned_none_reasons_and_errors() {
+        let mut report = sample_diagnose_report(Vec::new(), Vec::new());
+        report.bank_name = None;
+        report.session.has_user_id = false;
+        report.session.has_system_id = false;
+        report.session.allowed_security_functions.clear();
+        report.session.selected_tan_method = None;
+        report.session.selected_tan_medium = None;
+        report.tan_media_discovery = Some(TanMediaDiscoveryReport {
+            status: "error".to_owned(),
+            reason: Some("probe skipped".to_owned()),
+            media: Vec::new(),
+            error: Some(ErrorReport::simple("bank_error", "HKTAB failed")),
+        });
+        report.dialog_open = Some(DialogOpenSummary {
+            status: "error".to_owned(),
+            reason: Some("open skipped".to_owned()),
+            account_count: 0,
+            accounts: Vec::new(),
+            notices: Vec::new(),
+            error: Some(ErrorReport::simple("bank_error", "HKIDN failed")),
+        });
+
+        let mut env = CliEnvelope::new("diagnose", OutputStatus::Error);
+        env.data = Some(report);
+        let rendered = render_text_diagnose(&env);
+
+        assert!(rendered.contains("Bank:          (unknown)"));
+        assert!(rendered.contains("user_id=unset system_id=unassigned"));
+        assert!(rendered.contains("3920 Allowed:  (none)"));
+        assert!(rendered.contains("  Reason: probe skipped\n"));
+        assert!(rendered.contains("  Error: HKTAB failed\n"));
+        assert!(rendered.contains("  Reason: open skipped\n"));
+        assert!(rendered.contains("  Error: HKIDN failed\n"));
+    }
+
+    #[test]
+    fn render_text_accounts_handles_empty_account_list() {
+        let mut env = CliEnvelope::new("accounts", OutputStatus::Ok);
+        env.data = Some(AccountsReport {
+            blz: "12030000".to_owned(),
+            sepa_enriched: false,
+            accounts: Vec::new(),
+            notices: Vec::new(),
+            sepa_error: None,
+        });
+
+        let rendered = render_text_accounts(&env);
+        assert!(rendered.contains("Accounts for BLZ 12030000 (SEPA enriched: false)"));
+        assert!(rendered.contains("(no accounts discovered)\n"));
+    }
+
+    #[test]
+    fn render_text_balance_covers_missing_optional_fields_error_row_and_empty_row() {
+        use jiff::civil::Date;
+        use rs_fints::{AccountKey, BalanceEntry, Blz, Currency, Money};
+
+        let money: Money = serde_json::from_str(r#"{"amount":"250.00","currency":"EUR"}"#).unwrap();
+        let bal = AccountBalance {
+            account_key: AccountKey::national(Blz::new("12030000").unwrap(), "123456", None)
+                .unwrap(),
+            product_name: Some("Giro".to_owned()),
+            currency: Currency::new("EUR").unwrap(),
+            booked: BalanceEntry {
+                money,
+                date: Date::constant(2026, 3, 15),
+                time: None,
+            },
+            pending: None,
+            credit_line: None,
+            available: None,
+        };
+
+        let mut env = CliEnvelope::new("balance", OutputStatus::Partial);
+        env.data = Some(BalanceReport {
+            blz: "12030000".to_owned(),
+            results: vec![
+                AccountBalanceItem {
+                    account_label: "ACCT-OK".to_owned(),
+                    iban: None,
+                    account_number: Some("123456".to_owned()),
+                    subaccount: None,
+                    product_name: Some("Giro".to_owned()),
+                    balance: Some(bal),
+                    notices: Vec::new(),
+                    error: None,
+                },
+                AccountBalanceItem {
+                    account_label: "ACCT-ERR".to_owned(),
+                    iban: None,
+                    account_number: None,
+                    subaccount: None,
+                    product_name: None,
+                    balance: None,
+                    notices: Vec::new(),
+                    error: Some(ErrorReport::simple("bank_error", "9210 denied")),
+                },
+                AccountBalanceItem {
+                    account_label: "ACCT-NONE".to_owned(),
+                    iban: None,
+                    account_number: None,
+                    subaccount: None,
+                    product_name: None,
+                    balance: None,
+                    notices: Vec::new(),
+                    error: None,
+                },
+            ],
+        });
+
+        let rendered = render_text_balance(&env);
+        assert!(rendered.contains("ACCT-OK"));
+        assert!(rendered.contains("250.00 EUR"));
+        assert!(rendered.contains("ACCT-ERR"));
+        assert!(rendered.contains("ERROR: 9210 denied"));
+        assert!(rendered.contains("ACCT-NONE"));
+        let none_line = rendered
+            .lines()
+            .find(|l| l.starts_with("ACCT-NONE"))
+            .unwrap();
+        assert!(!none_line.contains("ERROR:"));
+        assert!(!none_line.contains("ok"));
+    }
+
+    #[test]
+    fn render_text_fetch_covers_partial_failure_error_row_empty_txns_and_statuses() {
+        use jiff::civil::Date;
+        use rs_fints::{Counterparty, Currency, Money};
+
+        let m: Money = serde_json::from_str(r#"{"amount":"-12.50","currency":"EUR"}"#).unwrap();
+        let make_tx =
+            |status: TransactionStatus, party: Option<&str>, remit: Option<&str>| Transaction {
+                booking_date: None,
+                value_date: Some(Date::constant(2026, 3, 14)),
+                report_date_fallback: None,
+                amount: m.amount,
+                currency: Some(Currency::new("EUR").unwrap()),
+                status,
+                reversal: false,
+                counterparty: party.map(|name| Counterparty {
+                    name: Some(name.to_owned()),
+                    iban: None,
+                    bic: None,
+                    account_number: None,
+                    blz: None,
+                }),
+                remittance: remit.map(str::to_owned),
+                posting_text: None,
+                bank_reference: None,
+                booking_id: None,
+                end_to_end_id: None,
+                mandate_id: None,
+                creditor_id: None,
+                debtor_id: None,
+                purpose_code: None,
+                gvc: None,
+                prima_nota: None,
+                original_amount: None,
+                fees: None,
+                batch_details: Vec::new(),
+            };
+
+        let mut env = CliEnvelope::new("fetch", OutputStatus::Partial);
+        env.data = Some(FetchReport {
+            blz: "12030000".to_owned(),
+            date_range: DateRangeSummary {
+                from: None,
+                to: None,
+            },
+            results: vec![
+                AccountFetchItem {
+                    account_label: "ACCT-PARTIAL".to_owned(),
+                    iban: None,
+                    account_number: None,
+                    subaccount: None,
+                    completeness: Some(FetchCompleteness::PartialFailure {
+                        pages_fetched: 2,
+                        error: "9010 timeout".to_owned(),
+                    }),
+                    transaction_count: 3,
+                    raw_document_count: 1,
+                    transactions: vec![
+                        make_tx(TransactionStatus::Pending, Some("Card Shop"), Some("Auth")),
+                        make_tx(TransactionStatus::Info, None, Some("Statement note")),
+                        make_tx(
+                            TransactionStatus::Unknown("PDNG_EXT".to_owned()),
+                            Some("Bank"),
+                            None,
+                        ),
+                    ],
+                    raw_documents: None,
+                    notices: Vec::new(),
+                    error: None,
+                },
+                AccountFetchItem {
+                    account_label: "ACCT-ERR".to_owned(),
+                    iban: None,
+                    account_number: None,
+                    subaccount: None,
+                    completeness: None,
+                    transaction_count: 0,
+                    raw_document_count: 0,
+                    transactions: Vec::new(),
+                    raw_documents: None,
+                    notices: Vec::new(),
+                    error: Some(ErrorReport::simple("bank_error", "9210 forbidden")),
+                },
+                AccountFetchItem {
+                    account_label: "ACCT-EMPTY".to_owned(),
+                    iban: None,
+                    account_number: None,
+                    subaccount: None,
+                    completeness: Some(FetchCompleteness::Complete),
+                    transaction_count: 0,
+                    raw_document_count: 0,
+                    transactions: Vec::new(),
+                    raw_documents: None,
+                    notices: Vec::new(),
+                    error: None,
+                },
+            ],
+        });
+
+        let rendered = render_text_fetch(&env);
+        assert!(rendered.contains("partial_failure (pages=2: 9010 timeout)"));
+        assert!(rendered.contains("pending"));
+        assert!(rendered.contains("info"));
+        assert!(rendered.contains("PDNG_EXT"));
+        assert!(rendered.contains("Account: ACCT-ERR | completeness: error | transactions: 0"));
+        assert!(rendered.contains("  Error: 9210 forbidden\n"));
+        assert!(rendered.contains("  (no transactions)\n"));
+    }
+
+    #[test]
+    fn append_envelope_footer_and_formatting_helpers_handle_edge_cases() {
+        let action = ActionRequiredReport {
+            kind: "manual_tan".to_owned(),
+            task_reference: "TASK-42".to_owned(),
+            decoupled: false,
+            challenge_text: Some("Enter 6-digit TAN".to_owned()),
+            challenge_markup: false,
+            media_kind: None,
+            media_mime_type: None,
+            media_bytes_len: None,
+            not_before: None,
+            auto_polling_allowed: None,
+            valid_until: None,
+            polls_remaining: None,
+            rejected: Some(TanRejectionReport {
+                code: "9941".to_owned(),
+                text: "TAN falsch".to_owned(),
+                attempts_left: Some(2),
+            }),
+            hint: "supply FINTS_TAN".to_owned(),
+        };
+        let err = ErrorReport {
+            kind: "bank_error".to_owned(),
+            message: "failed".to_owned(),
+            category: Some("other".to_owned()),
+            primary_code: Some("9010".to_owned()),
+            return_codes: vec![ReturnCodeSummary {
+                code: "9010".to_owned(),
+                text: "Processing error".to_owned(),
+                parameters: Vec::new(),
+            }],
+        };
+
+        let mut out = String::from("Header\n");
+        append_envelope_footer(&mut out, Some(&action), Some(&err), Some("/tmp/trace.json"));
+        assert!(out.contains("Action Required (manual_tan): task_ref=TASK-42\n"));
+        assert!(out.contains("  Challenge: Enter 6-digit TAN\n"));
+        assert!(out.contains("  Rejected:  9941 TAN falsch\n"));
+        assert!(out.contains("  Hint:      supply FINTS_TAN\n"));
+        assert!(out.contains("Error [bank_error]: failed\n"));
+        assert!(out.contains("  - 9010 Processing error\n"));
+        assert!(out.contains("Masked trace written to: /tmp/trace.json\n"));
+
+        // format_u16_list
+        assert_eq!(format_u16_list(&[]), "-");
+        assert_eq!(format_u16_list(&[5, 6, 7]), "5,6,7");
+
+        // format_caps (empty & partial)
+        assert_eq!(format_caps(&AccountCapabilities::default()), "-");
+        assert_eq!(
+            format_caps(&AccountCapabilities {
+                balance: true,
+                camt: false,
+                mt940: true,
+                days_stored: None,
+            }),
+            "balance,mt940"
+        );
+        assert_eq!(
+            format_caps(&AccountCapabilities {
+                balance: false,
+                camt: true,
+                mt940: false,
+                days_stored: Some(90),
+            }),
+            "camt"
+        );
+
+        // truncate_cell (newlines/tabs & ellipsis)
+        assert_eq!(
+            truncate_cell("line1\nline2\r\tline3", 30),
+            "line1 line2  line3"
+        );
+        assert_eq!(truncate_cell("abcdefghij", 7), "abcd...");
+        assert_eq!(truncate_cell("exact", 5), "exact");
+    }
 }

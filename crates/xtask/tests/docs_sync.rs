@@ -390,3 +390,67 @@ fn doc_check_no_removed_profile_identifiers_in_docs() {
         hits.join("\n")
     );
 }
+
+#[test]
+fn xtask_cli_help_flags_exit_zero_with_usage() {
+    for flag in ["--help", "-h"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg(flag)
+            .output()
+            .expect("xtask binary must execute");
+        assert!(
+            output.status.success(),
+            "expected exit 0 for `xtask {flag}`, got {:?}",
+            output.status
+        );
+        let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+        assert!(
+            stdout.contains("Usage: cargo xtask <TASK>"),
+            "expected usage header for {flag}, got: {stdout}"
+        );
+        assert!(
+            stdout.contains("update-docs"),
+            "expected update-docs in usage for {flag}, got: {stdout}"
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "expected empty stderr for {flag}, got: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn xtask_cli_missing_and_unknown_tasks_exit_nonzero_with_error_and_usage() {
+    let cases: &[(&[&str], &str)] = &[
+        (&[], "missing task name"),
+        (&["nonexistent-task"], "unknown task 'nonexistent-task'"),
+        (&["--help", "extra"], "unexpected extra argument 'extra'"),
+    ];
+
+    for &(cli_args, expected_err) in cases {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(cli_args)
+            .output()
+            .expect("xtask binary must execute");
+        assert!(
+            !output.status.success(),
+            "expected non-zero exit for args {cli_args:?}, got {:?}",
+            output.status
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "expected empty stdout on error for args {cli_args:?}, got: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8(output.stderr).expect("stderr must be UTF-8");
+        assert!(
+            stderr.contains(expected_err),
+            "expected stderr for {cli_args:?} to contain '{expected_err}', got: {stderr}"
+        );
+        assert!(
+            stderr.contains("Usage: cargo xtask <TASK>"),
+            "expected stderr for {cli_args:?} to include usage, got: {stderr}"
+        );
+    }
+}

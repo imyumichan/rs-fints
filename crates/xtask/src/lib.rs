@@ -304,4 +304,123 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new(test_name: &str) -> Self {
+            let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rs-fints-xtask-{test_name}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn run_update_docs_refreshes_stale_files_is_idempotent_and_is_all_or_nothing() {
+        // 1. Stale files are updated and a second run is an idempotent no-op.
+        let dir = TestTempDir::new("run-update-docs-ok");
+        let troubleshooting = dir.path().join("docs/troubleshooting.md");
+        let diagnose_readme = dir.path().join("crates/diagnose/README.md");
+        fs::create_dir_all(troubleshooting.parent().unwrap()).unwrap();
+        fs::create_dir_all(diagnose_readme.parent().unwrap()).unwrap();
+
+        let stale_profiles =
+            format!("Intro\n{PROFILES_START_MARKER}stale profiles{PROFILES_END_MARKER}\nOutro\n");
+        let stale_help =
+            format!("Header\n{README_HELP_START_MARKER}stale help{README_HELP_END_MARKER}\nEnd\n");
+        fs::write(&troubleshooting, &stale_profiles).unwrap();
+        fs::write(&diagnose_readme, &stale_help).unwrap();
+
+        run_update_docs(dir.path()).unwrap();
+
+        let updated_profiles = fs::read_to_string(&troubleshooting).unwrap();
+        let updated_help = fs::read_to_string(&diagnose_readme).unwrap();
+        assert!(updated_profiles.contains(&render_profiles_table(BUILTIN_PROFILES)));
+        assert!(!updated_profiles.contains("stale profiles"));
+        assert!(updated_help.contains(fints_diagnose::usage_text().trim_end_matches('\n')));
+        assert!(!updated_help.contains("stale help"));
+
+        // Second run must leave files byte-for-byte identical.
+        run_update_docs(dir.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&troubleshooting).unwrap(),
+            updated_profiles
+        );
+        assert_eq!(fs::read_to_string(&diagnose_readme).unwrap(), updated_help);
+
+        // 2. Malformed marker in second file leaves first stale file completely unmodified.
+        let err_dir = TestTempDir::new("run-update-docs-atomic");
+        let err_troubleshooting = err_dir.path().join("docs/troubleshooting.md");
+        let err_readme = err_dir.path().join("crates/diagnose/README.md");
+        fs::create_dir_all(err_troubleshooting.parent().unwrap()).unwrap();
+        fs::create_dir_all(err_readme.parent().unwrap()).unwrap();
+        fs::write(&err_troubleshooting, &stale_profiles).unwrap();
+        fs::write(&err_readme, "missing help markers entirely\n").unwrap();
+
+        assert!(run_update_docs(err_dir.path()).is_err());
+        assert_eq!(
+            fs::read_to_string(&err_troubleshooting).unwrap(),
+            stale_profiles,
+            "first file must remain unmodified when second file fails marker validation"
+        );
+    }
+
+    #[test]
+    fn prepare_file_update_distinguishes_changed_unchanged_and_missing_files() {
+        let dir = TestTempDir::new("prepare-file-update");
+        let path = dir.path().join("sample.md");
+        fs::write(&path, "hello").unwrap();
+
+        let changed = prepare_file_update(&path, |_| Ok("world".to_owned())).unwrap();
+        assert_eq!(changed.as_deref(), Some("world"));
+
+        let unchanged = prepare_file_update(&path, |orig| Ok(orig.to_owned())).unwrap();
+        assert_eq!(unchanged, None);
+
+        let missing = dir.path().join("does-not-exist.md");
+        assert!(prepare_file_update(&missing, |orig| Ok(orig.to_owned())).is_err());
+    }
+
+    #[test]
+    fn write_file_atomically_errors_on_missing_parent_and_directory_target_without_leftover_tmp() {
+        let dir = TestTempDir::new("write-atomic-errors");
+
+        // Missing parent directory
+        let missing_parent_target = dir.path().join("no-such-parent").join("file.md");
+        assert!(write_file_atomically(&missing_parent_target, b"data").is_err());
+
+        // Target path is an existing directory -> rename fails and cleans up temp file
+        let target_dir = dir.path().join("target-is-a-dir");
+        fs::create_dir(&target_dir).unwrap();
+        assert!(write_file_atomically(&target_dir, b"data").is_err());
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("target-is-a-dir")],
+            "no leftover temp files should remain after failed atomic write"
+        );
+    }
 }

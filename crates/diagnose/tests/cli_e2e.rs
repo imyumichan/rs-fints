@@ -3007,34 +3007,12 @@ async fn fetch_multi_account_partial_failure_preserves_succeeded_account_transac
         "DE12500105170648489890",
         "Multi-Account Book",
     );
-    let mut cfg = DummyBankConfig::default().with_camt_pages(vec![TestCamtPage {
+    let cfg = two_account_config().with_camt_pages(vec![TestCamtPage {
         expected_touchdown: None,
         booked_xmls: vec![acct1_xml],
         next_touchdown: None,
         ..Default::default()
     }]);
-    cfg.accounts = vec![
-        TestAccountFixture {
-            account_number: "0012345678".into(),
-            subaccount: Some("00".into()),
-            blz: "12030000".into(),
-            iban: "DE89370400440532013000".into(),
-            currency: "EUR".into(),
-            owner_name: "Alice".into(),
-            product_name: "Girokonto".into(),
-            allowed_orders: vec!["HKSAL".into(), "HKCAZ".into()],
-        },
-        TestAccountFixture {
-            account_number: "0000202051".into(),
-            subaccount: None,
-            blz: "12030000".into(),
-            iban: "DE02120300000000202051".into(),
-            currency: "EUR".into(),
-            owner_name: "Alice".into(),
-            product_name: "Tagesgeld".into(),
-            allowed_orders: vec!["HKSAL".into(), "HKCAZ".into()],
-        },
-    ];
 
     let inner_bank = Arc::new(DummyBank::new(cfg));
     let hkcaz_count = Arc::new(AtomicUsize::new(0));
@@ -3329,5 +3307,730 @@ async fn without_http_feature_omitting_replay_returns_invalid_config() {
         err.message.contains("--replay"),
         "expected error message to instruct passing --replay, got: {}",
         err.message
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Focused runner/subcommand error & edge-case tests
+// ---------------------------------------------------------------------------
+
+fn request_has_hktan_process(req: &[u8], process: &str) -> bool {
+    let outer = tokenize(req).unwrap();
+    outer
+        .iter()
+        .find(|s| s.code == "HNVSD")
+        .and_then(|s| s.element(0))
+        .and_then(Element::as_binary)
+        .and_then(|b| tokenize(b).ok())
+        .is_some_and(|inner| {
+            inner.iter().any(|seg| {
+                seg.code == "HKTAN" && seg.element(0).and_then(Element::as_text) == Some(process)
+            })
+        })
+}
+
+fn manual_tan(expected: &str, challenge: &str, max_attempts: u32) -> LoginScaMode {
+    LoginScaMode::ManualTan {
+        expected_tan: expected.into(),
+        challenge_text: challenge.into(),
+        hhduc: None,
+        max_wrong_attempts: max_attempts,
+    }
+}
+
+fn two_account_config() -> DummyBankConfig {
+    DummyBankConfig {
+        accounts: vec![
+            TestAccountFixture {
+                account_number: "0012345678".into(),
+                subaccount: Some("00".into()),
+                blz: "12030000".into(),
+                iban: "DE89370400440532013000".into(),
+                currency: "EUR".into(),
+                owner_name: "Alice".into(),
+                product_name: "Girokonto".into(),
+                allowed_orders: vec!["HKSAL".into(), "HKCAZ".into()],
+            },
+            TestAccountFixture {
+                account_number: "0000202051".into(),
+                subaccount: None,
+                blz: "12030000".into(),
+                iban: "DE02120300000000202051".into(),
+                currency: "EUR".into(),
+                owner_name: "Alice".into(),
+                product_name: "Tagesgeld".into(),
+                allowed_orders: vec!["HKSAL".into(), "HKCAZ".into()],
+            },
+        ],
+        ..DummyBankConfig::default()
+    }
+}
+
+async fn run_json<T: serde::de::DeserializeOwned>(
+    extra_args: &[&str],
+    transport: Arc<dyn Transport>,
+    prompt: &mut MockPrompt,
+) -> (CliExitCode, CliEnvelope<T>) {
+    let mut full_args = Vec::with_capacity(extra_args.len() + 1);
+    full_args.push("--json");
+    full_args.extend_from_slice(extra_args);
+    let env = env_from(&[("FINTS_PIN", "12345")]);
+    let sleeper = RecordingSleeper::default();
+    let out = run_with_env(
+        &base_cli_args(&full_args),
+        &env,
+        Some(transport),
+        prompt,
+        &sleeper,
+    )
+    .await;
+    let parsed = serde_json::from_str(&out.stdout)
+        .unwrap_or_else(|e| panic!("failed to parse JSON output ({e}): {}", out.stdout));
+    (out.exit_code, parsed)
+}
+
+fn rewrite_bank_error_9210(resp: &[u8], seg_ref: u16, msg: &str) -> Vec<u8> {
+    rewrite_response_inner_segments(resp, |segs| {
+        *segs = vec![
+            RawSegment::new(
+                "HIRMG",
+                2,
+                2,
+                vec![Element::group(vec![
+                    Element::text("9050"),
+                    Element::Empty,
+                    Element::text("Die Nachricht enthält Fehler."),
+                ])],
+            ),
+            RawSegment::new(
+                "HIRMS",
+                3,
+                2,
+                vec![Element::group(vec![
+                    Element::text("9210"),
+                    Element::Empty,
+                    Element::text(msg),
+                ])],
+            )
+            .with_reference(seg_ref),
+        ];
+    })
+}
+
+fn rewrite_bank_abort_9800(resp: &[u8]) -> Vec<u8> {
+    rewrite_response_inner_segments(resp, |segs| {
+        *segs = vec![RawSegment::new(
+            "HIRMG",
+            2,
+            2,
+            vec![Element::group(vec![
+                Element::text("9800"),
+                Element::Empty,
+                Element::text("Dialog abgebrochen."),
+            ])],
+        )];
+    })
+}
+
+#[tokio::test]
+async fn run_with_env_handles_trace_flush_failure_customer_id_tan_medium_and_format_camt() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Trace flush failure on an otherwise Ok run -> set_error_if_ok upgrades status to Error.
+    let bad_trace_path = tmp.path().join("nonexistent-dir").join("trace.json");
+    let flush_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let mut flush_prompt = MockPrompt::default();
+    let (flush_code, flush_env) = run_json::<DiagnoseReport>(
+        &[
+            "--trace-out",
+            bad_trace_path.to_str().unwrap(),
+            "diagnose",
+            "--sync-only",
+        ],
+        flush_bank.clone(),
+        &mut flush_prompt,
+    )
+    .await;
+    assert_eq!(flush_code, CliExitCode::Error);
+    assert!(flush_bank.all_dialogs_ended());
+    assert!(
+        flush_prompt
+            .notices
+            .iter()
+            .any(|n| n.contains("Failed to write masked trace")),
+        "expected trace write failure notice, got: {:?}",
+        flush_prompt.notices
+    );
+    assert_eq!(flush_env.status, OutputStatus::Error);
+    assert!(flush_env.trace_written.is_none());
+    assert_eq!(flush_env.error.unwrap().kind, "trace_io_error");
+
+    // 2. --customer-id + --tan-medium + --format camt end-to-end
+    let camt_xml = sample_camt_xml(
+        "REF-CAMT-ONLY",
+        "77.00",
+        "DBIT",
+        "CAMT Shop",
+        "DE12500105170648489890",
+        "CAMT Explicit",
+    );
+    let fetch_cfg = DummyBankConfig::default().with_camt_pages(vec![TestCamtPage {
+        booked_xmls: vec![camt_xml],
+        ..Default::default()
+    }]);
+    let fetch_bank = Arc::new(DummyBank::new(fetch_cfg));
+    let mut fetch_prompt = MockPrompt::default();
+    let (fetch_code, fetch_env) = run_json::<FetchReport>(
+        &[
+            "--customer-id",
+            "cust-42",
+            "--tan-medium",
+            "ExplicitPhone",
+            "fetch",
+            "--format",
+            "camt",
+            "--include-raw",
+        ],
+        fetch_bank.clone(),
+        &mut fetch_prompt,
+    )
+    .await;
+    assert_eq!(fetch_code, CliExitCode::Ok);
+    assert!(fetch_bank.all_dialogs_ended());
+    assert!(
+        !fetch_bank
+            .recorded_requests()
+            .iter()
+            .any(|r| r.business_segments.iter().any(|c| c == "HKTAB")),
+        "explicit --tan-medium should skip HKTAB in open_ready_dialog"
+    );
+    let item = &fetch_env.data.unwrap().results[0];
+    assert_eq!(item.transaction_count, 1);
+    assert_eq!(
+        item.raw_documents.as_ref().unwrap()[0].format,
+        StatementFormat::Camt052
+    );
+
+    // 3. --tan-medium preserved in diagnose report
+    let diag_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let mut diag_prompt = MockPrompt::default();
+    let (diag_code, diag_env) = run_json::<DiagnoseReport>(
+        &[
+            "--customer-id",
+            "cust-42",
+            "--tan-medium",
+            "ExplicitPhone",
+            "diagnose",
+        ],
+        diag_bank.clone(),
+        &mut diag_prompt,
+    )
+    .await;
+    assert_eq!(diag_code, CliExitCode::Ok);
+    assert!(diag_bank.all_dialogs_ended());
+    assert_eq!(
+        diag_env
+            .data
+            .unwrap()
+            .session
+            .selected_tan_medium
+            .as_deref(),
+        Some("ExplicitPhone")
+    );
+}
+
+#[tokio::test]
+async fn run_diagnose_covers_sync_error_open_drive_error_and_dialog_end_partial() {
+    let mut prompt = MockPrompt::default();
+
+    // 1. Sync error (HKSYN fails with 9942) -> exit 1, data is None
+    let sync_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_expected_pin("DifferentPin"),
+    ));
+    let (sync_code, sync_env) =
+        run_json::<DiagnoseReport>(&["diagnose", "--sync-only"], sync_bank, &mut prompt).await;
+    assert_eq!(sync_code, CliExitCode::Error);
+    assert_eq!(sync_env.status, OutputStatus::Error);
+    assert!(sync_env.data.is_none());
+    assert_eq!(
+        sync_env.error.unwrap().primary_code.as_deref(),
+        Some("9942")
+    );
+
+    // 2. Open drive_step error (manual TAN rejected fatally after max_wrong_attempts=1) -> exit 1, report retained
+    let open_err_cfg =
+        DummyBankConfig::default().with_login_sca(manual_tan("999999", "Enter TAN", 1));
+    let open_err_bank = Arc::new(DummyBank::new(open_err_cfg));
+    let mut open_err_prompt = MockPrompt::with_tans(&["000000"]);
+    let (open_err_code, open_err_env) = run_json::<DiagnoseReport>(
+        &["--tan-method", "922", "diagnose"],
+        open_err_bank,
+        &mut open_err_prompt,
+    )
+    .await;
+    assert_eq!(open_err_code, CliExitCode::Error);
+    assert_eq!(open_err_env.status, OutputStatus::Error);
+    let open_err_report = open_err_env
+        .data
+        .expect("DiagnoseReport must be retained on drive_step error during open");
+    assert_eq!(open_err_report.dialog_open.unwrap().status, "error");
+    assert_eq!(open_err_env.error.unwrap().kind, "bank_error");
+
+    // 3. dialog.end() failure on normal open -> exit 3 (Partial), report retained
+    let end_inner = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let hkend_seen = Arc::new(AtomicUsize::new(0));
+    let hkend_counter = Arc::clone(&hkend_seen);
+    let end_transport = Arc::new(InterceptTransport {
+        inner: Arc::clone(&end_inner),
+        transform: move |req: &[u8], resp: Vec<u8>| {
+            if extract_request_business_codes(req)
+                .iter()
+                .any(|c| c == "HKEND")
+            {
+                // 0 = sync HKEND, 1 = HKTAB HKEND, 2 = normal open HKEND
+                if hkend_counter.fetch_add(1, Ordering::SeqCst) == 2 {
+                    return b"MALFORMED-HKEND-RESPONSE".to_vec();
+                }
+            }
+            resp
+        },
+    });
+    let (end_code, end_env) =
+        run_json::<DiagnoseReport>(&["diagnose"], end_transport, &mut prompt).await;
+    assert_eq!(end_code, CliExitCode::Partial);
+    assert_eq!(end_env.status, OutputStatus::Partial);
+    assert_eq!(end_env.error.unwrap().kind, "wire_error");
+    assert_eq!(end_env.data.unwrap().dialog_open.unwrap().status, "ok");
+}
+
+#[tokio::test]
+async fn open_ready_dialog_distinguishes_optional_and_required_tan_media_failures() {
+    // 1. Optional TAN media (tan_medium_req == 1) failure -> notice logged, dialog opens cleanly (Ok)
+    let opt_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let opt_transport = Arc::new(InterceptTransport {
+        inner: Arc::clone(&opt_bank),
+        transform: |req: &[u8], resp: Vec<u8>| {
+            let codes = extract_request_business_codes(req);
+            if codes.iter().any(|c| c == "HKSYN") {
+                return rewrite_response_inner_segments(&resp, |segs| {
+                    rewrite_hitans7_921_field(segs, 18, "2", "1");
+                });
+            }
+            if codes.iter().any(|c| c == "HKTAB") {
+                return rewrite_bank_error_9210(&resp, 5, "HKTAB optional error");
+            }
+            resp
+        },
+    });
+    let mut opt_prompt = MockPrompt::default();
+    let (opt_code, _) = run_json::<AccountsReport>(
+        &["--tan-method", "921", "accounts"],
+        opt_transport,
+        &mut opt_prompt,
+    )
+    .await;
+    assert_eq!(opt_code, CliExitCode::Ok);
+    assert!(opt_bank.all_dialogs_ended());
+    assert!(
+        opt_prompt
+            .notices
+            .iter()
+            .any(|n| n.contains("Optional TAN media discovery skipped after error:")),
+        "expected optional TAN media skip notice, got: {:?}",
+        opt_prompt.notices
+    );
+
+    // 2. Required TAN media (tan_medium_req == 2) failure -> Error without opening normal dialog
+    let req_bank = Arc::new(DummyBank::new(DummyBankConfig::default()));
+    let req_transport = Arc::new(InterceptTransport {
+        inner: Arc::clone(&req_bank),
+        transform: |req: &[u8], resp: Vec<u8>| {
+            if extract_request_business_codes(req)
+                .iter()
+                .any(|c| c == "HKTAB")
+            {
+                return rewrite_bank_error_9210(&resp, 5, "HKTAB required error");
+            }
+            resp
+        },
+    });
+    let mut req_prompt = MockPrompt::default();
+    let (req_code, req_env) = run_json::<AccountsReport>(
+        &["--tan-method", "921", "accounts"],
+        req_transport,
+        &mut req_prompt,
+    )
+    .await;
+    assert_eq!(req_code, CliExitCode::Error);
+    assert!(req_bank.all_dialogs_ended());
+    assert_eq!(req_env.status, OutputStatus::Error);
+    assert!(req_env.data.is_none());
+    assert_eq!(req_env.error.unwrap().primary_code.as_deref(), Some("9210"));
+}
+
+#[tokio::test]
+async fn maybe_enrich_sepa_for_jobs_handles_sepa_tan_action_required_and_drive_step_errors() {
+    let mut cfg = DummyBankConfig::default().with_balance(TestBalanceFixture::default());
+    cfg.accounts[0].iban.clear();
+    cfg.hipins_tan_required.push(("HKSPA".into(), true));
+    cfg.hkspa_require_tan = Some(manual_tan("112233", "Approve SEPA lookup", 3));
+
+    // 1. SEPA TAN ActionRequired in --non-interactive for both balance and fetch
+    for subcmd in ["balance", "fetch"] {
+        let bank = Arc::new(DummyBank::new(cfg.clone()));
+        let mut prompt = MockPrompt::default();
+        let (code, parsed) = run_json::<serde_json::Value>(
+            &["--non-interactive", subcmd],
+            bank.clone(),
+            &mut prompt,
+        )
+        .await;
+        assert_eq!(code, CliExitCode::ActionRequired);
+        assert!(bank.all_dialogs_ended());
+        assert_eq!(parsed.status, OutputStatus::ActionRequired);
+        assert_eq!(
+            parsed.action_required.unwrap().challenge_text.as_deref(),
+            Some("Approve SEPA lookup")
+        );
+    }
+
+    // 2. SEPA drive_step non-fatal bank error (9210 on TAN submission) with UPD account -> logs notice & continues
+    let cont_bank = Arc::new(DummyBank::new(cfg.clone()));
+    let cont_transport = Arc::new(InterceptTransport {
+        inner: Arc::clone(&cont_bank),
+        transform: |req: &[u8], resp: Vec<u8>| {
+            if extract_request_business_codes(req)
+                .iter()
+                .any(|c| c == "HKSYN")
+            {
+                return rewrite_response_inner_segments(&resp, |segs| {
+                    segs.retain(|s| !(s.code == "HISALS" && s.version == 7));
+                    for (idx, seg) in segs.iter_mut().enumerate() {
+                        seg.number = (idx as u16) + 2;
+                    }
+                });
+            }
+            if request_has_hktan_process(req, "2") {
+                return rewrite_bank_error_9210(&resp, 3, "HKSPA TAN rejected");
+            }
+            resp
+        },
+    });
+    let mut cont_prompt = MockPrompt::with_tans(&["112233"]);
+    let (cont_code, _) =
+        run_json::<BalanceReport>(&["balance"], cont_transport, &mut cont_prompt).await;
+    assert_eq!(cont_code, CliExitCode::Ok);
+    assert!(cont_bank.all_dialogs_ended());
+    assert!(
+        cont_prompt
+            .notices
+            .iter()
+            .any(|n| n.contains("SEPA account enrichment failed (continuing with UPD accounts):")),
+        "expected SEPA enrichment warning notice, got: {:?}",
+        cont_prompt.notices
+    );
+
+    // 3. SEPA drive_step error when UPD accounts are empty -> Error
+    let mut empty_cfg = cfg;
+    empty_cfg.accounts.clear();
+    let empty_bank = Arc::new(DummyBank::new(empty_cfg));
+    let mut empty_prompt = MockPrompt::default(); // no queued TAN -> prompt_error
+    let (empty_code, empty_env) =
+        run_json::<BalanceReport>(&["balance"], empty_bank.clone(), &mut empty_prompt).await;
+    assert_eq!(empty_code, CliExitCode::Error);
+    assert!(empty_bank.all_dialogs_ended());
+    assert_eq!(empty_env.error.unwrap().kind, "prompt_error");
+}
+
+#[tokio::test]
+async fn run_accounts_covers_open_error_sepa_action_required_and_sepa_error_without_upd_accounts() {
+    let mut prompt = MockPrompt::default();
+
+    // 1. Open error (wrong PIN on sync) -> Error, data is None
+    let open_err_bank = Arc::new(DummyBank::new(
+        DummyBankConfig::default().with_expected_pin("OtherPin"),
+    ));
+    let (open_err_code, open_err_env) =
+        run_json::<AccountsReport>(&["accounts"], open_err_bank, &mut prompt).await;
+    assert_eq!(open_err_code, CliExitCode::Error);
+    assert_eq!(open_err_env.status, OutputStatus::Error);
+    assert!(open_err_env.data.is_none());
+    assert_eq!(
+        open_err_env.error.unwrap().primary_code.as_deref(),
+        Some("9942")
+    );
+
+    // 2. SEPA TAN ActionRequired -> exit 2, HIUPD accounts preserved with sepa_enriched=false
+    let mut sepa_tan_cfg = DummyBankConfig::default();
+    sepa_tan_cfg
+        .hipins_tan_required
+        .push(("HKSPA".into(), true));
+    sepa_tan_cfg.hkspa_require_tan = Some(manual_tan("445566", "TAN for HKSPA", 3));
+    let sepa_tan_bank = Arc::new(DummyBank::new(sepa_tan_cfg));
+    let (sepa_tan_code, sepa_tan_env) = run_json::<AccountsReport>(
+        &["--non-interactive", "accounts"],
+        sepa_tan_bank.clone(),
+        &mut prompt,
+    )
+    .await;
+    assert_eq!(sepa_tan_code, CliExitCode::ActionRequired);
+    assert!(sepa_tan_bank.all_dialogs_ended());
+    assert_eq!(sepa_tan_env.status, OutputStatus::ActionRequired);
+    let sepa_tan_data = sepa_tan_env.data.unwrap();
+    assert!(!sepa_tan_data.sepa_enriched);
+    assert_eq!(sepa_tan_data.accounts.len(), 1);
+    assert_eq!(
+        sepa_tan_env
+            .action_required
+            .unwrap()
+            .challenge_text
+            .as_deref(),
+        Some("TAN for HKSPA")
+    );
+
+    // 3. SEPA error when HIUPD returned 0 accounts -> Error (not Partial)
+    let mut empty_upd_cfg = DummyBankConfig::default();
+    empty_upd_cfg.accounts.clear();
+    let empty_inner = Arc::new(DummyBank::new(empty_upd_cfg));
+    let empty_transport = Arc::new(InterceptTransport {
+        inner: Arc::clone(&empty_inner),
+        transform: |req: &[u8], resp: Vec<u8>| {
+            if extract_request_business_codes(req)
+                .iter()
+                .any(|c| c == "HKSPA")
+            {
+                return rewrite_bank_error_9210(&resp, 3, "HKSPA rejected");
+            }
+            resp
+        },
+    });
+    let (empty_code, empty_env) =
+        run_json::<AccountsReport>(&["accounts"], empty_transport, &mut prompt).await;
+    assert_eq!(empty_code, CliExitCode::Error);
+    assert!(empty_inner.all_dialogs_ended());
+    assert_eq!(empty_env.status, OutputStatus::Error);
+    assert_eq!(
+        empty_env.error.as_ref().unwrap().primary_code.as_deref(),
+        Some("9210")
+    );
+    let empty_data = empty_env.data.unwrap();
+    assert!(empty_data.accounts.is_empty());
+    assert_eq!(
+        empty_data.sepa_error.unwrap().primary_code.as_deref(),
+        Some("9210")
+    );
+}
+
+#[tokio::test]
+async fn run_balance_and_fetch_cover_action_required_all_failed_dialog_ended_and_no_capable_accounts()
+ {
+    let mut prompt = MockPrompt::default();
+
+    // 1. ActionRequired at open for both balance and fetch
+    let open_sca_cfg =
+        DummyBankConfig::default().with_login_sca(manual_tan("123456", "Login TAN", 3));
+    for subcmd in ["balance", "fetch"] {
+        let bank = Arc::new(DummyBank::new(open_sca_cfg.clone()));
+        let (code, parsed) = run_json::<serde_json::Value>(
+            &["--non-interactive", subcmd],
+            bank.clone(),
+            &mut prompt,
+        )
+        .await;
+        assert_eq!(code, CliExitCode::ActionRequired);
+        assert!(bank.all_dialogs_ended());
+        assert_eq!(parsed.status, OutputStatus::ActionRequired);
+        assert!(parsed.data.is_none());
+    }
+
+    // 2. Per-account ActionRequired on balance (HKSAL) and fetch (HKCAZ)
+    let mut bal_sca_cfg = DummyBankConfig::default();
+    bal_sca_cfg.hipins_tan_required.push(("HKSAL".into(), true));
+    bal_sca_cfg.hksal_require_tan = Some(manual_tan("223344", "Balance TAN", 3));
+    let bal_sca_bank = Arc::new(DummyBank::new(bal_sca_cfg));
+    let (bal_sca_code, bal_sca_env) = run_json::<BalanceReport>(
+        &["--non-interactive", "balance"],
+        bal_sca_bank.clone(),
+        &mut prompt,
+    )
+    .await;
+    assert_eq!(bal_sca_code, CliExitCode::ActionRequired);
+    assert!(bal_sca_bank.all_dialogs_ended());
+    assert_eq!(bal_sca_env.status, OutputStatus::ActionRequired);
+    assert!(bal_sca_env.data.is_some());
+    assert_eq!(
+        bal_sca_env
+            .action_required
+            .unwrap()
+            .challenge_text
+            .as_deref(),
+        Some("Balance TAN")
+    );
+
+    let fetch_sca_cfg = DummyBankConfig::default().with_camt_pages(vec![TestCamtPage {
+        require_tan: Some(manual_tan("334455", "Fetch TAN", 3)),
+        ..Default::default()
+    }]);
+    let fetch_sca_bank = Arc::new(DummyBank::new(fetch_sca_cfg));
+    let (fetch_sca_code, fetch_sca_env) = run_json::<FetchReport>(
+        &["--non-interactive", "fetch"],
+        fetch_sca_bank.clone(),
+        &mut prompt,
+    )
+    .await;
+    assert_eq!(fetch_sca_code, CliExitCode::ActionRequired);
+    assert!(fetch_sca_bank.all_dialogs_ended());
+    assert_eq!(fetch_sca_env.status, OutputStatus::ActionRequired);
+    assert!(fetch_sca_env.data.is_some());
+    assert_eq!(
+        fetch_sca_env
+            .action_required
+            .unwrap()
+            .challenge_text
+            .as_deref(),
+        Some("Fetch TAN")
+    );
+
+    // 3. All accounts failed (1st account aborts dialog with 9800 -> 2nd records dialog_ended) -> Error
+    let two_acct_cfg = two_account_config();
+
+    for (subcmd, target_code) in [("balance", "HKSAL"), ("fetch", "HKCAZ")] {
+        let inner = Arc::new(DummyBank::new(two_acct_cfg.clone()));
+        let transport = Arc::new(InterceptTransport {
+            inner: Arc::clone(&inner),
+            transform: move |req: &[u8], resp: Vec<u8>| {
+                if extract_request_business_codes(req)
+                    .iter()
+                    .any(|c| c == target_code)
+                {
+                    return rewrite_bank_abort_9800(&resp);
+                }
+                resp
+            },
+        });
+        let (code, parsed) = run_json::<serde_json::Value>(&[subcmd], transport, &mut prompt).await;
+        assert_eq!(code, CliExitCode::Error);
+        assert_eq!(parsed.status, OutputStatus::Error);
+        assert_eq!(
+            parsed.error.as_ref().unwrap().primary_code.as_deref(),
+            Some("9800")
+        );
+        let results = parsed.data.unwrap()["results"].as_array().unwrap().clone();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["error"]["primary_code"].as_str(), Some("9800"));
+        assert_eq!(results[1]["error"]["kind"].as_str(), Some("dialog_ended"));
+    }
+
+    // 4. no_capable_accounts for balance and fetch
+    let mut no_cap_cfg = DummyBankConfig::default();
+    no_cap_cfg.accounts[0].allowed_orders.clear();
+    for subcmd in ["balance", "fetch"] {
+        let bank = Arc::new(DummyBank::new(no_cap_cfg.clone()));
+        let (code, parsed) =
+            run_json::<serde_json::Value>(&[subcmd], bank.clone(), &mut prompt).await;
+        assert_eq!(code, CliExitCode::Error);
+        assert!(bank.all_dialogs_ended());
+        assert_eq!(parsed.error.unwrap().kind, "no_capable_accounts");
+    }
+}
+
+#[tokio::test]
+async fn drive_step_covers_prompt_error_poll_error_submit_error_and_decoupled_without_polls_remaining()
+ {
+    // 1. Prompt error on manual TAN read_tan -> prompt_error (exit 1)
+    let prompt_err_cfg =
+        DummyBankConfig::default().with_login_sca(manual_tan("123456", "Enter TAN", 3));
+    let prompt_err_bank = Arc::new(DummyBank::new(prompt_err_cfg));
+    let mut empty_prompt = MockPrompt::default();
+    let (prompt_err_code, prompt_err_env) = run_json::<AccountsReport>(
+        &["--tan-method", "922", "accounts"],
+        prompt_err_bank.clone(),
+        &mut empty_prompt,
+    )
+    .await;
+    assert_eq!(prompt_err_code, CliExitCode::Error);
+    assert!(prompt_err_bank.all_dialogs_ended());
+    assert_eq!(prompt_err_env.error.unwrap().kind, "prompt_error");
+
+    // 2. Decoupled poll error (HKTAN process S returns 9210) -> bank_error (exit 1)
+    let poll_cfg = DummyBankConfig::default().with_login_sca(LoginScaMode::DecoupledPushTan {
+        pending_polls: 1,
+        challenge_text: "Approve in app".into(),
+    });
+    let poll_inner = Arc::new(DummyBank::new(poll_cfg));
+    let poll_transport = Arc::new(InterceptTransport {
+        inner: Arc::clone(&poll_inner),
+        transform: |req: &[u8], resp: Vec<u8>| {
+            if request_has_hktan_process(req, "S") {
+                return rewrite_bank_error_9210(&resp, 3, "Freigabe abgelehnt.");
+            }
+            resp
+        },
+    });
+    let mut poll_prompt = MockPrompt::default();
+    let (poll_code, poll_env) = run_json::<AccountsReport>(
+        &["--tan-method", "921", "accounts"],
+        poll_transport,
+        &mut poll_prompt,
+    )
+    .await;
+    assert_eq!(poll_code, CliExitCode::Error);
+    assert!(poll_inner.all_dialogs_ended());
+    assert_eq!(
+        poll_env.error.unwrap().primary_code.as_deref(),
+        Some("9210")
+    );
+
+    // 3. submit_tan error on accounts (max_wrong_attempts=1 -> fatal 9931/9800) -> bank_error (exit 1)
+    let submit_cfg =
+        DummyBankConfig::default().with_login_sca(manual_tan("654321", "Enter TAN", 1));
+    let submit_bank = Arc::new(DummyBank::new(submit_cfg));
+    let mut submit_prompt = MockPrompt::with_tans(&["000000"]);
+    let (submit_code, submit_env) = run_json::<AccountsReport>(
+        &["--tan-method", "922", "accounts"],
+        submit_bank,
+        &mut submit_prompt,
+    )
+    .await;
+    assert_eq!(submit_code, CliExitCode::Error);
+    assert_eq!(submit_env.error.unwrap().kind, "bank_error");
+
+    // 4. Decoupled notice without polls_remaining (HITANS:7 max_polls cleared to empty)
+    let unbounded_cfg = DummyBankConfig::default().with_login_sca(LoginScaMode::DecoupledPushTan {
+        pending_polls: 1,
+        challenge_text: "Approve without poll cap".into(),
+    });
+    let unbounded_inner = Arc::new(DummyBank::new(unbounded_cfg));
+    let unbounded_transport = Arc::new(InterceptTransport {
+        inner: Arc::clone(&unbounded_inner),
+        transform: |req: &[u8], resp: Vec<u8>| {
+            if extract_request_business_codes(req)
+                .iter()
+                .any(|c| c == "HKSYN")
+            {
+                return rewrite_response_inner_segments(&resp, |segs| {
+                    // HITANS:7 method 921 tuple offset 21 is `max_polls` (default "30").
+                    rewrite_hitans7_921_field(segs, 21, "30", "");
+                });
+            }
+            resp
+        },
+    });
+    let mut unbounded_prompt = MockPrompt::default();
+    let (unbounded_code, _) = run_json::<DiagnoseReport>(
+        &["--tan-method", "921", "diagnose"],
+        unbounded_transport,
+        &mut unbounded_prompt,
+    )
+    .await;
+    assert_eq!(unbounded_code, CliExitCode::Ok);
+    assert!(unbounded_inner.all_dialogs_ended());
+    assert!(
+        unbounded_prompt
+            .notices
+            .iter()
+            .any(|n| n == "[pushTAN] Approve without poll cap"),
+        "expected [pushTAN] notice without '(polls remaining: ...)', got: {:?}",
+        unbounded_prompt.notices
     );
 }

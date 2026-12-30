@@ -744,4 +744,218 @@ mod tests {
         let err = parse_args_from(&base(&["--profile", "unknown"]), |_| None).unwrap_err();
         assert!(matches!(err, CliError::InvalidValue { flag, .. } if flag == "--profile"));
     }
+
+    fn valid_base_args(extra: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = [
+            "--blz",
+            "50010517",
+            "--url",
+            "https://fints.example/fints",
+            "--user",
+            "alice",
+            "--product-id",
+            "TESTPROD01",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        out.extend(extra.iter().map(|s| (*s).to_owned()));
+        out
+    }
+
+    #[test]
+    fn format_preference_maps_to_statement_format_and_parses_auto_camt_mt940() {
+        assert_eq!(FormatPreference::Auto.to_statement_format(), None);
+        assert_eq!(
+            FormatPreference::Camt.to_statement_format(),
+            Some(StatementFormat::Camt052)
+        );
+        assert_eq!(
+            FormatPreference::Mt940.to_statement_format(),
+            Some(StatementFormat::Mt940)
+        );
+
+        for (raw, expected) in [
+            ("auto", FormatPreference::Auto),
+            ("AUTO", FormatPreference::Auto),
+            ("camt", FormatPreference::Camt),
+            ("CAMT", FormatPreference::Camt),
+            ("mt940", FormatPreference::Mt940),
+        ] {
+            let ParseOutcome::Run(parsed) =
+                parse_args_from(&valid_base_args(&["fetch", "--format", raw]), |_| None).unwrap()
+            else {
+                panic!("expected Run");
+            };
+            let Command::Fetch(fetch) = parsed.command else {
+                panic!("expected Fetch command");
+            };
+            assert_eq!(fetch.format, expected);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_max_pages_and_max_entries_values() {
+        for raw in ["not-a-number", "-1", "0"] {
+            let err = parse_args_from(&valid_base_args(&["fetch", "--max-pages", raw]), |_| None)
+                .unwrap_err();
+            assert!(
+                matches!(err, CliError::InvalidValue { ref flag, .. } if flag == "--max-pages"),
+                "expected InvalidValue for --max-pages={raw}, got {err:?}"
+            );
+
+            let err = parse_args_from(&valid_base_args(&["fetch", "--max-entries", raw]), |_| None)
+                .unwrap_err();
+            assert!(
+                matches!(err, CliError::InvalidValue { ref flag, .. } if flag == "--max-entries"),
+                "expected InvalidValue for --max-entries={raw}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_subcommand_restricted_flags_before_and_after_subcommand() {
+        let disallowed_cases: &[(&[&str], &str)] = &[
+            // --sync-only is diagnose-only
+            (&["accounts", "--sync-only"], "--sync-only"),
+            (&["--sync-only", "accounts"], "--sync-only"),
+            (&["--sync-only", "balance"], "--sync-only"),
+            (&["--sync-only", "fetch"], "--sync-only"),
+            // --account is balance/fetch-only
+            (&["diagnose", "--account", "1234"], "--account"),
+            (&["--account", "1234", "diagnose"], "--account"),
+            (&["accounts", "--account", "1234"], "--account"),
+            (&["--account", "1234", "accounts"], "--account"),
+            // fetch-only flags after subcommand
+            (&["diagnose", "--from", "2026-01-01"], "--from"),
+            (&["balance", "--to", "2026-01-31"], "--to"),
+            (&["accounts", "--format", "camt"], "--format"),
+            (&["diagnose", "--max-pages", "5"], "--max-pages"),
+            (&["balance", "--max-entries", "10"], "--max-entries"),
+            (&["accounts", "--include-raw"], "--include-raw"),
+            // fetch-only flags before subcommand (post-loop validation)
+            (&["--from", "2026-01-01", "diagnose"], "--from"),
+            (&["--to", "2026-01-31", "accounts"], "--to"),
+            (&["--format", "camt", "balance"], "--format"),
+            (&["--max-pages", "5", "diagnose"], "--max-pages"),
+            (&["--max-entries", "10", "accounts"], "--max-entries"),
+            (&["--include-raw", "balance"], "--include-raw"),
+        ];
+
+        for &(extra, flag) in disallowed_cases {
+            let err = parse_args_from(&valid_base_args(extra), |_| None).unwrap_err();
+            assert!(
+                matches!(err, CliError::UnknownFlag(ref msg) if msg.contains(flag)),
+                "expected UnknownFlag mentioning {flag} for {extra:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_required_options_and_unknown_subcommands() {
+        let missing_cases: &[(&[&str], &[&str])] = &[
+            (
+                &[
+                    "--url",
+                    "https://fints.example/fints",
+                    "--user",
+                    "alice",
+                    "--product-id",
+                    "TESTPROD01",
+                    "diagnose",
+                ],
+                &["--blz"],
+            ),
+            (
+                &[
+                    "--blz",
+                    "50010517",
+                    "--user",
+                    "alice",
+                    "--product-id",
+                    "TESTPROD01",
+                    "diagnose",
+                ],
+                &["--url", "--directory"],
+            ),
+            (
+                &[
+                    "--blz",
+                    "50010517",
+                    "--url",
+                    "https://fints.example/fints",
+                    "--product-id",
+                    "TESTPROD01",
+                    "diagnose",
+                ],
+                &["--user"],
+            ),
+            (
+                &[
+                    "--blz",
+                    "50010517",
+                    "--url",
+                    "https://fints.example/fints",
+                    "--user",
+                    "alice",
+                    "diagnose",
+                ],
+                &["--product-id"],
+            ),
+        ];
+
+        for &(raw_args, expected_substrings) in missing_cases {
+            let owned: Vec<String> = raw_args.iter().map(|s| (*s).to_owned()).collect();
+            let err = parse_args_from(&owned, |_| None).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CliError::MissingRequired(ref msg)
+                        if expected_substrings.iter().all(|s| msg.contains(s))
+                ),
+                "expected MissingRequired containing {expected_substrings:?} for {raw_args:?}, got {err:?}"
+            );
+        }
+
+        // Invalid values (incl. empty and 26-char --product-id exceeding 25 chars)
+        let invalid_cases: &[(&str, &str)] = &[
+            ("--blz", "1234"),
+            ("--user", "   "),
+            ("--customer-id", "  "),
+            ("--product-id", ""),
+            ("--product-id", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            ("--product-version", "123456"),
+            ("--tan-method", "abc"),
+        ];
+
+        for &(expected_flag, bad_value) in invalid_cases {
+            let err = parse_args_from(
+                &valid_base_args(&[expected_flag, bad_value, "diagnose"]),
+                |_| None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CliError::InvalidValue { ref flag, .. } if flag == expected_flag),
+                "expected InvalidValue for {expected_flag}={bad_value:?}, got {err:?}"
+            );
+        }
+
+        // Unknown subcommand & unexpected extra positional argument
+        let err = parse_args_from(&valid_base_args(&["transfer"]), |_| None).unwrap_err();
+        assert_eq!(err, CliError::UnknownSubcommand("transfer".to_owned()));
+
+        let err =
+            parse_args_from(&valid_base_args(&["diagnose", "unexpected"]), |_| None).unwrap_err();
+        assert_eq!(err, CliError::UnknownSubcommand("unexpected".to_owned()));
+
+        // Whitespace-only --tan-medium normalizes to None
+        let ParseOutcome::Run(parsed) = parse_args_from(
+            &valid_base_args(&["--tan-medium", "   ", "diagnose"]),
+            |_| None,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(parsed.tan_medium, None);
+    }
 }

@@ -1589,3 +1589,394 @@ fn strip_leading_zeros(raw: &str) -> &str {
         stripped
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rs_fints::{
+        AccountCapabilities, AccountKey, Blz, Iban, ProductId, ProductVersion, TanChallenge,
+        TaskReference, UserId,
+    };
+
+    use super::*;
+    use crate::io::IoError;
+
+    struct StubPrompt {
+        pin_err: Option<String>,
+        notices: Vec<String>,
+    }
+
+    impl StubPrompt {
+        fn failing_pin(msg: &str) -> Self {
+            Self {
+                pin_err: Some(msg.to_owned()),
+                notices: Vec::new(),
+            }
+        }
+
+        fn recording() -> Self {
+            Self {
+                pin_err: None,
+                notices: Vec::new(),
+            }
+        }
+    }
+
+    impl Prompt for StubPrompt {
+        fn read_pin(&mut self, _prompt: &str) -> Result<Pin, IoError> {
+            if let Some(msg) = &self.pin_err {
+                return Err(IoError::EchoDisableFailed(msg.clone()));
+            }
+            Pin::new("12345").map_err(|e| IoError::InvalidSecret(e.to_string()))
+        }
+
+        fn read_tan(&mut self, _prompt: &str) -> Result<Tan, IoError> {
+            Tan::new("123456").map_err(|e| IoError::InvalidSecret(e.to_string()))
+        }
+
+        fn write_notice(&mut self, message: &str) {
+            self.notices.push(message.to_owned());
+        }
+    }
+
+    fn dummy_cli_args() -> CliArgs {
+        CliArgs {
+            blz: Blz::new("12030000").unwrap(),
+            url: None,
+            directory: None,
+            user: UserId::new("alice").unwrap(),
+            customer_id: None,
+            product_id: ProductId::new("TESTPROD01").unwrap(),
+            product_version: ProductVersion::new("0.1").unwrap(),
+            tan_method: None,
+            tan_medium: None,
+            profile: ProfilePreset::Default,
+            replay: None,
+            trace_out: None,
+            json: false,
+            non_interactive: false,
+            command: Command::Accounts,
+        }
+    }
+
+    fn make_bpd(wire: &str) -> Bpd {
+        let segs = rs_fints::wire::tokenize(wire.as_bytes()).unwrap();
+        Bpd::from_segments(&segs).unwrap().unwrap()
+    }
+
+    fn make_account(
+        blz: Option<&str>,
+        num: Option<&str>,
+        sub: Option<&str>,
+        iban: Option<&str>,
+        caps: AccountCapabilities,
+    ) -> Account {
+        let blz_val = blz.map(|b| Blz::new(b).unwrap());
+        let iban_val = iban.map(|i| Iban::new(i).unwrap());
+        let key = if let (Some(b), Some(n)) = (&blz_val, num) {
+            AccountKey::national(b.clone(), n, sub.map(str::to_owned)).unwrap()
+        } else if let Some(i) = &iban_val {
+            AccountKey::iban(i.clone(), sub.map(str::to_owned))
+        } else {
+            AccountKey::national(Blz::new("12030000").unwrap(), "1", None).unwrap()
+        };
+        Account {
+            key,
+            iban: iban_val,
+            bic: None,
+            blz: blz_val,
+            account_number: num.map(str::to_owned),
+            subaccount: sub.map(str::to_owned),
+            currency: None,
+            owner_name: None,
+            product_name: None,
+            capabilities: caps,
+        }
+    }
+
+    #[test]
+    fn rendered_envelope_set_trace_written_and_set_error_if_ok_cover_all_variants() {
+        let mut variants = vec![
+            RenderedEnvelope::Diagnose(Box::new(CliEnvelope::new("diagnose", OutputStatus::Ok))),
+            RenderedEnvelope::Accounts(CliEnvelope::new("accounts", OutputStatus::Ok)),
+            RenderedEnvelope::Balance(CliEnvelope::new("balance", OutputStatus::Ok)),
+            RenderedEnvelope::Fetch(CliEnvelope::new("fetch", OutputStatus::Ok)),
+            RenderedEnvelope::BareError(CliEnvelope::new("cli", OutputStatus::Ok)),
+        ];
+
+        for env in &mut variants {
+            env.set_trace_written("/tmp/masked.json".to_owned());
+            env.set_error_if_ok(ErrorReport::simple("first_err", "first"));
+            assert_eq!(env.status(), OutputStatus::Error);
+            // Calling set_error_if_ok on non-Ok status must not overwrite the existing error.
+            env.set_error_if_ok(ErrorReport::simple("second_err", "second"));
+
+            let text = env.render(false);
+            assert!(!text.is_empty());
+
+            let rendered = env.render(true);
+            let parsed: CliEnvelope<serde_json::Value> = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(parsed.status, OutputStatus::Error);
+            assert_eq!(parsed.trace_written.as_deref(), Some("/tmp/masked.json"));
+            assert_eq!(parsed.error.unwrap().kind, "first_err");
+        }
+    }
+
+    #[test]
+    fn resolve_endpoint_url_rejects_missing_url_and_unreadable_directory() {
+        let mut cli = dummy_cli_args();
+
+        let err_missing = resolve_endpoint_url(&cli).unwrap_err();
+        assert_eq!(err_missing.kind, "invalid_config");
+
+        cli.directory = Some(PathBuf::from("/nonexistent-path-for-rs-fints-test/dir.csv"));
+        let err_dir = resolve_endpoint_url(&cli).unwrap_err();
+        assert_eq!(err_dir.kind, "directory_error");
+        assert!(err_dir.message.contains("failed to open bank directory"));
+    }
+
+    #[test]
+    fn resolve_base_transport_rejects_unreadable_replay_and_builds_default_http() {
+        let mut cli = dummy_cli_args();
+        cli.replay = Some(PathBuf::from(
+            "/nonexistent-path-for-rs-fints-test/replay.json",
+        ));
+
+        let err = resolve_base_transport(&cli, None)
+            .err()
+            .expect("missing replay file must fail");
+        assert_eq!(err.kind, "replay_error");
+        assert!(err.message.contains("failed to read replay trace"));
+
+        #[cfg(feature = "http")]
+        {
+            cli.replay = None;
+            let resolved = resolve_base_transport(&cli, None)
+                .expect("default HttpTransport::new() should succeed");
+            assert!(resolved.replay.is_none());
+        }
+    }
+
+    #[test]
+    fn resolve_pin_surfaces_prompt_error() {
+        let cli = dummy_cli_args();
+        let mut prompt = StubPrompt::failing_pin("stty unavailable");
+
+        let err = resolve_pin(&cli, &|_| None, &mut prompt).unwrap_err();
+        assert_eq!(err.kind, "prompt_error");
+        assert!(err.message.contains("stty unavailable"));
+    }
+
+    #[test]
+    fn select_tan_method_falls_back_to_pin_only_when_no_supported_3920_method_exists() {
+        let blz = Blz::new("12030000").unwrap();
+        let user = UserId::new("alice").unwrap();
+        let mut state = SessionState::new(blz, user);
+        state.allowed_security_functions = vec![SecurityFunction::new("921").unwrap()];
+        let profile = rs_fints::banks::default_profile();
+
+        // Missing BPD -> PIN-only 999 fallback.
+        assert_eq!(
+            select_tan_method(None, &profile, &state, None),
+            SecurityFunction::pin_only()
+        );
+
+        // BPD without HITANS for 921 -> PIN-only 999 fallback.
+        let bpd_no_hitans =
+            make_bpd("HIBPA:4:3+42+280:12030000+Test Bank+10+1:2+220:300+1000+60+600'");
+        assert_eq!(
+            select_tan_method(None, &profile, &state, Some(&bpd_no_hitans)),
+            SecurityFunction::pin_only()
+        );
+    }
+
+    #[test]
+    fn pick_tan_medium_follows_all_four_priority_tiers_and_handles_empty() {
+        let sf921 = SecurityFunction::new("921").unwrap();
+        let sf922 = SecurityFunction::new("922").unwrap();
+
+        let mk = |name: &str, status: Option<u8>, sf: Option<&SecurityFunction>| TanMedium {
+            name: name.to_owned(),
+            class: Some("M".to_owned()),
+            status,
+            security_function: sf.cloned(),
+            valid_from: None,
+            valid_to: None,
+            mobile_masked: None,
+        };
+
+        // Empty -> None
+        assert_eq!(pick_tan_medium(&[], &sf921), None);
+
+        // Tier 1: active medium matching chosen sec_func beats active non-matching & inactive matching
+        let tier1 = vec![
+            mk("ActiveOther", Some(1), Some(&sf922)),
+            mk("InactiveMatch", Some(2), Some(&sf921)),
+            mk("ActiveMatch", Some(1), Some(&sf921)),
+        ];
+        assert_eq!(
+            pick_tan_medium(&tier1, &sf921).as_deref(),
+            Some("ActiveMatch")
+        );
+
+        // Tier 2: any active medium beats inactive matching
+        let tier2 = vec![
+            mk("InactiveMatch", Some(2), Some(&sf921)),
+            mk("ActiveOther", Some(1), Some(&sf922)),
+        ];
+        assert_eq!(
+            pick_tan_medium(&tier2, &sf921).as_deref(),
+            Some("ActiveOther")
+        );
+
+        // Tier 3: any medium matching chosen sec_func beats earlier unmatched inactive medium
+        let tier3 = vec![
+            mk("FirstInactive", Some(2), Some(&sf922)),
+            mk("InactiveMatch", Some(0), Some(&sf921)),
+        ];
+        assert_eq!(
+            pick_tan_medium(&tier3, &sf921).as_deref(),
+            Some("InactiveMatch")
+        );
+
+        // Tier 4: first discovered medium fallback
+        let tier4 = vec![
+            mk("FirstFallback", Some(2), Some(&sf922)),
+            mk("SecondFallback", Some(2), None),
+        ];
+        assert_eq!(
+            pick_tan_medium(&tier4, &sf921).as_deref(),
+            Some("FirstFallback")
+        );
+    }
+
+    #[test]
+    fn should_fetch_tan_media_checks_pin_only_bpd_hitabs_hktan_and_allows_medium() {
+        let sf999 = SecurityFunction::pin_only();
+        let sf921 = SecurityFunction::new("921").unwrap();
+
+        assert_eq!(
+            should_fetch_tan_media(None, &sf999, None),
+            Err("PIN-only security function 999 does not use TAN media")
+        );
+
+        // Missing BPD
+        assert_eq!(
+            should_fetch_tan_media(None, &sf921, None),
+            Err("bank parameter data (BPD) unavailable")
+        );
+
+        // BPD without HITABS:4/5
+        let bpd_no_hitabs =
+            make_bpd("HIBPA:4:3+42+280:12030000+Test Bank+10+1:2+220:300+1000+60+600'");
+        assert_eq!(
+            should_fetch_tan_media(Some(&bpd_no_hitabs), &sf921, None),
+            Err("bank BPD does not advertise HITABS:4/5")
+        );
+
+        // BPD with HITABS:5 but without HITANS:6/7 for selected sec_func
+        let bpd_no_hktan = make_bpd(concat!(
+            "HIBPA:4:3+42+280:12030000+Test Bank+10+1:2+220:300+1000+60+600'",
+            "HITABS:5:5+1+1+0'"
+        ));
+        assert_eq!(
+            should_fetch_tan_media(Some(&bpd_no_hktan), &sf921, None),
+            Err("selected TAN method does not support HKTAN:6/7")
+        );
+
+        // BPD with HITABS:5 and HITANS:6 for 921, with tan_medium_req == 0 -> rejected
+        let bpd_with_hitans6 = make_bpd(concat!(
+            "HIBPA:4:3+42+280:12030000+Test Bank+10+1:2+220:300+1000+60+600'",
+            "HITABS:5:5+1+1+0'",
+            "HITANS:6:6+1+1+0+N:N:0:921:2:pushTAN:Decoupled:1.0:App:6:1:TAN:6:N:0:J:N:N:N:N:00:0:N:1'"
+        ));
+        let method_no_med = bpd_with_hitans6.tan_method(&sf921).unwrap();
+        assert_eq!(
+            should_fetch_tan_media(Some(&bpd_with_hitans6), &sf921, Some(method_no_med)),
+            Err("selected TAN method does not accept TAN medium names")
+        );
+
+        // Passing None for tan_method (or a method allowing media) succeeds
+        assert_eq!(
+            should_fetch_tan_media(Some(&bpd_with_hitans6), &sf921, None),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn emit_hhduc_notice_reports_raw_undecoded_bytes() {
+        let mut prompt = StubPrompt::recording();
+        let challenge = TanChallenge {
+            task_reference: TaskReference::new("TASK-RAW").unwrap(),
+            challenge_text: None,
+            challenge_markup: false,
+            media: None,
+            raw_hhduc: Some(vec![0x01, 0x02, 0x03, 0x04, 0x05]),
+            decoupled: false,
+            not_before: None,
+            auto_polling_allowed: None,
+            valid_until: None,
+            polls_remaining: None,
+            rejected: None,
+        };
+
+        emit_hhduc_notice(&challenge, &mut prompt);
+        assert_eq!(
+            prompt.notices,
+            vec!["[HHD_UC raw] Bank sent 5 bytes of undecoded HHD_UC challenge data."]
+        );
+    }
+
+    #[test]
+    fn select_target_accounts_returns_no_capable_accounts_when_none_match_capability() {
+        let acct = make_account(
+            Some("12030000"),
+            Some("0012345678"),
+            None,
+            Some("DE89370400440532013000"),
+            AccountCapabilities::default(),
+        );
+
+        let err = select_target_accounts(&[acct], None, |a| a.capabilities.balance, "balance")
+            .unwrap_err();
+        assert_eq!(err.kind, "no_capable_accounts");
+        assert!(err.message.contains("balance"));
+    }
+
+    #[test]
+    fn account_matches_filter_and_strip_leading_zeros_handle_edge_cases() {
+        let acct = make_account(
+            Some("12030000"),
+            Some("0012345678"),
+            Some("00"),
+            Some("DE89370400440532013000"),
+            AccountCapabilities::default(),
+        );
+
+        // Empty / whitespace filter
+        assert!(!account_matches_filter(&acct, ""));
+        assert!(!account_matches_filter(&acct, "   "));
+
+        // Exact IBAN (with spaces & lowercase)
+        assert!(account_matches_filter(&acct, "de89 3704 0044 0532 0130 00"));
+
+        // Subaccount match and mismatch
+        assert!(account_matches_filter(&acct, "DE89370400440532013000:00"));
+        assert!(account_matches_filter(&acct, "12345678:00"));
+        assert!(!account_matches_filter(&acct, "DE89370400440532013000:01"));
+        assert!(!account_matches_filter(&acct, "12345678:99"));
+
+        // BLZ/account with leading zeros in either side
+        assert!(account_matches_filter(&acct, "12030000/12345678"));
+        assert!(account_matches_filter(&acct, "12030000/000012345678"));
+        assert!(account_matches_filter(&acct, "12030000/12345678:00"));
+        assert!(!account_matches_filter(&acct, "50010517/12345678"));
+
+        // strip_leading_zeros("000") preserves single "0"
+        assert_eq!(strip_leading_zeros("000"), "0");
+        assert_eq!(strip_leading_zeros(" 000 "), "0");
+        assert_eq!(strip_leading_zeros("00123"), "123");
+        assert_eq!(strip_leading_zeros(""), "");
+    }
+}
