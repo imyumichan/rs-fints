@@ -12,3 +12,4 @@ repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
 cargo deny --all-features check
+cargo test -p xtask --test hygiene --quiet
