@@ -19,6 +19,7 @@ exclude = [
     ".githooks/",
     "deny.toml",
     "CONTRIBUTING.md",
+    "SECURITY.md",
     "AGENTS.md",
     "tests/",
     "*.json",

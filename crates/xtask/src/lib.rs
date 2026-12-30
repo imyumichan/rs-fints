@@ -5,11 +5,13 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 #![warn(missing_docs)]
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fints_diagnose::{README_HELP_END_MARKER, README_HELP_START_MARKER};
@@ -202,37 +204,501 @@ fn write_file_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Refresh all generated documentation sections under `root`.
-pub fn run_update_docs(root: &Path) -> Result<(), Box<dyn Error>> {
+/// Pending documentation update computed for one target file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDocUpdate {
+    /// Workspace-relative path for reporting.
+    pub rel_path: &'static str,
+    /// Full filesystem path to the target document.
+    pub path: PathBuf,
+    /// New file contents if the file drifted from generated output, or `None` if up to date.
+    pub updated: Option<String>,
+}
+
+/// Compute pending updates for all generated documentation files under `root`.
+///
+/// Renders every target before touching disk so a marker error never leaves partial updates.
+pub fn compute_doc_updates(root: &Path) -> Result<Vec<PendingDocUpdate>, Box<dyn Error>> {
     let troubleshooting = root.join("docs/troubleshooting.md");
     let diagnose_readme = root.join("crates/diagnose/README.md");
     let help = fints_diagnose::usage_text();
 
-    // Render all targets before writing so a marker error never leaves partial updates.
-    let pending = [
-        (
-            "docs/troubleshooting.md",
-            troubleshooting.as_path(),
-            prepare_file_update(&troubleshooting, render_updated_profiles_doc)?,
-        ),
-        (
-            "crates/diagnose/README.md",
-            diagnose_readme.as_path(),
-            prepare_file_update(&diagnose_readme, |orig| {
+    Ok(vec![
+        PendingDocUpdate {
+            rel_path: "docs/troubleshooting.md",
+            updated: prepare_file_update(&troubleshooting, render_updated_profiles_doc)?,
+            path: troubleshooting,
+        },
+        PendingDocUpdate {
+            rel_path: "crates/diagnose/README.md",
+            updated: prepare_file_update(&diagnose_readme, |orig| {
                 render_updated_diagnose_readme(orig, &help)
             })?,
-        ),
-    ];
+            path: diagnose_readme,
+        },
+    ])
+}
 
-    for (rel_path, path, updated) in pending {
-        if let Some(content) = updated {
-            write_file_atomically(path, content.as_bytes())?;
-            println!("updated {rel_path}");
+/// Refresh all generated documentation sections under `root`.
+pub fn run_update_docs(root: &Path) -> Result<(), Box<dyn Error>> {
+    let pending = compute_doc_updates(root)?;
+
+    for item in pending {
+        if let Some(content) = item.updated {
+            write_file_atomically(&item.path, content.as_bytes())?;
+            println!("updated {}", item.rel_path);
         } else {
-            println!("up to date: {rel_path}");
+            println!("up to date: {}", item.rel_path);
         }
     }
 
+    Ok(())
+}
+
+/// Verify all generated documentation sections under `root` are synchronized with code.
+pub fn run_check_docs(root: &Path) -> Result<(), Box<dyn Error>> {
+    let pending = compute_doc_updates(root)?;
+    let drifted: Vec<&str> = pending
+        .iter()
+        .filter_map(|item| item.updated.is_some().then_some(item.rel_path))
+        .collect();
+
+    if drifted.is_empty() {
+        println!(
+            "all {} generated documentation files are up to date",
+            pending.len()
+        );
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "generated documentation out of sync in: {}\nRun `cargo xtask update-docs` to refresh.",
+            drifted.join(", ")
+        ))
+        .into())
+    }
+}
+
+/// Execution strategy for a single step in `cargo xtask ci`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CiStepKind {
+    /// Run a `cargo` subcommand with inherited stdio and optional environment variables.
+    Cargo {
+        /// Arguments passed to `cargo`.
+        args: &'static [&'static str],
+        /// Additional environment variables set for the child command.
+        env: &'static [(&'static str, &'static str)],
+    },
+    /// Inspect `cargo tree` output and reject `openssl`, `openssl-sys`, and `native-tls`.
+    PureRustTlsCheck {
+        /// Arguments passed to `cargo` to produce the dependency tree.
+        args: &'static [&'static str],
+    },
+    /// Run [`run_check_docs`] in-process.
+    CheckDocs,
+}
+
+/// One step in the full local CI and documentation verification runner (`cargo xtask ci`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiStep {
+    /// Human-readable label displayed in `==> [<n>/<total>] <label>`.
+    pub label: &'static str,
+    /// Action performed by this step.
+    pub kind: CiStepKind,
+}
+
+const FORBIDDEN_TLS_DEP_TOKENS: &[&str] = &["openssl", "openssl-sys", "native-tls"];
+
+/// Return any standalone forbidden native-TLS crate tokens (`openssl`, `openssl-sys`,
+/// `native-tls`) found in `cargo tree` output.
+#[must_use]
+pub fn find_forbidden_tls_deps(cargo_tree_output: &str) -> Vec<&'static str> {
+    let mut found = BTreeSet::new();
+    for line in cargo_tree_output.lines() {
+        let without_path = line.split(" (").next().unwrap_or(line);
+        for token in
+            without_path.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        {
+            if let Some(&forbidden) = FORBIDDEN_TLS_DEP_TOKENS.iter().find(|&&f| f == token) {
+                found.insert(forbidden);
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Return the ordered list of local CI and documentation verification steps executed by [`run_ci`].
+#[must_use]
+pub fn ci_steps() -> Vec<CiStep> {
+    vec![
+        CiStep {
+            label: "cargo fmt --all -- --check",
+            kind: CiStepKind::Cargo {
+                args: &["fmt", "--all", "--", "--check"],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo clippy -p rs-fints --no-default-features -- -D warnings",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "clippy",
+                    "-p",
+                    "rs-fints",
+                    "--no-default-features",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "clippy",
+                    "-p",
+                    "fints-diagnose",
+                    "--all-targets",
+                    "--no-default-features",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--all-features",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo deny --all-features check",
+            kind: CiStepKind::Cargo {
+                args: &["deny", "--all-features", "check"],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "pure-Rust TLS check (cargo tree --workspace --all-features)",
+            kind: CiStepKind::PureRustTlsCheck {
+                args: &["tree", "--workspace", "--all-features"],
+            },
+        },
+        CiStep {
+            label: "cargo test -p rs-fints --lib --tests --no-default-features -- --skip doc_check_",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "-p",
+                    "rs-fints",
+                    "--lib",
+                    "--tests",
+                    "--no-default-features",
+                    "--",
+                    "--skip",
+                    "doc_check_",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test -p rs-fints --lib --tests -- --skip doc_check_",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "-p",
+                    "rs-fints",
+                    "--lib",
+                    "--tests",
+                    "--",
+                    "--skip",
+                    "doc_check_",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test -p rs-fints --lib --tests --no-default-features --features trace -- --skip doc_check_",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "-p",
+                    "rs-fints",
+                    "--lib",
+                    "--tests",
+                    "--no-default-features",
+                    "--features",
+                    "trace",
+                    "--",
+                    "--skip",
+                    "doc_check_",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test -p rs-fints --lib --tests --all-features -- --skip doc_check_",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "-p",
+                    "rs-fints",
+                    "--lib",
+                    "--tests",
+                    "--all-features",
+                    "--",
+                    "--skip",
+                    "doc_check_",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test -p dummybank --lib --tests --all-features -- --skip doc_check_",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "-p",
+                    "dummybank",
+                    "--lib",
+                    "--tests",
+                    "--all-features",
+                    "--",
+                    "--skip",
+                    "doc_check_",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test -p fints-diagnose --lib --bins --tests --no-default-features -- --skip doc_check_",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "-p",
+                    "fints-diagnose",
+                    "--lib",
+                    "--bins",
+                    "--tests",
+                    "--no-default-features",
+                    "--",
+                    "--skip",
+                    "doc_check_",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test -p fints-diagnose --lib --bins --tests --all-features -- --skip doc_check_",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "-p",
+                    "fints-diagnose",
+                    "--lib",
+                    "--bins",
+                    "--tests",
+                    "--all-features",
+                    "--",
+                    "--skip",
+                    "doc_check_",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test -p xtask --lib --bins --tests --all-features -- --skip doc_check_",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "-p",
+                    "xtask",
+                    "--lib",
+                    "--bins",
+                    "--tests",
+                    "--all-features",
+                    "--",
+                    "--skip",
+                    "doc_check_",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo xtask check-docs",
+            kind: CiStepKind::CheckDocs,
+        },
+        CiStep {
+            label: "RUSTDOCFLAGS=\"-D warnings\" cargo doc -p rs-fints --no-deps --no-default-features",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "doc",
+                    "-p",
+                    "rs-fints",
+                    "--no-deps",
+                    "--no-default-features",
+                ],
+                env: &[("RUSTDOCFLAGS", "-D warnings")],
+            },
+        },
+        CiStep {
+            label: "RUSTDOCFLAGS=\"-D warnings\" cargo doc -p fints-diagnose --no-deps --no-default-features",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "doc",
+                    "-p",
+                    "fints-diagnose",
+                    "--no-deps",
+                    "--no-default-features",
+                ],
+                env: &[("RUSTDOCFLAGS", "-D warnings")],
+            },
+        },
+        CiStep {
+            label: "RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps --all-features",
+            kind: CiStepKind::Cargo {
+                args: &["doc", "--workspace", "--no-deps", "--all-features"],
+                env: &[("RUSTDOCFLAGS", "-D warnings")],
+            },
+        },
+        CiStep {
+            label: "cargo test --doc -p rs-fints --no-default-features",
+            kind: CiStepKind::Cargo {
+                args: &["test", "--doc", "-p", "rs-fints", "--no-default-features"],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test --doc -p rs-fints",
+            kind: CiStepKind::Cargo {
+                args: &["test", "--doc", "-p", "rs-fints"],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test --doc -p rs-fints --no-default-features --features trace",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "--doc",
+                    "-p",
+                    "rs-fints",
+                    "--no-default-features",
+                    "--features",
+                    "trace",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test --doc --workspace --all-features",
+            kind: CiStepKind::Cargo {
+                args: &["test", "--doc", "--workspace", "--all-features"],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo test --workspace --all-features --tests doc_check_",
+            kind: CiStepKind::Cargo {
+                args: &[
+                    "test",
+                    "--workspace",
+                    "--all-features",
+                    "--tests",
+                    "doc_check_",
+                ],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo package -p rs-fints --list",
+            kind: CiStepKind::Cargo {
+                args: &["package", "-p", "rs-fints", "--list"],
+                env: &[],
+            },
+        },
+        CiStep {
+            label: "cargo package -p rs-fints --locked --allow-dirty",
+            kind: CiStepKind::Cargo {
+                args: &["package", "-p", "rs-fints", "--locked", "--allow-dirty"],
+                env: &[],
+            },
+        },
+    ]
+}
+
+/// Run the full local CI and documentation verification suite in order, stopping on first failure.
+pub fn run_ci(root: &Path) -> Result<(), Box<dyn Error>> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let steps = ci_steps();
+    let total = steps.len();
+
+    for (idx, step) in steps.iter().enumerate() {
+        let step_num = idx + 1;
+        println!("==> [{step_num}/{total}] {}", step.label);
+        let _ = io::stdout().flush();
+
+        match step.kind {
+            CiStepKind::Cargo { args, env } => {
+                let mut cmd = Command::new(&cargo);
+                cmd.current_dir(root).args(args);
+                for &(key, val) in env {
+                    cmd.env(key, val);
+                }
+                let status = cmd.status()?;
+                if !status.success() {
+                    return Err(io::Error::other(format!(
+                        "CI step [{step_num}/{total}] failed ({}): exit status {status}",
+                        step.label
+                    ))
+                    .into());
+                }
+            }
+            CiStepKind::PureRustTlsCheck { args } => {
+                let output = Command::new(&cargo).current_dir(root).args(args).output()?;
+                if !output.status.success() {
+                    return Err(io::Error::other(format!(
+                        "CI step [{step_num}/{total}] failed ({}): {}",
+                        step.label,
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ))
+                    .into());
+                }
+                let stdout = String::from_utf8(output.stdout)?;
+                let forbidden = find_forbidden_tls_deps(&stdout);
+                if !forbidden.is_empty() {
+                    return Err(io::Error::other(format!(
+                        "CI step [{step_num}/{total}] failed ({}): forbidden native-TLS dependencies detected: {}",
+                        step.label,
+                        forbidden.join(", ")
+                    ))
+                    .into());
+                }
+            }
+            CiStepKind::CheckDocs => {
+                run_check_docs(root).map_err(|err| {
+                    io::Error::other(format!(
+                        "CI step [{step_num}/{total}] failed ({}): {err}",
+                        step.label
+                    ))
+                })?;
+            }
+        }
+    }
+
+    println!("==> all {total} CI verification steps passed");
     Ok(())
 }
 
@@ -421,6 +887,109 @@ mod tests {
             entries,
             vec![std::ffi::OsString::from("target-is-a-dir")],
             "no leftover temp files should remain after failed atomic write"
+        );
+    }
+
+    #[test]
+    fn run_check_docs_passes_when_synced_and_fails_when_drifted() {
+        let dir = TestTempDir::new("run-check-docs");
+        let troubleshooting = dir.path().join("docs/troubleshooting.md");
+        let diagnose_readme = dir.path().join("crates/diagnose/README.md");
+        fs::create_dir_all(troubleshooting.parent().unwrap()).unwrap();
+        fs::create_dir_all(diagnose_readme.parent().unwrap()).unwrap();
+
+        let stale_profiles =
+            format!("Intro\n{PROFILES_START_MARKER}stale profiles{PROFILES_END_MARKER}\nOutro\n");
+        let stale_help =
+            format!("Header\n{README_HELP_START_MARKER}stale help{README_HELP_END_MARKER}\nEnd\n");
+        fs::write(&troubleshooting, &stale_profiles).unwrap();
+        fs::write(&diagnose_readme, &stale_help).unwrap();
+
+        let err = run_check_docs(dir.path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("docs/troubleshooting.md"));
+        assert!(msg.contains("crates/diagnose/README.md"));
+        assert!(msg.contains("Run `cargo xtask update-docs` to refresh."));
+
+        // Sync both files and verify check-docs passes.
+        run_update_docs(dir.path()).unwrap();
+        run_check_docs(dir.path()).unwrap();
+
+        // Drift only one file and verify only that path is reported.
+        fs::write(&diagnose_readme, &stale_help).unwrap();
+        let single_err = run_check_docs(dir.path()).unwrap_err();
+        let single_msg = single_err.to_string();
+        assert!(!single_msg.contains("docs/troubleshooting.md"));
+        assert!(single_msg.contains("crates/diagnose/README.md"));
+    }
+
+    #[test]
+    fn find_forbidden_tls_deps_matches_standalone_tokens_and_ignores_paths_or_substrings() {
+        let clean = "\
+rs-fints v0.1.0 (/Users/dev/openssl/rs-fints)
+├── reqwest v0.12.15
+│   ├── rustls v0.23.25
+│   └── my-openssl-wrapper v0.1.0
+└── native-tls-shim v0.2.0
+";
+        assert!(find_forbidden_tls_deps(clean).is_empty());
+
+        let dirty = "\
+rs-fints v0.1.0 (/workspace/rs-fints)
+├── reqwest v0.12.15
+│   ├── native-tls v0.2.14
+│   │   ├── openssl v0.10.68
+│   │   └── openssl-sys v0.9.107
+│   └── openssl v0.10.68 (*)
+";
+        assert_eq!(
+            find_forbidden_tls_deps(dirty),
+            vec!["native-tls", "openssl", "openssl-sys"]
+        );
+
+        let only_sys = "└── openssl-sys v0.9.107\n";
+        assert_eq!(find_forbidden_tls_deps(only_sys), vec!["openssl-sys"]);
+    }
+
+    #[test]
+    fn ci_steps_cover_expected_order_and_count() {
+        let steps = ci_steps();
+        assert_eq!(steps.len(), 25);
+
+        // First step is fmt check, last step is locked package check.
+        assert_eq!(
+            steps[0].kind,
+            CiStepKind::Cargo {
+                args: &["fmt", "--all", "--", "--check"],
+                env: &[],
+            }
+        );
+        assert_eq!(
+            steps[5].kind,
+            CiStepKind::PureRustTlsCheck {
+                args: &["tree", "--workspace", "--all-features"],
+            }
+        );
+        assert_eq!(steps[14].kind, CiStepKind::CheckDocs);
+        assert_eq!(
+            steps[15].kind,
+            CiStepKind::Cargo {
+                args: &[
+                    "doc",
+                    "-p",
+                    "rs-fints",
+                    "--no-deps",
+                    "--no-default-features"
+                ],
+                env: &[("RUSTDOCFLAGS", "-D warnings")],
+            }
+        );
+        assert_eq!(
+            steps[24].kind,
+            CiStepKind::Cargo {
+                args: &["package", "-p", "rs-fints", "--locked", "--allow-dirty"],
+                env: &[],
+            }
         );
     }
 }

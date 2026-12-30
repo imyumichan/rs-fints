@@ -14,7 +14,9 @@ fn repo_root() -> PathBuf {
 fn collect_markdown_files(root: &Path) -> Vec<PathBuf> {
     let mut files = vec![
         root.join("README.md"),
+        root.join("AGENTS.md"),
         root.join("CONTRIBUTING.md"),
+        root.join("SECURITY.md"),
         root.join("CHANGELOG.md"),
     ];
 
@@ -294,7 +296,9 @@ fn doc_check_markdown_relative_links_exist() {
     let files = collect_markdown_files(&root);
     for required in [
         "README.md",
+        "AGENTS.md",
         "CONTRIBUTING.md",
+        "SECURITY.md",
         "CHANGELOG.md",
         "docs/getting-started.md",
         "docs/architecture.md",
@@ -411,6 +415,14 @@ fn xtask_cli_help_flags_exit_zero_with_usage() {
         assert!(
             stdout.contains("update-docs"),
             "expected update-docs in usage for {flag}, got: {stdout}"
+        );
+        assert!(
+            stdout.contains("check-docs"),
+            "expected check-docs in usage for {flag}, got: {stdout}"
+        );
+        assert!(
+            stdout.contains("ci"),
+            "expected ci in usage for {flag}, got: {stdout}"
         );
         assert!(
             output.stderr.is_empty(),

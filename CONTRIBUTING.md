@@ -1,61 +1,32 @@
 # Contributing to `rs-fints`
 
-Thank you for contributing to `rs-fints`. This guide covers local setup, coding standards, testing with `dummybank` and trace replay, and verification checks expected by CI.
+Thank you for contributing to `rs-fints`. This guide covers local setup, coding standards, local CI verification, testing with `dummybank` and trace replay, and live bank compatibility reports.
 
 ## Prerequisites
 
 - **Rust 1.88+** (Edition 2024) with `rustfmt` and `clippy` components installed
-- Git (note: this repository uses Git SHA-256 object format)
+- **Git** (note: this repository uses Git SHA-256 object format)
+- **[`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny)** (`cargo install cargo-deny --locked`), required by the local pre-commit hook and `cargo xtask ci`
 
-## Workspace Layout
+## Codebase Navigation
 
-```text
-rs-fints/
-├── src/                  # Core library crate
-│   ├── lib.rs            # Crate root: public API re-exports, feature gates, and Markdown doctests
-│   ├── types.rs          # Shared validated domain types (Blz, Iban, Bic, Money, Account, Credentials, Clock)
-│   ├── wire/             # Layer 1: FinTS 3.0 tokenizer, serializer, ISO-8859-1/CP1252, PIN/TAN envelope
-│   ├── segments/         # Layer 2: Typed FinTS segment codecs
-│   ├── protocol/         # Layer 3: BankClient, DialogCore, BPD/UPD, SessionState, TAN decision engine
-│   ├── jobs/             # Layer 3: High-level caller API (synchronise, open, Dialog, Step<T>)
-│   ├── formats/          # Layer 4: Exact-decimal CAMT.052, MT940/MT942, and DK :86: parsers
-│   ├── banks/            # Layer 5: Declarative BankProfile, CsvBankDirectory, QuirkPipeline
-│   ├── return_code.rs    # Layer 5: HIRMG/HIRMS parsing and priority selection
-│   ├── error.rs          # Layer 5: FinTSError, BankError, ErrorCategory, TransportError
-│   ├── secret.rs         # Layer 6: Zeroized Pin and Tan wrappers
-│   ├── transport.rs      # Layer 6: Transport trait and rustls HttpTransport
-│   └── trace.rs          # Layer 6: Structural trace masker, RecordingTransport, ReplayTransport
-├── crates/
-│   ├── diagnose/         # Unpublished read-only masked diagnostic CLI (fints-diagnose)
-│   ├── dummybank/        # Unpublished in-process synthetic FinTS 3.0 server for tests
-│   └── xtask/            # Unpublished workspace maintenance tasks (cargo xtask ...)
-├── tests/                # Integration, E2E HTTP, format, replay, and property tests
-└── docs/                 # Developer guides
-```
+See [docs/architecture.md](docs/architecture.md) for the 6-layer sans-I/O topology, module codemap, and architectural invariants.
+
+At the top level, the workspace consists of the publishable core library in `src/`, unpublished workspace tools in `crates/{diagnose,dummybank,xtask}` (`publish = false`), integration/format/replay/property test suites in `tests/`, and published developer guides in `docs/`.
 
 ## Engineering & Security Rules
 
 All contributions must uphold the crate's non-negotiable invariants:
 
-1. **No `unsafe` code:** `#![forbid(unsafe_code)]` is enabled crate-wide.
-2. **No panics in library code:** `#![deny(clippy::unwrap_used, clippy::expect_used)]` applies to all non-test code. Return structured `FinTSError` variants instead.
-3. **Pure-Rust TLS only:** Never introduce dependencies on `openssl`, `openssl-sys`, or `native-tls` (enforced by `deny.toml` and CI).
-4. **Secret hygiene:**
-   - Never log, format, or serialize `Pin`, `Tan`, or unmasked wire buffers containing credentials.
-   - Redact sensitive identifiers (`Iban`, `UserId`, `SystemId`, `dialog_id`) in `Debug` implementations.
-   - Never commit real banking credentials, IBANs, or unmasked traces.
-5. **Exact financial values:**
-   - Always use `rust_decimal::Decimal` for amounts — never `f32`/`f64`.
-   - Never silently invent missing currencies or dates.
-6. **Declarative bank quirks:**
-   - Add bank-specific behavior through `BankProfile` (`src/banks/mod.rs`) or a composable `Quirk` (`src/banks/quirks.rs`), not ad-hoc `if blz == ...` checks inside protocol code.
-7. **Public API & Markdown documentation:**
-   - `#![warn(missing_docs)]` is enabled, and the `Docs` workflow runs rustdoc with `RUSTDOCFLAGS="-D warnings"` under `--no-default-features` and `--workspace --all-features`.
-   - Avoid intra-doc links to feature-gated items (`HttpTransport`, `trace`, `protocol`, `segments`, `wire`) from always-compiled modules so `--no-default-features` rustdoc remains warning-free.
-   - Rust code blocks in `README.md`, `docs/getting-started.md`, `docs/sca-and-session-lifecycle.md`, `docs/troubleshooting.md`, and `crates/dummybank/README.md` are compiled as doctests via `#[cfg(doctest)]`.
-   - Keep generated documentation synchronized whenever profiles or CLI flags change:
-     - `cargo xtask update-docs` refreshes both the built-in bank profiles table in [docs/troubleshooting.md](docs/troubleshooting.md) and the generated `--help` block in [crates/diagnose/README.md](crates/diagnose/README.md).
-   - Name documentation synchronization and integrity tests with the `doc_check_` prefix so CI separates them into `.github/workflows/docs.yml` while local `cargo test` runs everything.
+1. **Compiler & lint invariants:** `#![forbid(unsafe_code)]`, `#![deny(clippy::unwrap_used, clippy::expect_used)]` in non-test code (return structured `FinTSError` variants instead), and `#![warn(missing_docs)]` are enforced crate-wide.
+2. **Pure-Rust TLS & dependency policy:** Never introduce dependencies on `openssl`, `openssl-sys`, or `native-tls`; all dependencies and licenses must satisfy [deny.toml](deny.toml) (enforced by [.githooks/pre-commit](.githooks/pre-commit) and CI).
+3. **Architectural & protocol invariants:** Keep the core sans-I/O, preserve the `DialogCore` wire-level read-only segment allowlist, use exact `rust_decimal::Decimal` for amounts (never `f32`/`f64`, and never silently invent missing currencies or dates), and express bank deviations through declarative `BankProfile` / `Quirk` rules rather than ad-hoc BLZ branches. See [docs/architecture.md](docs/architecture.md) for the full specification.
+4. **Secret hygiene & vulnerability reporting:** Never log, format, or serialize `Pin`, `Tan`, or unmasked wire buffers; redact sensitive identifiers (`Iban`, `UserId`, `SystemId`, `dialog_id`) in `Debug` implementations; and never commit real credentials, IBANs, or unmasked traces (checked by `cargo test -p xtask --test hygiene` and the pre-commit hook). See [SECURITY.md](SECURITY.md) for the full security policy and vulnerability disclosure process.
+5. **Public API & Markdown documentation:**
+   - Rustdoc must build warning-free (`RUSTDOCFLAGS="-D warnings"`) under both `--no-default-features` and `--workspace --all-features`. Avoid intra-doc links to feature-gated items (`HttpTransport`, `trace`, `protocol`, `segments`, `wire`) from always-compiled modules so `--no-default-features` stays warning-free.
+   - Rust code blocks in [README.md](README.md), [docs/getting-started.md](docs/getting-started.md), [docs/sca-and-session-lifecycle.md](docs/sca-and-session-lifecycle.md), [docs/troubleshooting.md](docs/troubleshooting.md), and [crates/dummybank/README.md](crates/dummybank/README.md) are compiled as doctests via `#[cfg(doctest)]`.
+   - Keep generated documentation synchronized with `cargo xtask update-docs` and verify with `cargo xtask check-docs` whenever built-in profiles or CLI flags change.
+   - Name documentation synchronization and integrity tests with the `doc_check_` prefix so CI isolates them into [.github/workflows/docs.yml](.github/workflows/docs.yml) while local `cargo test` runs everything.
 
 ### Code-to-Documentation Checklist
 
@@ -72,66 +43,33 @@ When changing public APIs or protocol behavior, review the matching guides:
 
 ## Running the Full CI Verification Suite Locally
 
-GitHub Actions splits verification into two workflows — **CI** (`.github/workflows/ci.yml` for workspace formatting, Clippy, `deny.toml` policy/TLS bans, and cross-platform tests across `rs-fints`, `dummybank`, `fints-diagnose`, and `xtask`) and **Docs** (`.github/workflows/docs.yml` for rustdoc, doctests, and `doc_check_*` sync/link checks).
+GitHub Actions defines the canonical CI matrix across two workflows:
 
-Run these commands from the `rs-fints/` directory before opening a pull request:
+- **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): workspace formatting, Clippy feature matrix, [deny.toml](deny.toml) policy and pure-Rust TLS bans, cross-platform tests across `rs-fints`, `dummybank`, `fints-diagnose`, and `xtask`, coverage, and packaged-crate verification.
+- **Docs** ([.github/workflows/docs.yml](.github/workflows/docs.yml)): rustdoc (`-D warnings`), doctests across feature permutations, and `doc_check_*` synchronization and link-integrity checks.
 
 ### Enable the Local Pre-commit Hook
 
-The repository hook checks workspace dependency policies before each commit.
-Install `cargo-deny` and enable the hook path once per clone:
+The repository hook at [.githooks/pre-commit](.githooks/pre-commit) runs `cargo deny --all-features check` and `cargo test -p xtask --test hygiene` before each commit. Install `cargo-deny` and enable the hook path once per clone:
 
 ```bash
 cargo install cargo-deny --locked
 git config core.hooksPath .githooks
 ```
 
-The hook fails closed if `cargo-deny` is missing. To run its check manually:
+The hook fails closed if `cargo-deny` is missing.
+
+### Run Local CI Verification
+
+Run the unified local verification command from the `rs-fints/` directory before opening a pull request:
 
 ```bash
-cargo deny --all-features check
+cargo xtask ci
 ```
 
-```bash
-# 1. Formatting
-cargo fmt --all -- --check
+`cargo xtask ci` runs formatting, the Clippy feature matrix, `cargo deny`, the pure-Rust TLS check, workspace and hygiene tests across feature permutations, `cargo xtask check-docs`, rustdoc (`-D warnings`), doctests, `doc_check_*`, and `cargo package`.
 
-# 2. Clippy across core library and auxiliary crates
-cargo clippy -p rs-fints --no-default-features -- -D warnings
-cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-# 3. Pure-Rust TLS & dependency policy checks (entire workspace)
-! cargo tree --workspace --all-features | grep -E '\b(openssl|openssl-sys|native-tls)\b'
-# Dependency policy (also enforced by the local pre-commit hook and CI):
-cargo deny --all-features check
-
-# 4. Functional tests (core library + auxiliary crates)
-cargo test -p rs-fints --lib --tests --no-default-features -- --skip doc_check_
-cargo test -p rs-fints --lib --tests -- --skip doc_check_
-cargo test -p rs-fints --lib --tests --no-default-features --features trace -- --skip doc_check_
-cargo test -p rs-fints --lib --tests --all-features -- --skip doc_check_
-cargo test -p dummybank --lib --tests --all-features -- --skip doc_check_
-cargo test -p fints-diagnose --lib --bins --tests --no-default-features -- --skip doc_check_
-cargo test -p fints-diagnose --lib --bins --tests --all-features -- --skip doc_check_
-cargo test -p xtask --lib --bins --tests --all-features -- --skip doc_check_
-
-# 5. Documentation checks (rustdoc, doctests including Markdown guides, doc_check_* sync tests)
-RUSTDOCFLAGS="-D warnings" cargo doc -p rs-fints --no-deps --no-default-features
-RUSTDOCFLAGS="-D warnings" cargo doc -p fints-diagnose --no-deps --no-default-features
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-cargo test --doc -p rs-fints --no-default-features
-cargo test --doc -p rs-fints
-cargo test --doc -p rs-fints --no-default-features --features trace
-cargo test --doc --workspace --all-features
-cargo test --workspace --all-features --tests doc_check_
-
-# 6. Packaged-crate verification (exercises true tooling-disabled unit & doc tests)
-cargo package -p rs-fints --locked
-# Unpack target/package/rs-fints-*.crate into a temp directory and run:
-#   cargo test --manifest-path "$pkg_dir"/rs-fints-*/Cargo.toml --locked --no-default-features
-#   cargo test --manifest-path "$pkg_dir"/rs-fints-*/Cargo.toml --locked --all-features
-```
+To also exercise true `tooling`-off packaging (unpacking `target/package/rs-fints-*.crate` into a temporary directory and running unit and doc tests under `--no-default-features` and `--all-features`), follow the `package` job in [.github/workflows/ci.yml](.github/workflows/ci.yml). For running any individual check in isolation, refer to [.github/workflows/ci.yml](.github/workflows/ci.yml) and [.github/workflows/docs.yml](.github/workflows/docs.yml).
 
 ## Testing Patterns
 

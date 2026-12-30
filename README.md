@@ -250,7 +250,7 @@ The workspace ships three unpublished companion crates (`publish = false`) cover
 |---|---|---|---|
 | **`fints-diagnose`** (`crates/diagnose`) | Client-side probe & replay CLI | Inspect a real bank's BPD/UPD capabilities, test `accounts`/`balance`/`fetch`, record masked traces, and replay traces offline without credentials | [crates/diagnose/README.md](crates/diagnose/README.md) |
 | **`dummybank`** (`crates/dummybank`) | Server-side synthetic FinTS 3.0 bank | Run deterministic, 100% offline integration tests in memory covering SCA, `9075`/`9370`/`9941`/`9800`, `3040` pagination, and strict wire validation | [crates/dummybank/README.md](crates/dummybank/README.md) |
-| **`xtask`** (`crates/xtask`) | Workspace maintenance tasks | Refresh generated Markdown documentation sections (`cargo xtask update-docs`) and check doc synchronization in CI | [crates/xtask/README.md](crates/xtask/README.md) |
+| **`xtask`** (`crates/xtask`) | Workspace maintenance tasks | Refresh generated Markdown documentation (`cargo xtask update-docs`), verify doc synchronization (`cargo xtask check-docs`), and run the local CI suite (`cargo xtask ci`) | [crates/xtask/README.md](crates/xtask/README.md) |
 
 ### Client-Side Debugging: Diagnostic CLI (`fints-diagnose`)
 
@@ -280,24 +280,7 @@ See the [diagnostic CLI guide](crates/diagnose/README.md) for all subcommands, o
 
 [`crates/dummybank`](crates/dummybank/README.md) implements `rs_fints::Transport` in memory so you can test dialog flows, SCA transitions (`0030`, `3076`, `3955`/`3956`, `9075`, `9370`, `9941`, `9800`), `freeze`/`thaw`, and multi-page `3040` CAMT/MT940 pagination offline with zero network calls or real bank credentials. It also strictly validates outgoing `HNHBK` lengths, `HNVSK`/`HNVSD` envelopes, sequential segment numbering, `HNSHK`/`HNSHA` control references, and `HNHBS` message numbers.
 
-```bash
-# Run the offline verification suite (including dummybank-backed integration tests)
-cargo fmt --all -- --check
-cargo clippy -p rs-fints --no-default-features -- -D warnings
-cargo clippy -p fints-diagnose --all-targets --no-default-features -- -D warnings
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc -p rs-fints --no-deps --no-default-features
-RUSTDOCFLAGS="-D warnings" cargo doc -p fints-diagnose --no-deps --no-default-features
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-cargo test -p rs-fints --no-default-features
-cargo test -p rs-fints
-cargo test -p rs-fints --no-default-features --features trace
-cargo test -p fints-diagnose --no-default-features
-cargo test --workspace --all-features
-cargo test --workspace --all-features --tests doc_check_
-```
-
-See the [dummybank guide](crates/dummybank/README.md) for configuration builders, default fixtures, and assertion helpers (`recorded_requests()`, `all_dialogs_ended()`), and [CONTRIBUTING.md](CONTRIBUTING.md#running-the-full-ci-verification-suite-locally) for the full split CI matrix.
+See the [dummybank guide](crates/dummybank/README.md) for configuration builders, default fixtures, and assertion helpers (`recorded_requests()`, `all_dialogs_ended()`). Contributors can run the full offline verification suite locally via `cargo xtask ci` — see [CONTRIBUTING.md](CONTRIBUTING.md#running-the-full-ci-verification-suite-locally).
 
 ---
 
@@ -320,6 +303,8 @@ See the [dummybank guide](crates/dummybank/README.md) for configuration builders
 - **Redirect blocking:** `HttpTransport` unconditionally rejects all `3xx` redirects (`TransportErrorKind::RedirectBlocked`) so PIN-bearing POST bodies are never re-sent
 - **Strict HTTPS:** non-`https://` URLs are rejected before any bytes are transmitted (non-HTTP(S) schemes and non-loopback `http://` are unconditionally blocked; plaintext `http://` to loopback `127.0.0.1`, `[::1]`, or `localhost` requires explicit opt-in via `HttpTransport::allow_insecure_loopback_for_tests`)
 - **Exact decimal arithmetic:** all monetary values use `rust_decimal::Decimal` with zero floating-point conversion and no silently invented currencies or dates
+
+For vulnerability reporting, supported versions, and threat-model scope, see [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -349,7 +334,8 @@ Other German FinTS 3.0 PIN/TAN banks often work out of the box through dynamic B
 - **Tools:**
   - [Diagnostic CLI (`fints-diagnose`)](crates/diagnose/README.md) — client-side bank probing, masked traces, and offline replay
   - [Synthetic Bank (`dummybank`)](crates/dummybank/README.md) — server-side in-process FinTS 3.0 test harness
-  - [Workspace Maintenance (`xtask`)](crates/xtask/README.md) — generated documentation refresh (`cargo xtask update-docs`)
+  - [Workspace Maintenance (`xtask`)](crates/xtask/README.md) — documentation refresh (`cargo xtask update-docs`), doc sync verification (`cargo xtask check-docs`), and local CI (`cargo xtask ci`)
+- **Security Policy:** see [SECURITY.md](SECURITY.md)
 - **Changelog:** see [CHANGELOG.md](CHANGELOG.md)
 - **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md)
 

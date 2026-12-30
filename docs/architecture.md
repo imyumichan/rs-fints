@@ -30,6 +30,43 @@ flowchart TB
     L1 --> TYPES
 ```
 
+## Workspace Layout
+
+### Library Modules (`src/`)
+
+| Path | Layer | Responsibility |
+| --- | --- | --- |
+| `src/lib.rs` | Crate Root | Safety lints, Cargo feature gates (`http`, `trace`, `tooling`), public re-exports, and Markdown guide doctests |
+| `src/types.rs` | Shared | Validated domain value types (`Blz`, `Iban`, `Bic`, `Currency`, `Money`, `DateRange`, `Account`, `Credentials`, `Clock`) |
+| `src/wire/` | Layer 1 | FinTS 3.0 tokenizer/serializer (`mod.rs`), ISO-8859-1 / Windows-1252 / UTF-8-fallback encoding (`encoding.rs`), and zeroized PIN/TAN envelope (`envelope.rs`) |
+| `src/segments/` | Layer 2 | Typed encoders/decoders for dialog (`dialog.rs`), BPD/UPD parameters (`params.rs`, `params/`), TAN (`tan.rs`, `tan/`), balances (`balance.rs`, `balance/`), and SEPA/statements (`transactions.rs`, `transactions/`) |
+| `src/protocol/` | Layer 3a | Sans-I/O `BankClient` & `DialogCore` (`mod.rs`), BPD/UPD version negotiation (`params.rs`), versioned session/paused-dialog persistence (`session.rs`), and TAN engine (`tan.rs`) |
+| `src/jobs/` | Layer 3b | Caller-facing workflows: `synchronise`, `fetch_tan_media`, `open` (`open.rs`), `balance` (`balance.rs`), `fetch_sepa_accounts`, `transactions` (`transactions.rs`), and `Step<T>` / `Resume<T>` (`mod.rs`) |
+| `src/formats/` | Layer 4 | Exact-decimal CAMT.052 XML (`camt052.rs`), MT940/MT942 (`mt940.rs`), and DK structured `:86:` SEPA subtag (`tag86.rs`) statement parsers |
+| `src/banks/`, `src/return_code.rs`, `src/error.rs` | Layer 5 | Declarative `BankProfile` presets (`banks/mod.rs`), 3-stage `QuirkPipeline` (`banks/quirks.rs`), optional CSV directory (`banks/directory.rs`), `HIRMG`/`HIRMS` return-code classification (`return_code.rs`), and `FinTSError` taxonomy (`error.rs`) |
+| `src/transport.rs`, `src/secret.rs`, `src/trace.rs` | Layer 6 | Sans-I/O `Transport` trait & optional `rustls` `HttpTransport`, zeroized non-serializable `Pin`/`Tan` wrappers, and best-effort masked `RecordingTransport`/`ReplayTransport` |
+
+### Companion Crates & Workspace Directories
+
+| Path | Purpose |
+| --- | --- |
+| [`crates/diagnose/`](../crates/diagnose/README.md) | Strictly read-only diagnostic CLI (`fints-diagnose`) built solely on `rs-fints`'s public API (`publish = false`) |
+| [`crates/dummybank/`](../crates/dummybank/README.md) | In-process synthetic FinTS 3.0 `Transport` server for deterministic offline integration tests (`publish = false`) |
+| [`crates/xtask/`](../crates/xtask/README.md) | Internal workspace maintenance, doc sync, and local CI verification tasks (`publish = false`) |
+| `tests/` | Offline integration test suites (wire, formats, types/banks, sync/dialog/TAN, banking jobs, trace replay, and end-to-end `dummybank` flows) |
+| `docs/` | Developer guides ([getting-started.md](getting-started.md), [architecture.md](architecture.md), [sca-and-session-lifecycle.md](sca-and-session-lifecycle.md), [troubleshooting.md](troubleshooting.md)), compiled as doctests |
+
+## Architectural Invariants & Boundaries
+
+Every layer enforces strict negative invariants — things the library must **never** do or let cross layer boundaries:
+
+- **Sans-I/O core above `transport`:** Zero sockets, TLS, timers/sleeps, stdin prompts, or filesystem I/O anywhere above `src/transport.rs`. Callers own polling delays, interactive TAN prompts, and snapshot storage.
+- **Read-only by default:** `DialogCore` enforces `READ_ONLY_ALLOWED_SEGMENTS` (including `HKTAN` DE 2 order codes) before envelope wrapping or network I/O, rejecting disallowed segments with `FinTSError::ReadOnlyViolation`. No payment or write segments exist in default builds.
+- **Strict secret confinement:** `.expose()` calls are confined strictly to `src/wire/envelope.rs` in non-test `src/` (enforced automatically by `crates/xtask/tests/hygiene.rs`). `Pin` and `Tan` wrap `Zeroizing<String>`, redact `Debug`/`Display`, and never implement `serde::Serialize`.
+- **Exact financial arithmetic & fail-closed parsing:** All monetary amounts use exact `rust_decimal::Decimal` arithmetic everywhere — zero `f32`/`f64` floats, and zero silently invented currencies, dates, or booking IDs.
+- **Declarative bank quirks only:** Bank deviations belong exclusively in declarative `BankProfile` and `Quirk` rules — never ad-hoc BLZ branches in protocol code. `default_profile()` applies to all BLZs unless a caller explicitly selects an override.
+- **No UPD v0 persistence or hardcoded DK Product ID:** UPD version `0` is never persisted to disk (per FinTS 3.0 Formals C.3.2.3), and no Deutsche Kreditwirtschaft (DK) Product ID is ever hardcoded in the library or CLI.
+
 ## Layer-by-Layer Responsibilities
 
 ### Crate Root & Shared Domain Types (`src/lib.rs`, `src/types.rs`)
@@ -85,4 +122,4 @@ All companion crates are unpublished workspace members (`publish = false`) so th
 
 - **[`crates/dummybank`](../crates/dummybank/README.md):** In-process synthetic FinTS 3.0 server implementing `Transport` for deterministic offline integration tests (BPD/UPD, `HITANS:6–7`, configurable `HIPINS`, `3076` exemptions, `0030` manual TAN + `HHD_UC` media, `3955`/`3956` decoupled polling, `9075` SCA upgrades, `9370` rejections, `9941` retries, `9800` dialog aborts, strict `HNHBS` message-number checks, and multi-page `3040` CAMT/MT940 pagination).
 - **[`crates/diagnose`](../crates/diagnose/README.md) (`fints-diagnose`):** Strictly read-only diagnostic CLI built solely on `rs-fints`'s public API (`diagnose`, `accounts`, `balance`, `fetch`) with versioned `"fints-diagnose/1"` JSON output, structurally masked `--trace-out` recording (`0600` on Unix), and offline `--replay` support.
-- **[`crates/xtask`](../crates/xtask/README.md):** Internal workspace maintenance tasks (`cargo xtask update-docs`) for refreshing generated Markdown sections.
+- **[`crates/xtask`](../crates/xtask/README.md):** Internal workspace maintenance tasks (`cargo xtask update-docs`, `cargo xtask check-docs`, `cargo xtask ci`) for refreshing generated Markdown sections, checking doc drift, and running the full local CI matrix.
