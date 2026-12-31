@@ -4,7 +4,7 @@ All notable changes to `rs-fints` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.1] - 2026-12-31
 
 ### Changed
 
@@ -37,5 +37,5 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Three unpublished companion crates: in-process synthetic FinTS 3.0 server ([`crates/dummybank`](crates/dummybank/README.md)), read-only masked diagnostic CLI ([`crates/diagnose`](crates/diagnose/README.md), `fints-diagnose`), and workspace maintenance tasks ([`crates/xtask`](crates/xtask/README.md), `cargo xtask update-docs`).
   - Dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)).
 
-[Unreleased]: https://github.com/imyumichan/rs-fints/compare/v0.1.0...HEAD
+[0.1.1]: https://github.com/imyumichan/rs-fints/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/imyumichan/rs-fints/releases/tag/v0.1.0
